@@ -678,7 +678,7 @@ struct ContentView: View {
                             await uiLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
                             let top = ops.sorted { $0.value > $1.value }.prefix(12)
                             await uiLog("[lift] opcodes " + top.map { "\($0.key):\($0.value)" }.joined(separator: " "))
-                            let known: Set<UInt32> = [7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+                            let known: Set<UInt32> = [4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
                             let covered = ops.filter { known.contains($0.key) }.values.reduce(0, +)
                             await uiLog("[lift] decoder primary-opcode coverage \(covered * 100 / max(words, 1))%")
                         }
@@ -693,11 +693,11 @@ struct ContentView: View {
                             }
                         }
                         if let translated {
-                            await uiLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.c (\(translated.bytes) bytes)")
+                            await uiLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.h + \(translated.chunks) chunks lifted-0.c..lifted-\(translated.chunks - 1).c (\(translated.bytes) bytes)")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                         }
-                        await uiLog("[lift] STOP: VMX128 + compile/runtime not built yet")
+                        await uiLog("[lift] STOP: compile/runtime not built yet")
                     }
                 } catch {
                     await uiLog("[decrypt] STOP: unpack failed \(error)")
