@@ -13,6 +13,8 @@ import sys
 
 from .extract import Xdvdfs
 from .inspect import inspect, sha256
+from .lift import C_PREAMBLE, decode, lift_function
+from .pe import PeError, load_pe
 
 STAGES = ("inspect", "extract", "verify", "decrypt", "lift", "compile", "package")
 
@@ -109,10 +111,141 @@ class Pipeline:
     def stage_decrypt(self) -> None:
         raise StageNotBuilt("XEX unpack/decrypt is roadmap stage 3, not built yet")
 
+    def _find_basefile(self) -> str | None:
+        candidates = [
+            os.path.join(self.workdir, "basefile.pe"),
+            os.path.join(self.workdir, "extracted", "basefile.pe"),
+            os.path.join(os.path.dirname(os.path.abspath(self.dump)),
+                         "basefile.pe"),
+        ]
+        return next((c for c in candidates if os.path.isfile(c)), None)
+
     def stage_lift(self) -> None:
-        raise StageNotBuilt(
-            "Xenon PPC64 → ARM64 lift is roadmap stage 4, not built yet"
-        )
+        """Lift every .pdata function in basefile.pe to literal C.
+
+        Writes lifted.c + lift-coverage.json into the workdir.
+        Unimplemented instructions stay in the C as PPC_UNIMPLEMENTED
+        (loud abort) and are counted in the coverage report — the
+        stage completing does NOT mean every instruction translated.
+        """
+        basefile = self._find_basefile()
+        if basefile is None:
+            raise StageNotBuilt(
+                "no basefile.pe found (looked in workdir, "
+                "workdir/extracted, next to dump); run decrypt first — "
+                "Python decrypt is not built yet, the iOS app produces "
+                "basefile.pe on-device"
+            )
+        try:
+            image = load_pe(basefile)
+        except PeError as exc:
+            raise StageNotBuilt(f"basefile.pe unusable: {exc}") from exc
+        functions, skipped = image.discover_functions()
+        if not functions:
+            raise StageNotBuilt(
+                f"no usable .pdata functions in {basefile} "
+                f"({len(skipped)} entries skipped); boundaries are "
+                "never guessed"
+            )
+        missing_bl = image.bl_targets_missing_from_pdata(functions)
+
+        c_path = os.path.join(self.workdir, "lifted.c")
+        report_path = os.path.join(self.workdir, "lift-coverage.json")
+        by_mnemonic: dict[str, int] = {}
+        unimpl_by_mnemonic: dict[str, int] = {}
+        unimpl_examples: list[dict] = []
+        total = implemented = 0
+
+        with open(c_path, "w") as out:
+            out.write(C_PREAMBLE)
+            out.write(f"\n/* {len(functions)} functions from .pdata; "
+                      f"image base 0x{image.image_base:08x}, "
+                      f"entry 0x{image.entry_va:08x}. */\n")
+            for fn in functions:
+                out.write(f"void sub_{fn.address:08x}"
+                          "(PPCContext *ctx, uint8_t *base);\n")
+            out.write("\n")
+            for fn in functions:
+                words = image.words_at_va(fn.address, fn.word_count)
+                if words is None:  # validated in discovery; defensive
+                    raise StageNotBuilt(
+                        f"function 0x{fn.address:08x} bytes unreadable")
+                for i, word in enumerate(words):
+                    d = decode(word, fn.address + 4 * i)
+                    total += 1
+                    by_mnemonic[d.mnemonic] = \
+                        by_mnemonic.get(d.mnemonic, 0) + 1
+                    if d.implemented:
+                        implemented += 1
+                    else:
+                        unimpl_by_mnemonic[d.mnemonic] = \
+                            unimpl_by_mnemonic.get(d.mnemonic, 0) + 1
+                        if len(unimpl_examples) < 50:
+                            unimpl_examples.append({
+                                "pc": f"0x{d.pc:08x}",
+                                "word": f"0x{word:08x}",
+                                "mnemonic": d.mnemonic,
+                                "text": d.text,
+                            })
+                out.write(lift_function(words, fn.address))
+                out.write("\n")
+
+        unimplemented = total - implemented
+        report = {
+            "basefile": basefile,
+            "machine": f"0x{image.machine:04x}",
+            "image_base": f"0x{image.image_base:08x}",
+            "entry": f"0x{image.entry_va:08x}",
+            "sections": [
+                {"name": s.name, "rva": f"0x{s.virtual_address:x}",
+                 "virtual_size": s.virtual_size,
+                 "raw_size": s.raw_size, "code": s.is_code}
+                for s in image.sections
+            ],
+            "functions_discovered": len(functions),
+            "pdata_entries_skipped": len(skipped),
+            "pdata_skipped": [
+                {"begin": f"0x{e['begin']:08x}",
+                 "packed": f"0x{e['packed']:08x}",
+                 "reason": e["reason"]} for e in skipped[:100]
+            ],
+            "bl_targets_missing_from_pdata": len(missing_bl),
+            "bl_targets_missing_examples":
+                [f"0x{a:08x}" for a in missing_bl[:50]],
+            "instructions": total,
+            "implemented": implemented,
+            "unimplemented": unimplemented,
+            "implemented_percent":
+                round(100.0 * implemented / total, 2) if total else 0.0,
+            "unimplemented_by_mnemonic": dict(sorted(
+                unimpl_by_mnemonic.items(), key=lambda kv: -kv[1])),
+            "unimplemented_examples": unimpl_examples,
+            "by_mnemonic": dict(sorted(
+                by_mnemonic.items(), key=lambda kv: -kv[1])),
+            "lifted_c": c_path,
+            "note": "Unimplemented instructions emit PPC_UNIMPLEMENTED "
+                    "(abort) in lifted.c. bl targets missing from "
+                    ".pdata are counted, not lifted (unknown "
+                    "boundaries). No claim any game code runs.",
+        }
+        with open(report_path, "w") as f:
+            json.dump(report, f, indent=2)
+
+        self.state["facts"]["lift"] = {
+            k: report[k] for k in (
+                "functions_discovered", "pdata_entries_skipped",
+                "bl_targets_missing_from_pdata", "instructions",
+                "implemented", "unimplemented", "implemented_percent",
+                "lifted_c")
+        }
+        self.state["facts"]["lift"]["coverage_report"] = report_path
+        self.log(f"  {len(functions)} functions, {total} instructions, "
+                 f"{implemented} implemented "
+                 f"({report['implemented_percent']}%), "
+                 f"{unimplemented} unimplemented (loud abort in C), "
+                 f"{len(skipped)} .pdata entries skipped, "
+                 f"{len(missing_bl)} bl targets missing from .pdata")
+        self.log(f"  wrote {c_path} + {report_path}")
 
     def stage_compile(self) -> None:
         raise StageNotBuilt("guest compile is roadmap stage 6, not built yet")
