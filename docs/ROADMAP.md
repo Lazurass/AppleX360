@@ -18,3 +18,9 @@ the real thing — no fake stages, no "games run" claims before they do.
    externally, iOS 17+.
 
 First target profile gets picked only after stages 2–3 work on a real dump.
+
+Guest app (the IPA AppleX360 produces) must ship with:
+- Touch controls overlay (customizable layout/opacity, Xbox 360 layout)
+- Graphics settings (resolution scale, FPS cap, MSAA, texture filtering)
+- Controller support (MFi/Xbox/PlayStation pads)
+- Per-game settings saved in the guest app
