@@ -4,189 +4,312 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-/// AppleX360 builder — runs on iPhone/iPad. Pick a dump from Files,
-/// inspect it on-device, run the pipeline, export the unsigned guest +
-/// data folder for external signing (iOS won't let an app sign/install
-/// another app itself).
+/// AppleX360 — Home / Library / Build / Settings, Liquid Glass,
+/// color options. Recomp engine, not an emulator: Xenon PowerPC is
+/// lifted and recompiled to native ARM64 ahead of time, Xenos → Metal,
+/// no JIT. Unbuilt pipeline stages stop honestly — never a fake build.
 struct ContentView: View {
     private let stages = ["Inspect", "Extract", "Verify", "Decrypt", "Lift", "Compile", "Package"]
-    private let accent = Color(red: 0.61, green: 0.94, blue: 0.04)
 
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var stageState: [Int: String] = [:] // index -> done|stop
-    @State private var log = """
-    Welcome. Build game from ISO runs inspect → extract → verify → decrypt → lift → compile → package (resumable).
-    Supported profiles: exact builds only. Bring your own dump.
-    """
+    @AppStorage("accentName") private var accentName = "Xbox Green"
+    @State private var tab = 0
+    @State private var stageState: [Int: String] = [:]
+    @State private var log = "[inspect] ready\n[engine] recomp, not emu\n[profile] exact match only\n[sign] external, your app"
     @State private var status = "Ready"
     @State private var picking = false
+    @State private var dumps: [(name: String, kind: String)] = []
     @State private var pickedName: String?
     @State private var pickedKind: String?
 
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.05, green: 0.07, blue: 0.02),
-                         Color(red: 0.10, green: 0.14, blue: 0.06),
-                         Color(red: 0.04, green: 0.06, blue: 0.02)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            ).ignoresSafeArea()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    header
-                    if sizeClass == .regular {
-                        HStack(alignment: .top, spacing: 18) {
-                            heroCard
-                            VStack(spacing: 18) { pipelineCard; engineCard }
-                                .frame(width: 340)
-                        }
-                    } else {
-                        heroCard
-                        pipelineCard
-                        engineCard
-                    }
-                    logCard
-                    Text("Unsigned guest + data folder out — signing stays in your external app.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .padding(20)
-            }
+    private var accent: Color {
+        switch accentName {
+        case "Purple": return Color(red: 0.66, green: 0.43, blue: 1.0)
+        case "Blue": return Color(red: 0.24, green: 0.63, blue: 1.0)
+        case "Red": return Color(red: 1.0, green: 0.35, blue: 0.35)
+        case "Orange": return Color(red: 1.0, green: 0.67, blue: 0.16)
+        case "White": return .white
+        default: return Color(red: 0.55, green: 0.86, blue: 0.08) // Xbox Green
         }
-        .foregroundStyle(.white)
+    }
+
+    private let colorOptions: [(name: String, color: Color)] = [
+        ("Xbox Green", Color(red: 0.55, green: 0.86, blue: 0.08)),
+        ("Purple", Color(red: 0.66, green: 0.43, blue: 1.0)),
+        ("Blue", Color(red: 0.24, green: 0.63, blue: 1.0)),
+        ("Red", Color(red: 1.0, green: 0.35, blue: 0.35)),
+        ("Orange", Color(red: 1.0, green: 0.67, blue: 0.16)),
+        ("White", .white),
+    ]
+
+    var body: some View {
+        TabView(selection: $tab) {
+            home.tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
+            library.tabItem { Label("Library", systemImage: "square.grid.2x2.fill") }.tag(1)
+            buildTab.tabItem { Label("Build", systemImage: "hammer.fill") }.tag(2)
+            settings.tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(3)
+        }
+        .tint(accent)
+        .preferredColorScheme(.dark)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item]) { result in
             if case .success(let url) = result { inspect(url) }
         }
     }
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text("Apple").font(.title3).fontWeight(.light)
-                + Text("X360").font(.title3).fontWeight(.heavy).foregroundStyle(accent)
-            Spacer()
-            Text("sign externally • no Apple ID inside")
-                .font(.footnote).foregroundStyle(.secondary)
+    // MARK: - backdrop + glass
+
+    private var backdrop: some View {
+        ZStack {
+            Color(red: 0.03, green: 0.05, blue: 0.03)
+            Circle().fill(accent.opacity(0.35)).frame(width: 420, height: 420)
+                .blur(radius: 120).offset(x: -160, y: -260)
+            Circle().fill(Color.purple.opacity(0.30)).frame(width: 380, height: 380)
+                .blur(radius: 120).offset(x: 170, y: 300)
         }
+        .ignoresSafeArea()
     }
 
-    private var heroCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("XBOX 360 → NATIVE iOS ENGINE")
-                    .font(.caption).fontWeight(.bold).foregroundStyle(accent)
-                Text("Your Xbox 360 dump,\nnative on iPhone.")
-                    .font(.system(size: 40, weight: .semibold))
-                Text("Recompiled ahead of time into a native ARM64 guest for iPhone. Quietly, exactly, no emulator, no JIT.")
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    chip("Exact profiles"); chip("Bring your own dump"); chip("iOS 17+")
-                }
-                HStack(spacing: 14) {
-                    Button { build() } label: {
-                        Label("BUILD GAME", systemImage: "play.fill")
-                            .fontWeight(.bold).padding(.horizontal, 10).padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent).tint(accent).foregroundStyle(.black)
-                    Button("Inspect ISO") { picking = true }
-                        .buttonStyle(.bordered).tint(.white)
-                }
-                if let pickedName {
-                    Text(pickedName).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var pipelineCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("BUILD PIPELINE").font(.caption).tracking(3)
-                ForEach(Array(stages.enumerated()), id: \.offset) { index, stage in
-                    HStack(spacing: 12) {
-                        ZStack {
-                            Circle().fill(stageColor(index)).frame(width: 22, height: 22)
-                            Text("\(index + 1)").font(.caption2)
-                        }
-                        Text(stage).foregroundStyle(stageState[index] == nil ? .secondary : .primary)
-                    }
-                }
-            }
-        }
-    }
-
-    private var engineCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("ON-DEVICE ENGINE").font(.caption).tracking(3)
-                engineRow("Inspector (XEX/XGD/GOD)", ready: true)
-                engineRow("Extractor", ready: false)
-                engineRow("Xenon → ARM64 lifter", ready: false)
-                engineRow("Xenos → Metal", ready: false)
-            }
-        }
-    }
-
-    private var logCard: some View {
-        card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 16) {
-                    Text("LOG").font(.caption).tracking(3)
-                    Text(status).font(.footnote).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Copy") {
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = log
-                        #endif
-                    }
-                    Button("Clear") { log = "" }
-                    ShareLink(item: log) { Text("Export log").fontWeight(.bold) }
-                        .foregroundStyle(accent)
-                }
-                ScrollView {
-                    Text(log)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(height: 150)
-            }
-        }
-    }
-
-    // MARK: - pieces
-
-    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func glass<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
-            .padding(24)
+            .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
-            .overlay(RoundedRectangle(cornerRadius: 22).stroke(.white.opacity(0.12)))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 24))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24)
+                    .stroke(
+                        LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.08)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1
+                    )
+            )
     }
 
-    private func chip(_ text: String) -> some View {
-        Text(text).font(.subheadline)
-            .padding(.horizontal, 14).padding(.vertical, 7)
-            .overlay(Capsule().stroke(.white.opacity(0.25)))
-    }
-
-    private func engineRow(_ name: String, ready: Bool) -> some View {
-        HStack {
-            Text(name)
-            Spacer()
-            Text(ready ? "● ready" : "● roadmap")
-                .foregroundStyle(ready ? Color.green : Color.orange)
+    private func screen<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        ZStack {
+            backdrop
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(title).font(.largeTitle).fontWeight(.bold)
+                    content()
+                }
+                .padding(20)
+            }
         }
-        .font(.subheadline)
+        .foregroundStyle(.white)
     }
 
-    private func stageColor(_ index: Int) -> Color {
-        switch stageState[index] {
-        case "done": return Color(red: 0.06, green: 0.49, blue: 0.06)
-        case "stop": return Color(red: 0.54, green: 0.35, blue: 0.07)
-        default: return .white.opacity(0.15)
+    private func row(_ title: String, _ subtitle: String) -> some View {
+        glass {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+            }
         }
+    }
+
+    // MARK: - Home
+
+    private var home: some View {
+        screen("Home") {
+            glass {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 18).fill(accent)
+                                .frame(width: 64, height: 64)
+                            Text("X").font(.system(size: 36, weight: .black)).foregroundStyle(.black)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("AppleX360").font(.title2).fontWeight(.bold)
+                            Text("Recomp engine").foregroundStyle(accent).fontWeight(.semibold)
+                        }
+                    }
+                    Text("Your Xbox 360 dump,\nnative on iPhone.")
+                        .font(.system(size: 30, weight: .semibold))
+                }
+            }
+            Button {
+                tab = 2
+                build()
+            } label: {
+                Text("BUILD A GAME").fontWeight(.black)
+                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+            }
+            .background(accent, in: RoundedRectangle(cornerRadius: 20))
+            .foregroundStyle(.black)
+            Button { picking = true } label: {
+                row("Inspector", "Ready — XEX / GOD / ISO. Tap to pick a dump.")
+            }
+            .buttonStyle(.plain)
+            row("Engine", "Xenon → ARM64 • Xenos → Metal • no JIT")
+            if let pickedName {
+                row("Selected dump", "\(pickedName) — \(pickedKind ?? "unknown")")
+            }
+        }
+    }
+
+    // MARK: - Library
+
+    private var library: some View {
+        screen("Library") {
+            if dumps.isEmpty {
+                row("No games yet", "Tap + to add your dump — ISO / XEX / GOD")
+            } else {
+                ForEach(Array(dumps.enumerated()), id: \.offset) { _, dump in
+                    Button {
+                        pickedName = dump.name
+                        pickedKind = dump.kind
+                        tab = 2
+                    } label: {
+                        glass {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .fill(pickedName == dump.name ? accent : Color.white.opacity(0.15))
+                                        .frame(width: 52, height: 52)
+                                    Text("X").font(.title2).fontWeight(.black)
+                                        .foregroundStyle(pickedName == dump.name ? .black : .secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(dump.name).font(.headline).lineLimit(1)
+                                    Text(dump.kind).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            row("Exact profiles", "No guessing, ever — one profile per exact build")
+            HStack {
+                Spacer()
+                Button { picking = true } label: {
+                    Image(systemName: "plus").font(.title2).fontWeight(.bold)
+                        .frame(width: 60, height: 60)
+                }
+                .background(accent, in: Circle())
+                .foregroundStyle(.black)
+            }
+        }
+    }
+
+    // MARK: - Build
+
+    private var buildTab: some View {
+        screen("Build") {
+            glass {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("RECOMP ENGINE").font(.caption).fontWeight(.bold).foregroundStyle(accent)
+                    Text("Xenon → ARM64").font(.title).fontWeight(.bold)
+                    Text("Xenos → Metal • no JIT").foregroundStyle(.secondary)
+                    if let pickedName {
+                        Text(pickedName).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+            glass {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(stages.enumerated()), id: \.offset) { index, stage in
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle().fill(stageColor(index)).frame(width: 26, height: 26)
+                                Text(stageState[index] == "done" ? "✓" : "\(index + 1)")
+                                    .font(.caption).fontWeight(.bold)
+                                    .foregroundStyle(stageState[index] == "done" ? .black : .secondary)
+                            }
+                            Text(stage)
+                                .fontWeight(stageState[index] == nil ? .regular : .semibold)
+                                .foregroundStyle(stageState[index] == nil ? .secondary : .primary)
+                        }
+                    }
+                }
+            }
+            Button { build() } label: {
+                Text("BUILD").fontWeight(.black)
+                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+            }
+            .background(accent, in: RoundedRectangle(cornerRadius: 20))
+            .foregroundStyle(.black)
+            glass {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 16) {
+                        Text("LOG").font(.caption).tracking(3)
+                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Copy") {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = log
+                            #endif
+                        }
+                        Button("Clear") { log = "" }
+                        ShareLink(item: log) { Text("Export").fontWeight(.bold) }
+                            .foregroundStyle(accent)
+                    }
+                    ScrollView {
+                        Text(log)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(accent)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 140)
+                }
+            }
+        }
+    }
+
+    // MARK: - Settings
+
+    private var settings: some View {
+        screen("Settings") {
+            glass {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Appearance").font(.headline)
+                    Text("Liquid Glass • pick ur color").font(.subheadline).foregroundStyle(.secondary)
+                    HStack(spacing: 14) {
+                        ForEach(colorOptions, id: \.name) { option in
+                            Button { accentName = option.name } label: {
+                                Circle().fill(option.color).frame(width: 34, height: 34)
+                                    .overlay(
+                                        Circle().stroke(.white,
+                                                        lineWidth: accentName == option.name ? 3 : 0)
+                                    )
+                            }
+                            .accessibilityLabel(option.name)
+                        }
+                    }
+                    Text(accentName).font(.footnote).foregroundStyle(accent)
+                }
+            }
+            row("Signing", "External — no Apple ID inside")
+            row("Profiles", "Exact match only")
+            row("Storage", "Dumps stay on device")
+            glass {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("About").font(.headline)
+                    Text("AppleX360 v\(version) • by Lazurass")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Link("github.com/Lazurass",
+                         destination: URL(string: "https://github.com/Lazurass")!)
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private var version: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
 
     // MARK: - actions
+
+    private func stageColor(_ index: Int) -> Color {
+        switch stageState[index] {
+        case "done": return accent
+        case "stop": return .orange
+        default: return .white.opacity(0.15)
+        }
+    }
 
     private func appendLog(_ line: String) {
         log += (log.isEmpty ? "" : "\n") + line
@@ -201,6 +324,9 @@ struct ContentView: View {
         do {
             let result = try DumpInspector.inspect(url: url)
             pickedKind = result.kind
+            if !dumps.contains(where: { $0.name == url.lastPathComponent }) {
+                dumps.append((url.lastPathComponent, result.kind))
+            }
             appendLog("[inspect] \(url.lastPathComponent): kind=\(result.kind) — \(result.detail)")
             if result.kind == "unknown" {
                 stageState[0] = "stop"; status = "Stopped"
@@ -216,7 +342,7 @@ struct ContentView: View {
 
     private func build() {
         guard let kind = pickedKind else {
-            appendLog("[build] Pick a dump first: Inspect ISO.")
+            appendLog("[build] Pick a dump first from Home or Library.")
             picking = true
             return
         }
