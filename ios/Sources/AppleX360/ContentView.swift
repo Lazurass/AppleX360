@@ -49,6 +49,7 @@ struct ContentView: View {
             settings.tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(3)
         }
         .tint(accent)
+        .animation(.easeInOut(duration: 0.35), value: accentName)
         .preferredColorScheme(.dark)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item]) { result in
             if case .success(let url) = result { inspect(url) }
@@ -64,6 +65,8 @@ struct ContentView: View {
                 .blur(radius: 120).offset(x: -160, y: -260)
             Circle().fill(Color.purple.opacity(0.30)).frame(width: 380, height: 380)
                 .blur(radius: 120).offset(x: 170, y: 300)
+            Circle().fill(Color.teal.opacity(0.22)).frame(width: 300, height: 300)
+                .blur(radius: 110).offset(x: -180, y: 340)
         }
         .ignoresSafeArea()
     }
@@ -107,6 +110,29 @@ struct ContentView: View {
         }
     }
 
+    private func chip(_ text: String) -> some View {
+        Text(text).font(.caption).fontWeight(.semibold)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(accent.opacity(0.18), in: Capsule())
+            .overlay(Capsule().stroke(accent.opacity(0.45)))
+    }
+
+    private func statusRow(_ title: String, _ subtitle: String, ready: Bool) -> some View {
+        glass {
+            HStack(spacing: 12) {
+                Circle().fill(ready ? accent : .orange).frame(width: 10, height: 10)
+                    .shadow(color: (ready ? accent : .orange).opacity(0.8), radius: 6)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(ready ? "ready" : "roadmap").font(.caption).fontWeight(.bold)
+                    .foregroundStyle(ready ? accent : .orange)
+            }
+        }
+    }
+
     // MARK: - Home
 
     private var home: some View {
@@ -126,6 +152,9 @@ struct ContentView: View {
                     }
                     Text("Your Xbox 360 dump,\nnative on iPhone.")
                         .font(.system(size: 30, weight: .semibold))
+                    HStack(spacing: 8) {
+                        chip("Exact profiles"); chip("Bring your own dump"); chip("No JIT")
+                    }
                 }
             }
             Button {
@@ -141,7 +170,7 @@ struct ContentView: View {
                 row("Inspector", "Ready — XEX / GOD / ISO. Tap to pick a dump.")
             }
             .buttonStyle(.plain)
-            row("Engine", "Xenon → ARM64 • Xenos → Metal • no JIT")
+            statusRow("Engine", "Xenon → ARM64 • Xenos → Metal • no JIT", ready: false)
             if let pickedName {
                 row("Selected dump", "\(pickedName) — \(pickedKind ?? "unknown")")
             }
@@ -153,7 +182,18 @@ struct ContentView: View {
     private var library: some View {
         screen("Library") {
             if dumps.isEmpty {
-                row("No games yet", "Tap + to add your dump — ISO / XEX / GOD")
+                glass {
+                        VStack(spacing: 12) {
+                            Image(systemName: "opticaldisc.fill")
+                                .font(.system(size: 44)).foregroundStyle(accent)
+                            Text("No games yet").font(.headline)
+                            Text("Tap + to add your dump — ISO / XEX / GOD")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
+                    }
             } else {
                 ForEach(Array(dumps.enumerated()), id: \.offset) { _, dump in
                     Button {
@@ -200,7 +240,15 @@ struct ContentView: View {
         screen("Build") {
             glass {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("RECOMP ENGINE").font(.caption).fontWeight(.bold).foregroundStyle(accent)
+                    HStack {
+                        Text("RECOMP ENGINE").font(.caption).fontWeight(.bold).foregroundStyle(accent)
+                        Spacer()
+                        Text("\(stageState.values.filter { $0 == "done" }.count)/\(stages.count)")
+                            .font(.caption).fontWeight(.bold).foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: Double(stageState.values.filter { $0 == "done" }.count),
+                                 total: Double(stages.count))
+                        .tint(accent)
                     Text("Xenon → ARM64").font(.title).fontWeight(.bold)
                     Text("Xenos → Metal • no JIT").foregroundStyle(.secondary)
                     if let pickedName {
@@ -278,7 +326,11 @@ struct ContentView: View {
                             .accessibilityLabel(option.name)
                         }
                     }
-                    Text(accentName).font(.footnote).foregroundStyle(accent)
+                    HStack(spacing: 8) {
+                            Circle().fill(accent).frame(width: 12, height: 12)
+                            Text(accentName).font(.footnote).fontWeight(.semibold).foregroundStyle(accent)
+                            Text("— applies everywhere").font(.footnote).foregroundStyle(.secondary)
+                        }
                 }
             }
             row("Signing", "External — no Apple ID inside")
