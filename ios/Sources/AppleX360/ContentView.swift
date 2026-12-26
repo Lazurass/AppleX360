@@ -618,10 +618,11 @@ struct ContentView: View {
                                                     let covered = ops.filter { known.contains($0.key) }.values.reduce(0, +)
                                                     appendLog("[lift] decoder primary-opcode coverage \(covered * 100 / max(words, 1))%")
                                                 }
-                                                if let pdata = pe.sections.first(where: { $0.name == ".pdata" }) {
-                                                    appendLog("[lift] .pdata entries~\(pdata.rawSize / 8) (function table)")
+                                                if let report = Lifter.analyze(url: peURL, info: pe) {
+                                                    appendLog("[lift] .pdata entries=\(report.pdataEntries) functions discovered=\(report.functions) skipped=\(report.skipped)")
+                                                    appendLog("[lift] instructions=\(report.instructions) decoder primary-opcode coverage \(report.coveragePercent)%")
                                                 }
-                                                appendLog("[lift] STOP: instruction translator next, not built yet")
+                                                appendLog("[lift] STOP: full Swift translator not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")

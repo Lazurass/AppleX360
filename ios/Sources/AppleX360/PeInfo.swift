@@ -1,7 +1,11 @@
 import Foundation
 
 enum PeInfo {
-    struct Section { let name: String; let virtualSize: UInt32; let virtualAddress: UInt32; let rawSize: UInt32; let rawPointer: UInt32 }
+    struct Section {
+        let name: String; let virtualSize: UInt32; let virtualAddress: UInt32
+        let rawSize: UInt32; let rawPointer: UInt32; let characteristics: UInt32
+        var isCode: Bool { characteristics & 0x20000020 != 0 }
+    }
     struct Info {
         let machine: UInt16
         let sectionCount: UInt16
@@ -28,7 +32,8 @@ enum PeInfo {
             guard o + 40 <= b.count else { break }
             let name = String(bytes: b[o..<(o + 8)].filter { $0 != 0 }, encoding: .ascii) ?? "?"
             sections.append(Section(name: name, virtualSize: le32(o + 8),
-                                    virtualAddress: le32(o + 12), rawSize: le32(o + 16), rawPointer: le32(o + 20)))
+                                    virtualAddress: le32(o + 12), rawSize: le32(o + 16),
+                                    rawPointer: le32(o + 20), characteristics: le32(o + 36)))
         }
         return Info(machine: machine, sectionCount: count, entryRVA: entry,
                     imageBase: base, sections: sections)
