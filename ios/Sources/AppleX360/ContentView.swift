@@ -636,11 +636,11 @@ struct ContentView: View {
                                                     appendLog("[lift] instructions=\(report.instructions) decoder primary-opcode coverage \(report.coveragePercent)%")
                                                 }
                                                 if let translated = Translator.translate(url: peURL, info: pe) {
-                                                    appendLog("[lift] translated \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented -> lifted.c (\(translated.bytes) bytes)")
+                                                    appendLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.c (\(translated.bytes) bytes)")
                                                 } else {
                                                     appendLog("[lift] translator failed: no functions discovered")
                                                 }
-                                                appendLog("[lift] STOP: integer-core slice only; compile/runtime not built yet")
+                                                appendLog("[lift] STOP: VMX128 + compile/runtime not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
