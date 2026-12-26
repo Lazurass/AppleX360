@@ -8,9 +8,9 @@ import Foundation
 /// FunctionLength in bits 8...29 in instruction units, so
 /// size = ((packed >> 8) & 0x3FFFFF) * 4.
 ///
-/// This is analysis only: discovery + primary-opcode coverage.
-/// The full Swift instruction translator is not built yet, and
-/// unvalidated entries are counted as skipped, never guessed.
+/// Discovery + primary-opcode coverage; Translator.swift builds on
+/// discover() to emit C. Unvalidated entries are counted as
+/// skipped, never guessed.
 enum Lifter {
     struct Report {
         let pdataEntries: Int
@@ -23,7 +23,7 @@ enum Lifter {
         }
     }
 
-    private struct Function {
+    struct Function {
         let address: UInt32
         let size: Int
         let fileOffset: Int
@@ -38,11 +38,17 @@ enum Lifter {
         56, 57, 58, 59, 60, 61, 62, 63,
     ]
 
-    static func analyze(url: URL, info: PeInfo.Info) -> Report? {
+    struct Discovery {
+        let data: Data
+        let functions: [Function]
+        let entries: Int
+        let skipped: Int
+    }
+
+    static func discover(url: URL, info: PeInfo.Info) -> Discovery? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         guard let pdata = info.sections.first(where: { $0.name == ".pdata" }) else {
-            return Report(pdataEntries: 0, functions: 0, skipped: 0,
-                          instructions: 0, covered: 0)
+            return Discovery(data: data, functions: [], entries: 0, skipped: 0)
         }
 
         func be32(_ offset: Int) -> UInt32 {
@@ -106,6 +112,18 @@ enum Lifter {
             kept.append(function)
         }
 
+        return Discovery(data: data, functions: kept,
+                         entries: entries, skipped: skipped)
+    }
+
+    static func analyze(url: URL, info: PeInfo.Info) -> Report? {
+        guard let found = discover(url: url, info: info) else { return nil }
+        let data = found.data
+        let kept = found.functions
+        func be32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset]) << 24 | UInt32(data[offset + 1]) << 16
+                | UInt32(data[offset + 2]) << 8 | UInt32(data[offset + 3])
+        }
         var instructions = 0
         var covered = 0
         for function in kept {
@@ -118,8 +136,8 @@ enum Lifter {
             }
         }
 
-        return Report(pdataEntries: entries, functions: kept.count,
-                      skipped: skipped, instructions: instructions,
+        return Report(pdataEntries: found.entries, functions: kept.count,
+                      skipped: found.skipped, instructions: instructions,
                       covered: covered)
     }
 }

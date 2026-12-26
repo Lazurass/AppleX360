@@ -635,7 +635,12 @@ struct ContentView: View {
                                                     appendLog("[lift] .pdata entries=\(report.pdataEntries) functions discovered=\(report.functions) skipped=\(report.skipped)")
                                                     appendLog("[lift] instructions=\(report.instructions) decoder primary-opcode coverage \(report.coveragePercent)%")
                                                 }
-                                                appendLog("[lift] STOP: full Swift translator not built yet")
+                                                if let translated = Translator.translate(url: peURL, info: pe) {
+                                                    appendLog("[lift] translated \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented -> lifted.c (\(translated.bytes) bytes)")
+                                                } else {
+                                                    appendLog("[lift] translator failed: no functions discovered")
+                                                }
+                                                appendLog("[lift] STOP: integer-core slice only; compile/runtime not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
