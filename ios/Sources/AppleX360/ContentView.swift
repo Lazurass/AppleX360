@@ -550,12 +550,13 @@ struct ContentView: View {
                             do {
                                 let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
                                 appendLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
-                                appendLog("[decrypt] optional ids: " + info.optionalHeaders.map { "0x" + String($0.id, radix: 16) }.joined(separator: " "))
+                                appendLog("[decrypt] entry=0x\(String(info.entryPoint, radix: 16)) base=0x\(String(info.imageBase, radix: 16)) title=\(String(format: "%08X", info.titleID))")
+                                appendLog("[decrypt] encryption=\(info.encryption) compression=\(info.compression) image=\(info.imageSize) load=0x\(String(info.loadAddress, radix: 16)) pages=\(info.pageDescriptors)")
                             } catch {
                                 appendLog("[decrypt] header parse failed: \(error.localizedDescription)")
                             }
                             stageState[3] = "stop"
-                            appendLog("[decrypt] STOP: header parsed, unpack/decrypt not built yet.")
+                            appendLog("[decrypt] STOP: needs retail key (bring your own, never bundled) + LZX unpack.")
                         } else {
                             stageState[2] = "stop"
                             appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
