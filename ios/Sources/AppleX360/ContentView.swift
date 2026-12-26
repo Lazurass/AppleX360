@@ -12,6 +12,7 @@ struct ContentView: View {
     private let stages = ["Inspect", "Extract", "Verify", "Decrypt", "Lift", "Compile", "Package"]
 
     @AppStorage("accentName") private var accentName = "Xbox Green"
+    @AppStorage("retailKeyHex") private var retailKeyHex = ""
     @State private var tab = 0
     @State private var stageState: [Int: String] = [:]
     @State private var log = "[inspect] ready\n[engine] recomp, not emu\n[profile] exact match only\n[sign] external, your app"
@@ -358,6 +359,27 @@ struct ContentView: View {
                     }
                 }
             }
+            sectionLabel("DECRYPT")
+            glass {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        iconTile("key.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Retail key").font(.headline)
+                            Text("Bring your own — never bundled").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(retailKeyHex.filter { $0.isHexDigit }.count == 32 ? "Set" : "Not set")
+                            .foregroundStyle(accent).fontWeight(.semibold)
+                    }
+                    SecureField("32 hex characters", text: $retailKeyHex)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.footnote, design: .monospaced))
+                        .padding(12)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
             sectionLabel("STORAGE")
             glass {
                 VStack(spacing: 10) {
@@ -556,7 +578,26 @@ struct ContentView: View {
                                 appendLog("[decrypt] header parse failed: \(error.localizedDescription)")
                             }
                             stageState[3] = "stop"
-                            appendLog("[decrypt] STOP: needs retail key (bring your own, never bundled) + LZX unpack.")
+                            if retailKeyHex.filter({ $0.isHexDigit }).count == 32 {
+                                    do {
+                                        let xexData = try Data(contentsOf: xexURL)
+                                        let pe = try Decryptor.unpack(xex: xexData, retailKeyHex: retailKeyHex)
+                                        let peURL = xexURL.deletingLastPathComponent().appendingPathComponent("basefile.pe")
+                                        try pe.write(to: peURL)
+                                        let magic = pe.prefix(2).map { String(format: "%02X", $0) }.joined()
+                                        appendLog("[decrypt] unpacked basefile.pe \(pe.count) bytes magic=\(magic)")
+                                        if magic == "4D5A" {
+                                            completedStages = 4
+                                            appendLog("[decrypt] MZ PE confirmed — decrypt done")
+                                        } else {
+                                            appendLog("[decrypt] STOP: no MZ, wrong key or layout")
+                                        }
+                                    } catch {
+                                        appendLog("[decrypt] STOP: unpack failed \(error)")
+                                    }
+                                } else {
+                                    appendLog("[decrypt] STOP: set retail key in Settings > Decrypt")
+                                }
                         } else {
                             stageState[2] = "stop"
                             appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
