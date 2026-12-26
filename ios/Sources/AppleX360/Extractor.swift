@@ -55,7 +55,12 @@ enum DumpExtractor {
             let root = read(at: base + UInt64(rootSector) * sectorSize, length: Int(rootSize))
             stack.append((root, 0, ""))
         }
+        var visited = Set<String>()
         while let node = stack.popLast() {
+            if out.count > 200_000 { break }
+            let visitKey = "\(node.prefix)#\(node.offset)#\(node.data.count)"
+            if visited.contains(visitKey) { continue }
+            visited.insert(visitKey)
             let data = node.data
             let at = node.offset * 4
             guard at + 14 <= data.count else { continue }
@@ -71,7 +76,7 @@ enum DumpExtractor {
             out.append(Entry(path: path, sector: sector, size: size, isDir: isDir))
             if left != 0xFFFF { stack.append((data, left, node.prefix)) }
             if right != 0xFFFF { stack.append((data, right, node.prefix)) }
-            if isDir && size > 0 {
+            if isDir && size > 0 && size < 64 * 1024 * 1024 {
                 let sub = read(at: base + UInt64(sector) * sectorSize, length: Int(size))
                 stack.append((sub, 0, path + "/"))
             }

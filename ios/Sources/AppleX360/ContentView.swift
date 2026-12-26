@@ -50,6 +50,15 @@ struct ContentView: View {
             settings.tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(3)
         }
         .tint(accent)
+        .onAppear {
+            if log.isEmpty {
+                let previous = LogStore.read()
+                if !previous.isEmpty {
+                    log = previous.suffix(4000).description
+                }
+                appendLog("[app] session started")
+            }
+        }
         .animation(.easeInOut(duration: 0.35), value: accentName)
         .preferredColorScheme(.dark)
         .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item]) { result in
@@ -250,6 +259,15 @@ struct ContentView: View {
                     ProgressView(value: Double(stageState.values.filter { $0 == "done" }.count),
                                  total: Double(stages.count))
                         .tint(accent)
+        .onAppear {
+            if log.isEmpty {
+                let previous = LogStore.read()
+                if !previous.isEmpty {
+                    log = previous.suffix(4000).description
+                }
+                appendLog("[app] session started")
+            }
+        }
                     Text("Xenon → ARM64").font(.title).fontWeight(.bold)
                     Text("Xenos → Metal • no JIT").foregroundStyle(.secondary)
                     if let pickedName {
@@ -350,12 +368,33 @@ struct ContentView: View {
                         Text(storageText).foregroundStyle(.secondary)
                     }
                     ProgressView(value: storageUsedFraction).tint(accent)
+        .onAppear {
+            if log.isEmpty {
+                let previous = LogStore.read()
+                if !previous.isEmpty {
+                    log = previous.suffix(4000).description
+                }
+                appendLog("[app] session started")
+            }
+        }
                 }
             }
             sectionLabel("ABOUT")
             glass {
                 VStack(spacing: 0) {
                     settingRow("info.circle.fill", "Version", version)
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    ShareLink(item: LogStore.fileURL) {
+                        HStack(spacing: 12) {
+                            iconTile("doc.text.fill")
+                            Text("Logs").font(.headline).foregroundStyle(.white)
+                            Spacer()
+                            Text("Share").foregroundStyle(.secondary)
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption).foregroundStyle(accent)
+                        }
+                        .padding(.vertical, 10)
+                    }
                     Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
                     Link(destination: URL(string: "https://github.com/Lazurass")!) {
                         HStack(spacing: 12) {
@@ -449,6 +488,7 @@ struct ContentView: View {
 
     private func appendLog(_ line: String) {
         log += (log.isEmpty ? "" : "\n") + line
+        LogStore.append(line)
     }
 
     private func inspect(_ url: URL) {
