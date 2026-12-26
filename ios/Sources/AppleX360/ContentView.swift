@@ -547,8 +547,15 @@ struct ContentView: View {
                         if let profile = Profiles.match(sha256: result.sha256) {
                             stageState[2] = "done"
                             appendLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
+                            do {
+                                let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
+                                appendLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
+                                appendLog("[decrypt] optional ids: " + info.optionalHeaders.map { "0x" + String($0.id, radix: 16) }.joined(separator: " "))
+                            } catch {
+                                appendLog("[decrypt] header parse failed: \(error.localizedDescription)")
+                            }
                             stageState[3] = "stop"
-                            appendLog("[decrypt] STOP: XEX unpack is next stage, not built yet.")
+                            appendLog("[decrypt] STOP: header parsed, unpack/decrypt not built yet.")
                         } else {
                             stageState[2] = "stop"
                             appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
