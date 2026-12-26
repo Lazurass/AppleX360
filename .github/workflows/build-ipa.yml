@@ -8,6 +8,9 @@ on:
       - ".github/workflows/build-ipa.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -43,3 +46,9 @@ jobs:
         with:
           name: AppleX360-unsigned
           path: ios/AppleX360-unsigned.ipa
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="beta-${{ github.run_number }}"
+          gh release create "$TAG" ios/AppleX360-unsigned.ipa --title "AppleX360 v0.1.0 ($TAG)" --notes "Unsigned IPA. Sideload it. Home/Library/Build/Settings, Liquid Glass, color options." --prerelease || gh release upload "$TAG" ios/AppleX360-unsigned.ipa --clobber
