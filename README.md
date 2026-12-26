@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" width="260" alt="AppleX360 logo"></p>
+<p align="center"><img src="assets/logo-rounded.png" width="260" alt="AppleX360 logo"></p>
 
 <h1 align="center">AppleX360 - Xbox 360 on iPhone</h1>
 
