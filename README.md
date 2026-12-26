@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="180" alt="AppleX360 logo"></p>
+
 # AppleX360
 
 
