@@ -592,7 +592,21 @@ struct ContentView: View {
                                             if let pe = try? PeInfo.parse(url: peURL) {
                                                 appendLog("[lift] PE machine=0x\(String(pe.machine, radix: 16)) sections=\(pe.sectionCount) entryRVA=0x\(String(pe.entryRVA, radix: 16)) base=0x\(String(pe.imageBase, radix: 16))")
                                                 appendLog("[lift] " + pe.sections.map { "\($0.name)@0x\(String($0.virtualAddress, radix: 16)) \($0.virtualSize)" }.joined(separator: " "))
-                                                appendLog("[lift] STOP: PPC analysis next, lifter not built yet")
+                                                if let text = pe.sections.first(where: { $0.name == ".text" }),
+                                                   let peData = try? Data(contentsOf: peURL) {
+                                                    let start = Int(text.rawPointer)
+                                                    let end = min(start + Int(text.rawSize), peData.count)
+                                                    var blr = 0, branches = 0, words = 0
+                                                    var i = start
+                                                    while i + 4 <= end {
+                                                        let w = UInt32(peData[i]) << 24 | UInt32(peData[i + 1]) << 16 | UInt32(peData[i + 2]) << 8 | UInt32(peData[i + 3])
+                                                        if w == 0x4E800020 { blr += 1 }
+                                                        if w >> 26 == 18 { branches += 1 }
+                                                        words += 1; i += 4
+                                                    }
+                                                    appendLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
+                                                }
+                                                appendLog("[lift] STOP: function discovery next, lifter not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
