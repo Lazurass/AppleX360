@@ -1,0 +1,45 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - "assets/**"
+      - ".github/workflows/build-ipa.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Decode app icon
+        run: base64 -d assets/logo.png.b64 > ios/Sources/AppleX360/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+      - name: Generate project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Build (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project AppleX360.xcodeproj \
+            -scheme AppleX360 \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          APP=$(find DerivedData -name "AppleX360.app" -type d | head -1)
+          test -n "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry AppleX360-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AppleX360-unsigned
+          path: ios/AppleX360-unsigned.ipa
