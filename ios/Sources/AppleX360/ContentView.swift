@@ -356,11 +356,25 @@ struct ContentView: View {
                     Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
                     Link(destination: URL(string: "https://github.com/Lazurass")!) {
                         HStack(spacing: 12) {
-                            iconTile("chevron.left.forwardslash.chevron.right")
-                            Text("GitHub").font(.headline).foregroundStyle(.white)
+                            AsyncImage(url: URL(string: "https://github.com/Lazurass.png")) { image in
+                                image.resizable().scaledToFill()
+                            } placeholder: {
+                                ZStack {
+                                    Circle().fill(accent.opacity(0.25))
+                                    Image(systemName: "person.fill").foregroundStyle(accent)
+                                }
+                            }
+                            .frame(width: 46, height: 46)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(accent.opacity(0.6), lineWidth: 2))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Lazurass").font(.headline).foregroundStyle(.white)
+                                Text("github.com/Lazurass")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Text("Lazurass").foregroundStyle(.secondary)
-                            Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption).fontWeight(.bold).foregroundStyle(accent)
                         }
                         .padding(.vertical, 10)
                     }
