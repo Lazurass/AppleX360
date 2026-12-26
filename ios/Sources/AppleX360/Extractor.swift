@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// XDVDFS extractor — walks the directory tree of an XGD image and pulls
@@ -86,7 +87,7 @@ enum DumpExtractor {
 
     /// Extracts default.xex into Documents/extracted, returns file count
     /// of the whole image listing.
-    static func extractDefaultXex(url: URL) throws -> (files: Int, bytes: Int) {
+    static func extractDefaultXex(url: URL) throws -> (files: Int, bytes: Int, sha256: String) {
         let all = try entries(url: url)
         let files = all.filter { !$0.isDir }
         guard let xex = files.first(where: { $0.path.lowercased() == "default.xex" }) else {
@@ -111,13 +112,15 @@ enum DumpExtractor {
         defer { try? outHandle.close() }
         var remaining = Int(xex.size)
         var written = 0
+        var hasher = SHA256()
         while remaining > 0 {
             let chunk = try handle.read(upToCount: min(1024 * 1024, remaining)) ?? Data()
             if chunk.isEmpty { break }
+            hasher.update(data: chunk)
             try outHandle.write(contentsOf: chunk)
             written += chunk.count
             remaining -= chunk.count
         }
-        return (files.count, written)
+        return (files.count, written, hasher.finalize().map { String(format: "%02x", $0) }.joined())
     }
 }

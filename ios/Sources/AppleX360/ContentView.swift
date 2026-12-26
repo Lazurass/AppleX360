@@ -543,8 +543,9 @@ struct ContentView: View {
                     await MainActor.run {
                         stageState[1] = "done"
                         appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
+                        appendLog("[verify] default.xex sha256=\(result.sha256)")
                         stageState[2] = "stop"
-                        appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
+                        appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
                         appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
                         status = "Stopped"
                     }
