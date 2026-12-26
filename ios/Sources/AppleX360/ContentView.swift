@@ -605,11 +605,20 @@ struct ContentView: View {
                                                         words += 1; i += 4
                                                     }
                                                     appendLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
+                                                    var ops: [UInt32: Int] = [:]
+                                                    i = start
+                                                    while i + 4 <= end {
+                                                        let w = UInt32(peData[i]) << 24 | UInt32(peData[i + 1]) << 16 | UInt32(peData[i + 2]) << 8 | UInt32(peData[i + 3])
+                                                        ops[w >> 26, default: 0] += 1
+                                                        i += 4
+                                                    }
+                                                    let top = ops.sorted { $0.value > $1.value }.prefix(12)
+                                                    appendLog("[lift] opcodes " + top.map { "\($0.key):\($0.value)" }.joined(separator: " "))
                                                 }
                                                 if let pdata = pe.sections.first(where: { $0.name == ".pdata" }) {
                                                     appendLog("[lift] .pdata entries~\(pdata.rawSize / 8) (function table)")
                                                 }
-                                                appendLog("[lift] STOP: lifter core next, not built yet")
+                                                appendLog("[lift] STOP: decoder coverage next, not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
