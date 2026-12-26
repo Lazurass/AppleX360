@@ -580,14 +580,14 @@ struct ContentView: View {
                             stageState[3] = "stop"
                             if retailKeyHex.filter({ $0.isHexDigit }).count == 32 {
                                     do {
-                                        let xexData = try Data(contentsOf: xexURL)
+                                        let xexData = try Data(contentsOf: XexInfo.extractedXexURL())
                                         let pe = try Decryptor.unpack(xex: xexData, retailKeyHex: retailKeyHex)
-                                        let peURL = xexURL.deletingLastPathComponent().appendingPathComponent("basefile.pe")
+                                        let peURL = XexInfo.extractedXexURL().deletingLastPathComponent().appendingPathComponent("basefile.pe")
                                         try pe.write(to: peURL)
                                         let magic = pe.prefix(2).map { String(format: "%02X", $0) }.joined()
                                         appendLog("[decrypt] unpacked basefile.pe \(pe.count) bytes magic=\(magic)")
                                         if magic == "4D5A" {
-                                            completedStages = 4
+                                            stageState[3] = "done"
                                             appendLog("[decrypt] MZ PE confirmed — decrypt done")
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
