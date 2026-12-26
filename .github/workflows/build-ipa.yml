@@ -16,7 +16,7 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Decode app icon
-        run: base64 -d assets/logo.png.b64 > ios/Sources/AppleX360/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+        run: python3 -c "import base64,pathlib;pathlib.Path('ios/Sources/AppleX360/Assets.xcassets/AppIcon.appiconset/icon-1024.png').write_bytes(base64.b64decode(pathlib.Path('assets/logo.png.b64').read_bytes()))"
       - name: Generate project
         working-directory: ios
         run: xcodegen generate
