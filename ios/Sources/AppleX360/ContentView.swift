@@ -606,7 +606,10 @@ struct ContentView: View {
                                                     }
                                                     appendLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
                                                 }
-                                                appendLog("[lift] STOP: function discovery next, lifter not built yet")
+                                                if let pdata = pe.sections.first(where: { $0.name == ".pdata" }) {
+                                                    appendLog("[lift] .pdata entries~\(pdata.rawSize / 8) (function table)")
+                                                }
+                                                appendLog("[lift] STOP: lifter core next, not built yet")
                                             }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
