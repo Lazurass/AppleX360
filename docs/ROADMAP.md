@@ -5,8 +5,9 @@ the real thing — no fake stages, no "games run" claims before they do.
 
 1. **Inspect** ✅ XEX2 / XGD-XDVDFS / ISO9660 / GOD identification, builder
    UI, resumable pipeline, exact-profile format, iOS guest shell.
-2. **Extract** — XDVDFS directory walk; pull `default.xex` + data from
-   XGD1/2/3 images; GOD container unpack.
+2. **Extract** 🚧 XDVDFS directory walk + `default.xex` extraction done
+   (Python + Swift, tested on synthetic image); full data extraction
+   and GOD container unpack next.
 3. **Decrypt** — XEX unpack (bring your own dump; no keys in-repo).
 4. **Lift** — Xenon PPC64 BE + VMX128 → ARM64 AOT, function-boundary
    analysis driven by the exact profile.

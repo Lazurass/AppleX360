@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var dumps: [(name: String, kind: String)] = []
     @State private var pickedName: String?
     @State private var pickedKind: String?
+    @State private var pickedURL: URL?
 
     private var accent: Color {
         switch accentName {
@@ -339,14 +340,16 @@ struct ContentView: View {
                     }
                 }
             }
-            sectionLabel("GENERAL")
+            sectionLabel("STORAGE")
             glass {
-                VStack(spacing: 0) {
-                    settingRow("key.fill", "Signing", "External")
-                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
-                    settingRow("doc.text.magnifyingglass", "Profiles", "Exact only")
-                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
-                    settingRow("internaldrive.fill", "Storage", "On device")
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        iconTile("internaldrive.fill")
+                        Text("Free space").font(.headline)
+                        Spacer()
+                        Text(storageText).foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: storageUsedFraction).tint(accent)
                 }
             }
             sectionLabel("ABOUT")
@@ -409,6 +412,27 @@ struct ContentView: View {
         .padding(.vertical, 10)
     }
 
+    private var storageValues: (free: Int64, total: Int64) {
+        let attrs = try? FileManager.default.attributesOfFileSystem(
+            forPath: NSHomeDirectory())
+        let free = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        let total = (attrs?[.systemSize] as? NSNumber)?.int64Value ?? 0
+        return (free, total)
+    }
+
+    private var storageText: String {
+        let v = storageValues
+        let fmt = ByteCountFormatter()
+        fmt.countStyle = .file
+        return "\(fmt.string(fromByteCount: v.free)) free of \(fmt.string(fromByteCount: v.total))"
+    }
+
+    private var storageUsedFraction: Double {
+        let v = storageValues
+        guard v.total > 0 else { return 0 }
+        return Double(v.total - v.free) / Double(v.total)
+    }
+
     private var version: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
@@ -433,6 +457,7 @@ struct ContentView: View {
         stageState = [:]
         status = "Inspecting"
         pickedName = url.lastPathComponent
+        pickedURL = url
         do {
             let result = try DumpInspector.inspect(url: url)
             pickedKind = result.kind
@@ -468,9 +493,22 @@ struct ContentView: View {
             appendLog("[extract] bare XEX: nothing to extract")
             stageState[2] = "stop"
             appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
+        } else if kind == "xgd-image", let url = pickedURL {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let result = try DumpExtractor.extractDefaultXex(url: url)
+                stageState[1] = "done"
+                appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
+                stageState[2] = "stop"
+                appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
+            } catch {
+                stageState[1] = "stop"
+                appendLog("[extract] STOP: \(error.localizedDescription)")
+            }
         } else {
             stageState[1] = "stop"
-            appendLog("[extract] STOP: extraction from \(kind) is roadmap stage 2, not built yet.")
+            appendLog("[extract] STOP: extraction from \(kind) not built yet (GOD unpack next).")
         }
         appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
         status = "Stopped"

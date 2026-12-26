@@ -11,6 +11,7 @@ import json
 import os
 import sys
 
+from .extract import Xdvdfs
 from .inspect import inspect, sha256
 
 STAGES = ("inspect", "extract", "verify", "decrypt", "lift", "compile", "package")
@@ -75,9 +76,16 @@ class Pipeline:
         if kind == "xex2":
             self.log("  bare XEX: nothing to extract")
             return
+        if kind == "xgd-image":
+            outdir = os.path.join(self.workdir, "extracted")
+            with Xdvdfs(self.dump) as fs:
+                entries = fs.entries()
+                written = fs.extract_all(outdir)
+            self.state["facts"]["extracted_files"] = len(written)
+            self.log(f"  {len(entries)} entries, extracted {len(written)} files to {outdir}")
+            return
         raise StageNotBuilt(
-            f"extraction from {kind} images is not built yet "
-            "(XDVDFS directory walk is roadmap stage 2)"
+            f"extraction from {kind} is not built yet (GOD unpack is next)"
         )
 
     def stage_verify(self) -> None:
