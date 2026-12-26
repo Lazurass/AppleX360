@@ -1,7 +1,10 @@
-<p align="center"><img src="assets/logo.png" width="180" alt="AppleX360 logo"></p>
+<p align="center"><img src="assets/logo.png" width="260" alt="AppleX360 logo"></p>
 
-# AppleX360
+<h1 align="center">AppleX360 - Xbox 360 on iPhone</h1>
 
+<p align="center">Your Xbox 360 dump, native on iPhone. Recomp, not emulator.</p>
+
+<p align="center"><a href="https://github.com/Lazurass/AppleX360/releases">Releases</a> · <a href="https://github.com/Lazurass/AppleX360/issues">Issues</a></p>
 
 **Your Xbox 360 dump, native on iPhone.**
 
