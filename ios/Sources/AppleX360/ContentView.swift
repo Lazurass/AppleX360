@@ -310,43 +310,89 @@ struct ContentView: View {
 
     private var settings: some View {
         screen("Settings") {
+            sectionLabel("APPEARANCE")
             glass {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Appearance").font(.headline)
-                    Text("Liquid Glass • pick ur color").font(.subheadline).foregroundStyle(.secondary)
-                    HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        iconTile("paintpalette.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Accent color").font(.headline)
+                            Text("Liquid Glass").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(accentName).font(.subheadline).fontWeight(.semibold).foregroundStyle(accent)
+                    }
+                    HStack(spacing: 12) {
                         ForEach(colorOptions, id: \.name) { option in
                             Button { accentName = option.name } label: {
-                                Circle().fill(option.color).frame(width: 34, height: 34)
-                                    .overlay(
-                                        Circle().stroke(.white,
-                                                        lineWidth: accentName == option.name ? 3 : 0)
-                                    )
+                                Circle().fill(option.color).frame(width: 38, height: 38)
+                                    .overlay(Circle().stroke(.white, lineWidth: accentName == option.name ? 3 : 0))
+                                    .overlay {
+                                        if accentName == option.name {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption).fontWeight(.black).foregroundStyle(.black)
+                                        }
+                                    }
                             }
                             .accessibilityLabel(option.name)
                         }
                     }
-                    HStack(spacing: 8) {
-                            Circle().fill(accent).frame(width: 12, height: 12)
-                            Text(accentName).font(.footnote).fontWeight(.semibold).foregroundStyle(accent)
-                            Text("— applies everywhere").font(.footnote).foregroundStyle(.secondary)
-                        }
                 }
             }
-            row("Signing", "External — no Apple ID inside")
-            row("Profiles", "Exact match only")
-            row("Storage", "Dumps stay on device")
+            sectionLabel("GENERAL")
             glass {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("About").font(.headline)
-                    Text("AppleX360 v\(version) • by Lazurass")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Link("github.com/Lazurass",
-                         destination: URL(string: "https://github.com/Lazurass")!)
-                        .fontWeight(.semibold)
+                VStack(spacing: 0) {
+                    settingRow("key.fill", "Signing", "External")
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    settingRow("doc.text.magnifyingglass", "Profiles", "Exact only")
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    settingRow("internaldrive.fill", "Storage", "On device")
                 }
             }
+            sectionLabel("ABOUT")
+            glass {
+                VStack(spacing: 0) {
+                    settingRow("info.circle.fill", "Version", version)
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    Link(destination: URL(string: "https://github.com/Lazurass")!) {
+                        HStack(spacing: 12) {
+                            iconTile("chevron.left.forwardslash.chevron.right")
+                            Text("GitHub").font(.headline).foregroundStyle(.white)
+                            Spacer()
+                            Text("Lazurass").foregroundStyle(.secondary)
+                            Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+            Text("AppleX360 by Lazurass — recomp, not emu.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text).font(.caption).fontWeight(.bold).tracking(2)
+            .foregroundStyle(.secondary).padding(.leading, 6)
+    }
+
+    private func iconTile(_ symbol: String) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10).fill(accent.opacity(0.22))
+                .frame(width: 40, height: 40)
+            Image(systemName: symbol).foregroundStyle(accent)
+        }
+    }
+
+    private func settingRow(_ symbol: String, _ title: String, _ value: String) -> some View {
+        HStack(spacing: 12) {
+            iconTile(symbol)
+            Text(title).font(.headline)
+            Spacer()
+            Text(value).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 10)
     }
 
     private var version: String {
