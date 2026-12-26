@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AppleX360</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #f2f5ec; min-height: 100vh; padding: 28px clamp(16px, 4vw, 56px);
+    background:
+      radial-gradient(900px 500px at 85% -10%, rgba(155,240,11,.20), transparent 60%),
+      radial-gradient(700px 500px at -10% 110%, rgba(16,124,16,.35), transparent 60%),
+      linear-gradient(135deg, #0c1206, #1a2410 55%, #0a0f05);
+  }
+  header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 26px; }
+  .logo { font-size: 22px; letter-spacing: .35em; font-weight: 300; }
+  .logo b { color: #9bf00b; font-weight: 800; letter-spacing: .12em; }
+  .sign { color: #b9c4a8; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 18px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: rgba(24,32,16,.72); border: 1px solid rgba(200,230,160,.16);
+    border-radius: 22px; padding: 28px; backdrop-filter: blur(8px);
+  }
+  .kicker { color: #9bf00b; font-size: 12px; font-weight: 700; letter-spacing: .14em; margin-bottom: 14px; }
+  h1 { font-size: clamp(34px, 4.6vw, 56px); line-height: 1.08; font-weight: 650; }
+  h1 em { font-style: italic; }
+  .sub { color: #ccd6ba; margin: 18px 0 22px; font-size: 16px; line-height: 1.45; }
+  .chips { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 22px; }
+  .chip { border: 1px solid rgba(200,230,160,.25); border-radius: 999px; padding: 8px 16px; font-size: 14px; color: #e6edd8; }
+  .actions { display: flex; gap: 14px; flex-wrap: wrap; }
+  button { font: inherit; cursor: pointer; border-radius: 16px; padding: 16px 30px; font-weight: 700; border: 1px solid rgba(200,230,160,.25); background: rgba(40,52,26,.8); color: #f2f5ec; }
+  button.primary { background: linear-gradient(180deg, #b6ff2e, #7ed321); color: #14240a; border: none; letter-spacing: .04em; }
+  button:active { transform: scale(.98); }
+  h2 { font-size: 12px; letter-spacing: .3em; color: #dfe8cd; margin-bottom: 16px; }
+  .stage { display: flex; align-items: center; gap: 12px; padding: 7px 0; color: #c9d4b4; }
+  .stage .n { width: 22px; height: 22px; border-radius: 50%; background: #2c3a1c; display: grid; place-items: center; font-size: 12px; color: #eaf2da; flex: none; }
+  .stage.done { color: #eaffd0; } .stage.done .n { background: #107c10; }
+  .stage.stop { color: #ffd9a8; } .stage.stop .n { background: #8a5a12; }
+  .tool { display: flex; justify-content: space-between; padding: 6px 0; color: #d7e0c4; }
+  .ready { color: #7ee787; } .missing { color: #f0b429; }
+  .link { background: none; border: none; padding: 0; color: #9bf00b; font-weight: 700; }
+  .logcard { margin-top: 18px; }
+  .loghead { display: flex; gap: 18px; align-items: baseline; margin-bottom: 12px; }
+  .loghead .spacer { flex: 1; }
+  .loghead button { background: none; border: none; padding: 0; color: #b9c4a8; font-weight: 600; }
+  .loghead button.export { color: #9bf00b; }
+  #log {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px;
+    line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+    background: rgba(10,14,6,.55); border-radius: 14px; padding: 16px;
+    height: 150px; overflow-y: auto; color: #dfe8cd;
+  }
+  footer { color: #93a37c; font-size: 13px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Apple<b>X360</b></div>
+  <div class="sign">sign externally &nbsp;•&nbsp; no Apple ID inside</div>
+</header>
+
+<div class="grid">
+  <section class="card">
+    <div class="kicker">XBOX 360 → NATIVE iOS ENGINE</div>
+    <h1>Your Xbox 360 dump,<br><em>native on iPhone.</em></h1>
+    <p class="sub">Recompiled ahead of time into a native ARM64 guest for iPhone.<br>
+    Quietly, exactly, no emulator, no JIT.</p>
+    <div class="chips">
+      <span class="chip">Exact profiles</span>
+      <span class="chip">Bring your own dump</span>
+      <span class="chip">iOS 17+</span>
+    </div>
+    <div class="actions">
+      <button class="primary" id="build">▶&nbsp; BUILD GAME</button>
+      <button id="inspect">Inspect ISO</button>
+    </div>
+    <input type="file" id="file" hidden>
+  </section>
+
+  <div>
+    <section class="card" style="margin-bottom:18px">
+      <h2>BUILD PIPELINE</h2>
+      <div id="stages"></div>
+    </section>
+    <section class="card">
+      <div style="display:flex;justify-content:space-between;align-items:baseline">
+        <h2>TOOLS</h2><button class="link" id="check">Check tools</button>
+      </div>
+      <div id="tools"><div class="tool"><span>Python</span><span class="missing">unknown</span></div>
+      <div class="tool"><span>clang + ld64.lld</span><span class="missing">unknown</span></div>
+      <div class="tool"><span>Node</span><span class="missing">unknown</span></div></div>
+    </section>
+  </div>
+</div>
+
+<section class="card logcard">
+  <div class="loghead">
+    <h2 style="margin:0">LOG</h2><span id="status" style="color:#b9c4a8">Ready</span>
+    <span class="spacer"></span>
+    <button id="copy">Copy</button><button id="clear">Clear</button>
+    <button class="export" id="export">Export log</button>
+  </div>
+  <div id="log"></div>
+</section>
+
+<footer>Unsigned guest + data folder out — signing stays in your external app.</footer>
+
+<script>
+const STAGES = ["Inspect","Extract","Verify","Decrypt","Lift","Compile","Package"];
+const stagesEl = document.getElementById("stages");
+stagesEl.innerHTML = STAGES.map((s,i)=>
+  `<div class="stage" id="stage-${i}"><span class="n">${i+1}</span>${s}</div>`).join("");
+const logEl = document.getElementById("log");
+const statusEl = document.getElementById("status");
+let picked = null, pickedInfo = null;
+
+function log(msg) { logEl.textContent += msg + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+function setStage(i, cls) { document.getElementById("stage-"+i).className = "stage " + cls; }
+function resetStages() { STAGES.forEach((_,i)=>setStage(i,"")); }
+
+log("Welcome. Build game from ISO runs inspect → extract → verify → decrypt → lift → compile → package (resumable).");
+log("Supported profiles: see profiles/. Bring your own dump.");
+
+async function slice(file, offset, length) {
+  if (offset >= file.size) return new Uint8Array();
+  return new Uint8Array(await file.slice(offset, offset+length).arrayBuffer());
+}
+const text = bytes => new TextDecoder("latin1").decode(bytes);
+
+async function inspectFile(file) {
+  const head = text(await slice(file, 0, 4));
+  if (head === "XEX2") {
+    const h = await slice(file, 0, 24);
+    const view = new DataView(h.buffer, h.byteOffset, h.byteLength);
+    return { kind: "xex2", detail:
+      `header_size=0x${view.getUint32(8).toString(16)} ` +
+      `security_offset=0x${view.getUint32(16).toString(16)} ` +
+      `optional_headers=${view.getUint32(20)}` };
+  }
+  if (["CON ","LIVE","PIRS"].includes(head))
+    return { kind: "god-" + head.trim().toLowerCase(), detail: "GOD container" };
+  for (const partition of [0, 0xFDA0000, 0xFD90000, 0x2080000, 0x18300000]) {
+    const magic = text(await slice(file, partition + 0x10000, 20));
+    if (magic === "MICROSOFT*XBOX*MEDIA")
+      return { kind: "xgd-image", detail: `XDVDFS partition @ 0x${partition.toString(16)}` };
+  }
+  if (text(await slice(file, 32769, 5)) === "CD001")
+    return { kind: "iso9660", detail: "ISO9660 image (no XDVDFS partition found)" };
+  return { kind: "unknown", detail: "not XEX2, XGD/XDVDFS, ISO9660, or GOD" };
+}
+
+const fileInput = document.getElementById("file");
+document.getElementById("inspect").onclick = () => fileInput.click();
+fileInput.onchange = async () => {
+  picked = fileInput.files[0];
+  if (!picked) return;
+  resetStages(); statusEl.textContent = "Inspecting";
+  log(`[inspect] ${picked.name} (${(picked.size/1048576).toFixed(1)} MiB)`);
+  pickedInfo = await inspectFile(picked);
+  log(`[inspect] kind=${pickedInfo.kind} — ${pickedInfo.detail}`);
+  if (pickedInfo.kind === "unknown") { setStage(0, "stop"); statusEl.textContent = "Stopped"; }
+  else { setStage(0, "done"); statusEl.textContent = "Ready"; }
+};
+
+document.getElementById("build").onclick = () => {
+  if (!picked || !pickedInfo) { log("[build] Pick a dump first: Inspect ISO."); fileInput.click(); return; }
+  if (pickedInfo.kind === "unknown") { log("[build] STOP: unrecognized dump."); return; }
+  statusEl.textContent = "Building";
+  if (pickedInfo.kind === "xex2") {
+    setStage(1, "done"); log("[extract] bare XEX: nothing to extract");
+    setStage(2, "stop");
+    log("[verify] STOP: no exact profile matched yet — add one in profiles/ for this exact build. Unknown builds are never guessed.");
+  } else {
+    setStage(1, "stop");
+    log(`[extract] STOP: extraction from ${pickedInfo.kind} is roadmap stage 2, not built yet.`);
+  }
+  log("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet (docs/ROADMAP.md). No fake build.");
+  statusEl.textContent = "Stopped";
+};
+
+async function checkTools() {
+  try {
+    const res = await fetch("/api/tools");
+    if (!res.ok) throw new Error(res.status);
+    const t = await res.json();
+    const row = (label, tool) =>
+      `<div class="tool"><span>${label}</span><span class="${tool.ready ? "ready" : "missing"}">● ${tool.ready ? "ready" : "missing"}</span></div>`;
+    document.getElementById("tools").innerHTML =
+      row(t.python.version || "Python", t.python) +
+      row("clang + ld64.lld", t.clang) +
+      row(t.node.version ? "Node " + t.node.version : "Node", t.node);
+    log("[tools] checked: " + [t.python, t.clang, t.node].map(x => x.version || "missing").join(" · "));
+  } catch {
+    log("[tools] server not reachable — run: python3 server.py");
+  }
+}
+document.getElementById("check").onclick = checkTools;
+checkTools();
+
+document.getElementById("copy").onclick = () => navigator.clipboard.writeText(logEl.textContent);
+document.getElementById("clear").onclick = () => { logEl.textContent = ""; };
+document.getElementById("export").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([logEl.textContent], { type: "text/plain" }));
+  a.download = "applex360.log"; a.click(); URL.revokeObjectURL(a.href);
+};
+</script>
+</body>
+</html>

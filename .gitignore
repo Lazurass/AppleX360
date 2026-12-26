@@ -1,0 +1,9 @@
+build/
+__pycache__/
+*.pyc
+.DS_Store
+# Game data never enters this repo
+*.iso
+*.xex
+*.god
+*.ipa
