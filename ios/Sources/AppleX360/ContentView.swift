@@ -9,6 +9,17 @@ import UIKit
 /// lifted and recompiled to native ARM64 ahead of time, Xenos → Metal,
 /// no JIT. Unbuilt pipeline stages stop honestly — never a fake build.
 struct ContentView: View {
+    /// Dump types for the Files picker. Explicit extensions so .iso/.xex
+    /// (and GOD containers, often extensionless or .god) are tappable
+    /// instead of greyed out; .data fallback keeps anything else selectable.
+    /// (.item alone is abstract and can grey files out.)
+    private static let dumpTypes: [UTType] = {
+        var types = ["iso", "xex", "god", "bin", "img"]
+            .compactMap { UTType(filenameExtension: $0) }
+        types.append(.data)
+        return types
+    }()
+
     private let stages = ["Inspect", "Extract", "Verify", "Decrypt", "Lift", "Compile", "Package"]
 
     @AppStorage("accentName") private var accentName = "Xbox Green"
@@ -62,8 +73,10 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.35), value: accentName)
         .preferredColorScheme(.dark)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .item]) { result in
-            if case .success(let url) = result { inspect(url) }
+        .fileImporter(isPresented: $picking,
+                      allowedContentTypes: Self.dumpTypes,
+                      allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first { inspect(url) }
         }
     }
 
