@@ -589,6 +589,11 @@ struct ContentView: View {
                                         if magic == "4D5A" {
                                             stageState[3] = "done"
                                             appendLog("[decrypt] MZ PE confirmed — decrypt done")
+                                            if let pe = try? PeInfo.parse(url: peURL) {
+                                                appendLog("[lift] PE machine=0x\(String(pe.machine, radix: 16)) sections=\(pe.sectionCount) entryRVA=0x\(String(pe.entryRVA, radix: 16)) base=0x\(String(pe.imageBase, radix: 16))")
+                                                appendLog("[lift] " + pe.sections.map { "\($0.name)@0x\(String($0.virtualAddress, radix: 16)) \($0.virtualSize)" }.joined(separator: " "))
+                                                appendLog("[lift] STOP: PPC analysis next, lifter not built yet")
+                                            }
                                         } else {
                                             appendLog("[decrypt] STOP: no MZ, wrong key or layout")
                                         }

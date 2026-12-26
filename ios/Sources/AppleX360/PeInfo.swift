@@ -1,0 +1,36 @@
+import Foundation
+
+enum PeInfo {
+    struct Section { let name: String; let virtualSize: UInt32; let virtualAddress: UInt32; let rawSize: UInt32 }
+    struct Info {
+        let machine: UInt16
+        let sectionCount: UInt16
+        let entryRVA: UInt32
+        let imageBase: UInt64
+        let sections: [Section]
+    }
+    static func parse(url: URL) throws -> Info {
+        let data = try Data(contentsOf: url)
+        let b = [UInt8](data.prefix(65536))
+        func le16(_ o: Int) -> UInt16 { o + 2 <= b.count ? UInt16(b[o]) | UInt16(b[o + 1]) << 8 : 0 }
+        func le32(_ o: Int) -> UInt32 { o + 4 <= b.count ? UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24 : 0 }
+        func le64(_ o: Int) -> UInt64 { UInt64(le32(o)) | UInt64(le32(o + 4)) << 32 }
+        let pe = Int(le32(0x3C))
+        let machine = le16(pe + 4)
+        let count = le16(pe + 6)
+        let optionalSize = Int(le16(pe + 20))
+        let optional = pe + 24
+        let entry = le32(optional + 16)
+        let base = le64(optional + 24)
+        var sections: [Section] = []
+        for i in 0..<Int(count) {
+            let o = optional + optionalSize + i * 40
+            guard o + 40 <= b.count else { break }
+            let name = String(bytes: b[o..<(o + 8)].filter { $0 != 0 }, encoding: .ascii) ?? "?"
+            sections.append(Section(name: name, virtualSize: le32(o + 8),
+                                    virtualAddress: le32(o + 12), rawSize: le32(o + 16)))
+        }
+        return Info(machine: machine, sectionCount: count, entryRVA: entry,
+                    imageBase: base, sections: sections)
+    }
+}
