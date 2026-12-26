@@ -78,7 +78,7 @@ enum Decryptor {
             block += 8
             if dataSize == 0 && zeroSize == 0 { break }
             guard cursor + dataSize <= payload.count else {
-                throw DecryptError.badLayout("block overruns payload")
+                throw DecryptError.badLayout("block overruns payload cursor=\(cursor) data=\(dataSize) payload=\(payload.count) result=\(result.count)")
             }
             result.append(contentsOf: payload[cursor..<(cursor + dataSize)])
             result.append(Data(count: zeroSize))

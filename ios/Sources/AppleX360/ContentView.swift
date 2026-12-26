@@ -369,7 +369,7 @@ struct ContentView: View {
                             Text("Bring your own — never bundled").font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text(retailKeyHex.filter { $0.isHexDigit }.count == 32 ? "Set" : "Not set")
+                        Text("\(retailKeyHex.filter { $0.isHexDigit }.count)/32")
                             .foregroundStyle(accent).fontWeight(.semibold)
                     }
                     SecureField("32 hex characters", text: $retailKeyHex)
