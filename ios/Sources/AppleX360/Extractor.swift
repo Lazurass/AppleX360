@@ -48,9 +48,17 @@ enum DumpExtractor {
         let rootSize = le32(descriptor, 4)
 
         var out: [Entry] = []
-        func walk(data: [UInt8], offset: Int, prefix: String) {
-            let at = offset * 4
-            guard at + 14 <= data.count else { return }
+        // Iterative walk: real images have thousands of entries, recursion
+        // would blow the stack.
+        var stack: [(data: [UInt8], offset: Int, prefix: String)] = []
+        if rootSize > 0 {
+            let root = read(at: base + UInt64(rootSector) * sectorSize, length: Int(rootSize))
+            stack.append((root, 0, ""))
+        }
+        while let node = stack.popLast() {
+            let data = node.data
+            let at = node.offset * 4
+            guard at + 14 <= data.count else { continue }
             let left = Int(data[at]) | Int(data[at + 1]) << 8
             let right = Int(data[at + 2]) | Int(data[at + 3]) << 8
             let sector = le32(data, at + 4)
@@ -59,18 +67,14 @@ enum DumpExtractor {
             let nameLen = Int(data[at + 13])
             let nameBytes = Array(data[(at + 14)..<min(at + 14 + nameLen, data.count)])
             let name = String(bytes: nameBytes, encoding: .ascii) ?? "?"
-            let path = prefix + name
+            let path = node.prefix + name
             out.append(Entry(path: path, sector: sector, size: size, isDir: isDir))
-            if left != 0xFFFF { walk(data: data, offset: left, prefix: prefix) }
-            if right != 0xFFFF { walk(data: data, offset: right, prefix: prefix) }
+            if left != 0xFFFF { stack.append((data, left, node.prefix)) }
+            if right != 0xFFFF { stack.append((data, right, node.prefix)) }
             if isDir && size > 0 {
                 let sub = read(at: base + UInt64(sector) * sectorSize, length: Int(size))
-                walk(data: sub, offset: 0, prefix: path + "/")
+                stack.append((sub, 0, path + "/"))
             }
-        }
-        if rootSize > 0 {
-            let root = read(at: base + UInt64(rootSector) * sectorSize, length: Int(rootSize))
-            walk(data: root, offset: 0, prefix: "")
         }
         return out
     }
@@ -93,11 +97,22 @@ enum DumpExtractor {
             if data.map({ Array($0) }) == magic { base = candidate; break }
         }
         try handle.seek(toOffset: base + UInt64(xex.sector) * sectorSize)
-        let data = try handle.read(upToCount: Int(xex.size)) ?? Data()
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("extracted")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try data.write(to: dir.appendingPathComponent("default.xex"))
-        return (files.count, data.count)
+        let dest = dir.appendingPathComponent("default.xex")
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: dest)
+        defer { try? outHandle.close() }
+        var remaining = Int(xex.size)
+        var written = 0
+        while remaining > 0 {
+            let chunk = try handle.read(upToCount: min(1024 * 1024, remaining)) ?? Data()
+            if chunk.isEmpty { break }
+            try outHandle.write(contentsOf: chunk)
+            written += chunk.count
+            remaining -= chunk.count
+        }
+        return (files.count, written)
     }
 }

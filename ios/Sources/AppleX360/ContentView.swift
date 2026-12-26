@@ -494,18 +494,29 @@ struct ContentView: View {
             stageState[2] = "stop"
             appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
         } else if kind == "xgd-image", let url = pickedURL {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let result = try DumpExtractor.extractDefaultXex(url: url)
-                stageState[1] = "done"
-                appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
-                stageState[2] = "stop"
-                appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
-            } catch {
-                stageState[1] = "stop"
-                appendLog("[extract] STOP: \(error.localizedDescription)")
+            appendLog("[extract] walking XDVDFS…")
+            Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let result = try DumpExtractor.extractDefaultXex(url: url)
+                    await MainActor.run {
+                        stageState[1] = "done"
+                        appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
+                        stageState[2] = "stop"
+                        appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
+                        appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
+                        status = "Stopped"
+                    }
+                } catch {
+                    await MainActor.run {
+                        stageState[1] = "stop"
+                        appendLog("[extract] STOP: \(error.localizedDescription)")
+                        status = "Stopped"
+                    }
+                }
             }
+            return
         } else {
             stageState[1] = "stop"
             appendLog("[extract] STOP: extraction from \(kind) not built yet (GOD unpack next).")
