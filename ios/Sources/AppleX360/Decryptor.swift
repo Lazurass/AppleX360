@@ -71,8 +71,10 @@ enum Decryptor {
         // Basic compression: (data_size, zero_size) block table after 8-byte header.
         var result = Data()
         var cursor = 0
+        let formatSize = be32(formatOffset)
         var block = formatOffset + 8
-        while block + 8 <= bytes.count {
+        let tableEnd = formatSize > 8 ? formatOffset + formatSize : bytes.count
+        while block + 8 <= min(tableEnd, bytes.count) {
             let dataSize = be32(block)
             let zeroSize = be32(block + 4)
             block += 8
