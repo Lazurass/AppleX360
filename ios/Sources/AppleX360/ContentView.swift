@@ -544,9 +544,16 @@ struct ContentView: View {
                         stageState[1] = "done"
                         appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
                         appendLog("[verify] default.xex sha256=\(result.sha256)")
-                        stageState[2] = "stop"
-                        appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
-                        appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
+                        if let profile = Profiles.match(sha256: result.sha256) {
+                            stageState[2] = "done"
+                            appendLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
+                            stageState[3] = "stop"
+                            appendLog("[decrypt] STOP: XEX unpack is next stage, not built yet.")
+                        } else {
+                            stageState[2] = "stop"
+                            appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
+                        }
+                        appendLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
                         status = "Stopped"
                     }
                 } catch {
