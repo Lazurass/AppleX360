@@ -139,7 +139,10 @@ enum Translator {
     /// streamed: pass 1 counts + collects prototypes, pass 2 decodes
     /// again per function and writes in ~1 MB chunks, so 55k
     /// functions never sit in memory as one string.
-    static func translate(url: URL, info: PeInfo.Info) -> Result? {
+    /// progress(done, total, phase) fires every 5,000 functions.
+    /// Call OFF the main thread — 55k functions / ~4M instructions.
+    static func translate(url: URL, info: PeInfo.Info,
+                          progress: ((Int, Int, String) -> Void)? = nil) -> Result? {
         guard let found = Lifter.discover(url: url, info: info),
               !found.functions.isEmpty else { return nil }
         let data = found.data
@@ -165,12 +168,15 @@ enum Translator {
         var instructions = 0
         var unimplemented = 0
         var prototypes: Set<UInt32> = []
-        for function in functions {
+        for (index, function) in functions.enumerated() {
             prototypes.insert(function.address)
             for ins in decodeFunction(function) {
                 instructions += 1
                 if !ins.implemented { unimplemented += 1 }
                 if let target = ins.target { prototypes.insert(target) }
+            }
+            if (index + 1) % 5000 == 0 {
+                progress?(index + 1, functions.count, "scanning")
             }
         }
 
@@ -182,26 +188,41 @@ enum Translator {
             return nil
         }
         var bytes = 0
-        var buffer = preamble
-        func flush(force: Bool = false) {
-            if force || buffer.utf8.count >= 1_048_576 {
+        var buffer = ""
+        buffer.reserveCapacity(300_000)
+        var bufferBytes = 0
+        // Track byte count incrementally: buffer.utf8.count per
+        // function rescans up to 1 MB each time (quadratic, froze UI).
+        func append(_ text: String) {
+            buffer += text
+            bufferBytes += text.utf8.count
+            if bufferBytes >= 262_144 {
                 let chunk = Data(buffer.utf8)
                 handle.write(chunk)
                 bytes += chunk.count
                 buffer = ""
+                buffer.reserveCapacity(300_000)
+                bufferBytes = 0
             }
         }
+        append(preamble)
         for address in prototypes.sorted() {
-            buffer += "void sub_\(hex(address))(PPCContext *ctx, uint8_t *base);\n"
-            flush()
+            append("void sub_\(hex(address))(PPCContext *ctx, uint8_t *base);\n")
         }
-        buffer += "\n"
-        for function in functions {
-            buffer += liftFunction(address: function.address,
-                                   list: decodeFunction(function))
-            flush()
+        append("\n")
+        for (index, function) in functions.enumerated() {
+            append(liftFunction(address: function.address,
+                                list: decodeFunction(function)))
+            if (index + 1) % 5000 == 0 {
+                progress?(index + 1, functions.count, "writing lifted.c")
+            }
         }
-        flush(force: true)
+        if !buffer.isEmpty {
+            let chunk = Data(buffer.utf8)
+            handle.write(chunk)
+            bytes += chunk.count
+            buffer = ""
+        }
         try? handle.close()
         return Result(functions: functions.count, instructions: instructions,
                       unimplemented: unimplemented, bytes: bytes,

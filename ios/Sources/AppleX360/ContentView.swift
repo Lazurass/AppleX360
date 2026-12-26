@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 #if canImport(UIKit)
@@ -33,6 +34,7 @@ struct ContentView: View {
     @State private var pickedName: String?
     @State private var pickedKind: String?
     @State private var pickedURL: URL?
+    @State private var building = false
 
     private var accent: Color {
         switch accentName {
@@ -307,11 +309,16 @@ struct ContentView: View {
                 }
             }
             Button { build() } label: {
-                Text("BUILD").fontWeight(.black)
-                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                HStack(spacing: 10) {
+                    if building { ProgressView().tint(.black) }
+                    Text(building ? "BUILDING…" : "BUILD").fontWeight(.black)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 16)
             }
-            .background(accent, in: RoundedRectangle(cornerRadius: 20))
+            .background(accent.opacity(building ? 0.55 : 1),
+                        in: RoundedRectangle(cornerRadius: 20))
             .foregroundStyle(.black)
+            .disabled(building)
             glass {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 16) {
@@ -521,8 +528,11 @@ struct ContentView: View {
         }
     }
 
+    /// Main-thread only. Display log is capped so the Text view
+    /// stays cheap to render; full history is in LogStore.
     private func appendLog(_ line: String) {
         log += (log.isEmpty ? "" : "\n") + line
+        if log.count > 24_000 { log = String(log.suffix(20_000)) }
         LogStore.append(line)
     }
 
@@ -553,6 +563,7 @@ struct ContentView: View {
     }
 
     private func build() {
+        guard !building else { return }
         guard let kind = pickedKind else {
             appendLog("[build] Pick a dump first from Home or Library.")
             picking = true
@@ -562,116 +573,142 @@ struct ContentView: View {
             appendLog("[build] STOP: unrecognized dump.")
             return
         }
+        building = true
         status = "Building"
         if kind == "xex2" {
             stageState[1] = "done"
             appendLog("[extract] bare XEX: nothing to extract")
             stageState[2] = "stop"
             appendLog("[verify] STOP: no exact profile matched yet. Unknown builds are never guessed.")
-        } else if kind == "xgd-image", let url = pickedURL {
-            appendLog("[extract] walking XDVDFS…")
-            Task.detached(priority: .userInitiated) {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let result = try DumpExtractor.extractDefaultXex(url: url)
-                    await MainActor.run {
-                        stageState[1] = "done"
-                        appendLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
-                        appendLog("[verify] default.xex sha256=\(result.sha256)")
-                        if let profile = Profiles.match(sha256: result.sha256) {
-                            stageState[2] = "done"
-                            appendLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
-                            do {
-                                let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
-                                appendLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
-                                appendLog("[decrypt] entry=0x\(String(info.entryPoint, radix: 16)) base=0x\(String(info.imageBase, radix: 16)) title=\(String(format: "%08X", info.titleID))")
-                                appendLog("[decrypt] encryption=\(info.encryption) compression=\(info.compression) image=\(info.imageSize) load=0x\(String(info.loadAddress, radix: 16)) pages=\(info.pageDescriptors)")
-                            } catch {
-                                appendLog("[decrypt] header parse failed: \(error.localizedDescription)")
-                            }
-                            stageState[3] = "stop"
-                            if retailKeyHex.filter({ $0.isHexDigit }).count == 32 {
-                                    do {
-                                        let xexData = try Data(contentsOf: XexInfo.extractedXexURL())
-                                        let pe = try Decryptor.unpack(xex: xexData, retailKeyHex: retailKeyHex)
-                                        let peURL = XexInfo.extractedXexURL().deletingLastPathComponent().appendingPathComponent("basefile.pe")
-                                        try pe.write(to: peURL)
-                                        let magic = pe.prefix(2).map { String(format: "%02X", $0) }.joined()
-                                        appendLog("[decrypt] unpacked basefile.pe \(pe.count) bytes magic=\(magic)")
-                                        if magic == "4D5A" {
-                                            stageState[3] = "done"
-                                            appendLog("[decrypt] MZ PE confirmed — decrypt done")
-                                            if let pe = try? PeInfo.parse(url: peURL) {
-                                                appendLog("[lift] PE machine=0x\(String(pe.machine, radix: 16)) sections=\(pe.sectionCount) entryRVA=0x\(String(pe.entryRVA, radix: 16)) base=0x\(String(pe.imageBase, radix: 16))")
-                                                appendLog("[lift] " + pe.sections.map { "\($0.name)@0x\(String($0.virtualAddress, radix: 16)) \($0.virtualSize)" }.joined(separator: " "))
-                                                if let text = pe.sections.first(where: { $0.name == ".text" }),
-                                                   let peData = try? Data(contentsOf: peURL) {
-                                                    let start = Int(text.rawPointer)
-                                                    let end = min(start + Int(text.rawSize), peData.count)
-                                                    var blr = 0, branches = 0, words = 0
-                                                    var i = start
-                                                    while i + 4 <= end {
-                                                        let w = UInt32(peData[i]) << 24 | UInt32(peData[i + 1]) << 16 | UInt32(peData[i + 2]) << 8 | UInt32(peData[i + 3])
-                                                        if w == 0x4E800020 { blr += 1 }
-                                                        if w >> 26 == 18 { branches += 1 }
-                                                        words += 1; i += 4
-                                                    }
-                                                    appendLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
-                                                    var ops: [UInt32: Int] = [:]
-                                                    i = start
-                                                    while i + 4 <= end {
-                                                        let w = UInt32(peData[i]) << 24 | UInt32(peData[i + 1]) << 16 | UInt32(peData[i + 2]) << 8 | UInt32(peData[i + 3])
-                                                        ops[w >> 26, default: 0] += 1
-                                                        i += 4
-                                                    }
-                                                    let top = ops.sorted { $0.value > $1.value }.prefix(12)
-                                                    appendLog("[lift] opcodes " + top.map { "\($0.key):\($0.value)" }.joined(separator: " "))
-                                                    let known: Set<UInt32> = [7,8,10,11,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63]
-                                                    let covered = ops.filter { known.contains($0.key) }.values.reduce(0, +)
-                                                    appendLog("[lift] decoder primary-opcode coverage \(covered * 100 / max(words, 1))%")
-                                                }
-                                                if let report = Lifter.analyze(url: peURL, info: pe) {
-                                                    appendLog("[lift] .pdata entries=\(report.pdataEntries) functions discovered=\(report.functions) skipped=\(report.skipped)")
-                                                    appendLog("[lift] instructions=\(report.instructions) decoder primary-opcode coverage \(report.coveragePercent)%")
-                                                }
-                                                if let translated = Translator.translate(url: peURL, info: pe) {
-                                                    appendLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.c (\(translated.bytes) bytes)")
-                                                } else {
-                                                    appendLog("[lift] translator failed: no functions discovered")
-                                                }
-                                                appendLog("[lift] STOP: VMX128 + compile/runtime not built yet")
-                                            }
-                                        } else {
-                                            appendLog("[decrypt] STOP: no MZ, wrong key or layout")
-                                        }
-                                    } catch {
-                                        appendLog("[decrypt] STOP: unpack failed \(error)")
-                                    }
-                                } else {
-                                    appendLog("[decrypt] STOP: set retail key in Settings > Decrypt")
-                                }
-                        } else {
-                            stageState[2] = "stop"
-                            appendLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
-                        }
-                        appendLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
-                        status = "Stopped"
-                    }
-                } catch {
-                    await MainActor.run {
-                        stageState[1] = "stop"
-                        appendLog("[extract] STOP: \(error.localizedDescription)")
-                        status = "Stopped"
-                    }
-                }
-            }
+            appendLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
+            status = "Stopped"
+            building = false
             return
-        } else {
+        }
+        guard kind == "xgd-image", let url = pickedURL else {
             stageState[1] = "stop"
             appendLog("[extract] STOP: extraction from \(kind) not built yet (GOD unpack next).")
+            appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
+            status = "Stopped"
+            building = false
+            return
         }
-        appendLog("[build] Pipeline stopped honestly — decrypt/lift/compile are not built yet. No fake build.")
-        status = "Stopped"
+        let keyHex = retailKeyHex
+        appendLog("[extract] walking XDVDFS…")
+        // Whole pipeline OFF the main thread. Only tiny log/stage
+        // updates hop back, so the UI (and spinner) stays alive
+        // while 55k functions translate.
+        Task.detached(priority: .userInitiated) {
+            func uiLog(_ line: String) async {
+                await MainActor.run { appendLog(line) }
+            }
+            func uiStage(_ index: Int, _ state: String) async {
+                await MainActor.run { stageState[index] = state }
+            }
+            func finish() async {
+                await MainActor.run {
+                    status = "Stopped"
+                    building = false
+                }
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let result = try DumpExtractor.extractDefaultXex(url: url)
+                await uiStage(1, "done")
+                await uiLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
+                await uiLog("[verify] default.xex sha256=\(result.sha256)")
+                guard let profile = Profiles.match(sha256: result.sha256) else {
+                    await uiStage(2, "stop")
+                    await uiLog("[verify] STOP: no exact profile for this hash yet. Send this log to make one.")
+                    await uiLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
+                    await finish()
+                    return
+                }
+                await uiStage(2, "done")
+                await uiLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
+                do {
+                    let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
+                    await uiLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
+                    await uiLog("[decrypt] entry=0x\(String(info.entryPoint, radix: 16)) base=0x\(String(info.imageBase, radix: 16)) title=\(String(format: "%08X", info.titleID))")
+                    await uiLog("[decrypt] encryption=\(info.encryption) compression=\(info.compression) image=\(info.imageSize) load=0x\(String(info.loadAddress, radix: 16)) pages=\(info.pageDescriptors)")
+                } catch {
+                    await uiLog("[decrypt] header parse failed: \(error.localizedDescription)")
+                }
+                await uiStage(3, "stop")
+                guard keyHex.filter({ $0.isHexDigit }).count == 32 else {
+                    await uiLog("[decrypt] STOP: set retail key in Settings > Decrypt")
+                    await uiLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
+                    await finish()
+                    return
+                }
+                do {
+                    let xexData = try Data(contentsOf: XexInfo.extractedXexURL())
+                    let peData = try Decryptor.unpack(xex: xexData, retailKeyHex: keyHex)
+                    let peURL = XexInfo.extractedXexURL().deletingLastPathComponent()
+                        .appendingPathComponent("basefile.pe")
+                    try peData.write(to: peURL)
+                    let magic = peData.prefix(2).map { String(format: "%02X", $0) }.joined()
+                    await uiLog("[decrypt] unpacked basefile.pe \(peData.count) bytes magic=\(magic)")
+                    guard magic == "4D5A" else {
+                        await uiLog("[decrypt] STOP: no MZ, wrong key or layout")
+                        await uiLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
+                        await finish()
+                        return
+                    }
+                    await uiStage(3, "done")
+                    await uiLog("[decrypt] MZ PE confirmed — decrypt done")
+                    if let pe = try? PeInfo.parse(url: peURL) {
+                        await uiLog("[lift] PE machine=0x\(String(pe.machine, radix: 16)) sections=\(pe.sectionCount) entryRVA=0x\(String(pe.entryRVA, radix: 16)) base=0x\(String(pe.imageBase, radix: 16))")
+                        await uiLog("[lift] " + pe.sections.map { "\($0.name)@0x\(String($0.virtualAddress, radix: 16)) \($0.virtualSize)" }.joined(separator: " "))
+                        if let text = pe.sections.first(where: { $0.name == ".text" }) {
+                            let start = Int(text.rawPointer)
+                            let end = min(start + Int(text.rawSize), peData.count)
+                            var blr = 0, branches = 0, words = 0
+                            var ops: [UInt32: Int] = [:]
+                            var i = start
+                            while i + 4 <= end {
+                                let w = UInt32(peData[i]) << 24 | UInt32(peData[i + 1]) << 16
+                                    | UInt32(peData[i + 2]) << 8 | UInt32(peData[i + 3])
+                                if w == 0x4E800020 { blr += 1 }
+                                if w >> 26 == 18 { branches += 1 }
+                                ops[w >> 26, default: 0] += 1
+                                words += 1; i += 4
+                            }
+                            await uiLog("[lift] .text words=\(words) blr=\(blr) branches=\(branches)")
+                            let top = ops.sorted { $0.value > $1.value }.prefix(12)
+                            await uiLog("[lift] opcodes " + top.map { "\($0.key):\($0.value)" }.joined(separator: " "))
+                            let known: Set<UInt32> = [7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+                            let covered = ops.filter { known.contains($0.key) }.values.reduce(0, +)
+                            await uiLog("[lift] decoder primary-opcode coverage \(covered * 100 / max(words, 1))%")
+                        }
+                        if let report = Lifter.analyze(url: peURL, info: pe) {
+                            await uiLog("[lift] .pdata entries=\(report.pdataEntries) functions discovered=\(report.functions) skipped=\(report.skipped)")
+                            await uiLog("[lift] instructions=\(report.instructions) decoder primary-opcode coverage \(report.coveragePercent)%")
+                        }
+                        await uiLog("[lift] translating all functions off-main, progress every 5000…")
+                        let translated = Translator.translate(url: peURL, info: pe) { done, total, phase in
+                            DispatchQueue.main.async {
+                                appendLog("[lift] \(phase) \(done)/\(total) functions")
+                            }
+                        }
+                        if let translated {
+                            await uiLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.c (\(translated.bytes) bytes)")
+                        } else {
+                            await uiLog("[lift] translator failed: no functions discovered")
+                        }
+                        await uiLog("[lift] STOP: VMX128 + compile/runtime not built yet")
+                    }
+                } catch {
+                    await uiLog("[decrypt] STOP: unpack failed \(error)")
+                }
+                await uiLog("[build] Pipeline stopped honestly — next stages not built yet. No fake build.")
+                await finish()
+            } catch {
+                await uiStage(1, "stop")
+                await uiLog("[extract] STOP: \(error.localizedDescription)")
+                await finish()
+            }
+        }
     }
 }
