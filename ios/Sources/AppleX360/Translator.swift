@@ -11,7 +11,7 @@ import Foundation
 /// PPC_UNIMPLEMENTED, which prints and aborts at runtime — never a
 /// silent miscompile. Zero words are alignment padding: skipped and
 /// counted separately, never unimplemented. twi/tdi traps log and
-/// continue; mfmsr/mtsr stay loud (counted separately). Entry-point
+/// continue; mfmsr/mtmsr/mfsr/mtsr use segment/MSR state in context. Entry-point
 /// tails are NOT duplicated: each body is emitted once with an
 /// entry-PC switch and every entry point is a tiny wrapper, so
 /// 88k Deadpool entries cost wrappers, not another ~700 MB of C.
@@ -58,8 +58,8 @@ enum Translator {
         /// twi/tdi traps: emitted as log-and-continue, counted
         /// here, excluded from `unimplemented`.
         let trapInstructions: Int
-        /// mfmsr/mtsr: emitted loud (PPC_UNIMPLEMENTED abort) and
-        /// counted here as well as in `unimplemented`.
+        /// Legacy counter: mfmsr/mtsr now implemented via context
+        /// segment/MSR state, so this stays 0.
         let privilegedLoud: Int
         /// Emission units actually written (bodies + gap clusters;
         /// entry points are wrappers inside their body's unit).
@@ -114,6 +114,8 @@ enum Translator {
         uint32_t xer;  /* SO=bit31, OV=bit30, CA=bit29 */
         uint32_t fpscr;
         uint32_t vscr;
+        uint32_t sr[16];   /* segment registers (mtsr/mfsr) */
+        uint64_t msr;      /* machine state (mfmsr/mtmsr) */
         uint32_t res_addr; /* lwarx/stwcx. reservation (1-thread) */
         uint64_t res_val;
         int res_valid;
@@ -202,6 +204,63 @@ enum Translator {
     }
     static inline uint32_t PPC_BITS_FROM_F32(float f) {
         uint32_t v; memcpy(&v, &f, 4); return v;
+    }
+    static inline uint16_t PPC_FLOAT_TO_HALF(float f) {
+        uint32_t b = PPC_BITS_FROM_F32(f);
+        uint32_t sign = (b >> 16) & 0x8000u;
+        int exp = (int)((b >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = b & 0x7FFFFFu;
+        if (exp >= 31) return (uint16_t)(sign | 0x7FFFu);
+        if (exp <= 0) return (uint16_t)sign;
+        return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+    }
+    /* vpkd3d128: pack vb floats per D3D type into vd.
+     * 32-bit types -> low word (shift moves it up a word);
+     * 64-bit types -> low halfwords. mask 0 zeroes the rest,
+     * other masks keep unwritten lanes. Approximation of the
+     * mask/shift combos seen in recomp projects. */
+    static inline void PPC_PACK_D3D(PPCContext *ctx, int vd, int vb,
+                                    int type, int mask, int shift) {
+        PPCVec t = ctx->vr[vb];
+        PPCVec o = mask == 0 ? (PPCVec){0} : ctx->vr[vd];
+        int i;
+        if (type == 3 || type == 5) {
+            int n = type == 3 ? 2 : 4;
+            for (i = 0; i < n; i++)
+                o.h[8 - n + i] = PPC_FLOAT_TO_HALF(t.f[i]);
+        } else if (type == 4 || type == 6) {
+            int n = type == 4 ? 2 : 4;
+            for (i = 0; i < n; i++) {
+                float x = t.f[i] * 32767.0f;
+                o.h[8 - n + i] = (uint16_t)(int16_t)
+                    (x < -32767.0f ? -32767 : x > 32767.0f ? 32767
+                     : (int32_t)x);
+            }
+        } else {
+            uint32_t w = 0;
+            if (type == 0) {
+                for (i = 0; i < 4; i++) {
+                    float x = t.f[i] * 255.0f;
+                    uint32_t c = x < 0 ? 0 : x > 255.0f ? 255
+                        : (uint32_t)x;
+                    w |= c << (24 - 8 * i);
+                }
+            } else { /* UDEC3 / DEC3N */
+                float scale = type == 1 ? 1023.0f : 511.0f;
+                float bias = type == 1 ? 0.0f : 511.0f;
+                for (i = 0; i < 3; i++) {
+                    float x = t.f[i] * scale + bias;
+                    uint32_t c = x < 0 ? 0 : x > 1023.0f ? 1023
+                        : (uint32_t)x;
+                    w |= c << (22 - 10 * i);
+                }
+                float x = t.f[3] * (type == 1 ? 3.0f : 1.0f)
+                    + (type == 1 ? 0.0f : 1.0f);
+                w |= (x < 0 ? 0u : x > 3.0f ? 3u : (uint32_t)x);
+            }
+            o.w[3 - (shift & 1)] = w;
+        }
+        ctx->vr[vd] = o;
     }
     static inline uint64_t PPC_ADD_CA(PPCContext *ctx, uint64_t a,
                                       uint64_t b, uint64_t ca) {
@@ -1450,13 +1509,13 @@ enum Translator {
                            + "ctx->res_addr = ea; "
                            + "ctx->res_val = ctx->r[\(rt)]; "
                            + "ctx->res_valid = 1; }")
-        case 150, 182, 228, 364: // stwcx./stdcx./stbcx./sthcx.
-            let names = [150: "stwcx.", 182: "stdcx.", 228: "stbcx.",
+        case 150, 214, 228, 364: // stwcx./stdcx./stbcx./sthcx.
+            let names = [150: "stwcx.", 214: "stdcx.", 228: "stbcx.",
                          364: "sthcx."]
             let store = xo == 150 ? "PPC_STORE32"
-                : xo == 182 ? "PPC_STORE64"
+                : xo == 214 ? "PPC_STORE64"
                 : xo == 228 ? "PPC_STORE8" : "PPC_STORE16"
-            let cast = xo == 150 ? "(uint32_t)" : xo == 182 ? ""
+            let cast = xo == 150 ? "(uint32_t)" : xo == 214 ? ""
                 : xo == 228 ? "(uint8_t)" : "(uint16_t)"
             return Ins(text: "\(names[xo] ?? "?") r\(rt), r\(ra), r\(rb)",
                        c: "{ uint32_t ea = \(eaIndexed(ra, rb)); "
@@ -1481,23 +1540,42 @@ enum Translator {
             }
             return Ins(text: "\(name) r\(ra), r\(rb)",
                        c: "/* \(name): host-coherent nop */")
-        case 83, 178: // mfmsr / mtsr: privileged, loud + counted
-            let text = xo == 83 ? "mfmsr r\(rt)"
-                                : "mtsr \(ra >> 1), r\(rt)"
-            return Ins(text: "\(text) .word 0x\(hex(word))",
-                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
-                           + "0x\(hex(word))u);",
-                       implemented: false, isPrivilegedLoud: true)
+        case 83, 146, 114, 178, 242, 210:
+            // mfmsr/mtmsr/mfsr/mtsr/mfsrin/mtsrin: segment + MSR
+            // state lives in context; no abort. SR index field is
+            // ra>>1 for mfsr/mtsr, top nibble of r[rb] for *srin.
+            switch xo {
+            case 83:
+                return Ins(text: "mfmsr r\(rt)",
+                           c: "ctx->r[\(rt)] = ctx->msr;")
+            case 146:
+                return Ins(text: "mtmsr r\(rt)",
+                           c: "ctx->msr = ctx->r[\(rt)];")
+            case 114:
+                return Ins(text: "mfsr r\(rt), \(ra >> 1)",
+                           c: "ctx->r[\(rt)] = ctx->sr[\(ra >> 1)];")
+            case 178:
+                return Ins(text: "mtsr \(ra >> 1), r\(rt)",
+                           c: "ctx->sr[\(ra >> 1)] = "
+                               + "(uint32_t)ctx->r[\(rt)];")
+            case 242:
+                return Ins(text: "mfsrin r\(rt), r\(rb)",
+                           c: "ctx->r[\(rt)] = ctx->sr["
+                               + "(ctx->r[\(rb)] >> 28) & 15];")
+            default:
+                return Ins(text: "mtsrin r\(rt), r\(rb)",
+                           c: "ctx->sr[(ctx->r[\(rb)] >> 28) & 15] = "
+                               + "(uint32_t)ctx->r[\(rt)];")
+            }
         case 4, 533, 661, 597, 725:
             let names = [4: "tw", 533: "lswx",
                          661: "stswx", 597: "lswi", 725: "stswi"]
             return unimpl(names[xo] ?? "op31-xo\(xo)")
         default:
             // Name by extended opcode, never bare "unimplemented".
-            let known = [50: "rfi", 146: "mtmsr", 306: "tlbie",
+            let known = [50: "rfi", 306: "tlbie",
                          370: "tlbia", 434: "slbie", 512: "mcrxr",
-                         310: "eciwx", 438: "ecowx", 210: "mtsrin",
-                         242: "mfsrin", 114: "mfsr"]
+                         310: "eciwx", 438: "ecowx"]
             return unimpl(known[xo] ?? "op31-xo\(xo)")
         }
     }
@@ -2082,14 +2160,111 @@ enum Translator {
                            + ": ctx->vr[\(vb)].b[s - 16]; } "
                            + "ctx->vr[\(vd)] = t; }")
         }
-        let known = [2: "vmaxub", 66: "vmaxuh", 130: "vmaxuw",
-                     512: "vaddubs", 576: "vadduhs", 640: "vadduws",
-                     768: "vaddsbs", 832: "vaddshs", 896: "vaddsws",
-                     14: "vpkuhum", 78: "vpkuwum", 142: "vpkuhus",
-                     206: "vpkuwus", 270: "vpkshus", 334: "vpkswus",
-                     398: "vpkshss", 462: "vpkswss", 524: "vspltb",
-                     588: "vsplth", 1540: "mfvscr", 1604: "mtvscr"]
-        return unimpl(known[xo] ?? "vmx-xo\(xo)")
+        // Saturating integer arithmetic + max/min + packs.
+        // xo pattern: lane b/h/w = +0/+64/+128.
+        let satNames: [Int: String] = [
+            512: "vaddubs", 576: "vadduhs", 640: "vadduws",
+            768: "vaddsbs", 832: "vaddshs", 896: "vaddsws",
+            1536: "vsububs", 1600: "vsubuhs", 1664: "vsubuws",
+            1792: "vsubsbs", 1856: "vsubshs", 1920: "vsubsws",
+            2: "vmaxub", 66: "vmaxuh", 130: "vmaxuw",
+            514: "vmaxsb", 578: "vmaxsh", 642: "vmaxsw",
+            258: "vminub", 322: "vminuh", 386: "vminuw",
+            770: "vminsb", 834: "vminsh", 898: "vminsw",
+            1026: "vavgub", 1090: "vavguh", 1154: "vavguw",
+            1282: "vavgsb", 1346: "vavgsh", 1410: "vavgsw",
+        ]
+        if let name = satNames[xo] {
+            let lane = name.hasSuffix("b") ? "b"
+                : name.hasSuffix("h") ? "h" : "w"
+            let n = lane == "b" ? 16 : lane == "h" ? 8 : 4
+            let bits = lane == "b" ? 8 : lane == "h" ? 16 : 32
+            let signed = name.contains("sb") || name.contains("sh")
+                || name.contains("sw")
+            let lo = signed ? -(1 << (bits - 1)) : 0
+            let hi = signed ? (1 << (bits - 1)) - 1
+                : (bits == 32 ? 0 : (1 << bits) - 1)
+            let cast = signed ? "(int\(bits)_t)" : ""
+            let a = "\(cast)ctx->vr[\(va)].\(lane)[i]"
+            let b = "\(cast)ctx->vr[\(vb)].\(lane)[i]"
+            var expr: String
+            if name.hasPrefix("vmax") {
+                expr = "(\(a) > \(b) ? \(a) : \(b))"
+            } else if name.hasPrefix("vmin") {
+                expr = "(\(a) < \(b) ? \(a) : \(b))"
+            } else if name.hasPrefix("vavg") {
+                expr = "((\(a) + \(b) + 1) >> 1)"
+            } else if bits == 32 && !signed {
+                // 32-bit unsigned saturate needs 64-bit math.
+                let oper = name.hasPrefix("vadd") ? "+" : "-"
+                let clamp = name.hasPrefix("vadd")
+                    ? "x > 0xFFFFFFFFll ? 0xFFFFFFFFu : (uint32_t)x"
+                    : "x < 0 ? 0 : (uint32_t)x"
+                return Ins(text: text3(name),
+                           c: "{ int i; for (i = 0; i < 4; i++) { "
+                               + "int64_t x = (int64_t)ctx->vr[\(va)].w[i] "
+                               + "\(oper) (int64_t)ctx->vr[\(vb)].w[i]; "
+                               + "if (x < 0 || x > 0xFFFFFFFFll) "
+                               + "ctx->vscr |= 0x80000000u; "
+                               + "ctx->vr[\(vd)].w[i] = \(clamp); } }")
+            } else {
+                let oper = name.hasPrefix("vadd") ? "+" : "-"
+                expr = "(\(a) \(oper) \(b))"
+                return Ins(text: text3(name),
+                           c: "{ int i; for (i = 0; i < \(n); i++) { "
+                               + "int32_t x = \(expr); "
+                               + "if (x < \(lo) || x > \(hi)) "
+                               + "ctx->vscr |= 0x80000000u; "
+                               + "ctx->vr[\(vd)].\(lane)[i] = "
+                               + "x < \(lo) ? \(lo) : x > \(hi) ? \(hi) : x; } }")
+            }
+            return Ins(text: text3(name),
+                       c: "{ int i; for (i = 0; i < \(n); i++) "
+                           + "ctx->vr[\(vd)].\(lane)[i] = \(expr); }")
+        }
+        let packNames = [14: "vpkuhum", 78: "vpkuwum", 142: "vpkuhus",
+                         206: "vpkuwus", 270: "vpkshus", 334: "vpkswus",
+                         398: "vpkshss", 462: "vpkswss"]
+        if let name = packNames[xo] {
+            // packC expects the 128 suffix for modulo detection.
+            return Ins(text: text3(name),
+                       c: packC(name + "128", vd, va, vb))
+        }
+        if xo == 524 || xo == 588 { // vspltb / vsplth
+            let lane = xo == 524 ? "b" : "h"
+            let n = xo == 524 ? 16 : 8
+            let idx = va & (n - 1)
+            let name = xo == 524 ? "vspltb" : "vsplth"
+            return Ins(text: "\(name) vr\(vd), vr\(vb), \(idx)",
+                       c: "{ PPCVec t; int i; "
+                           + "for (i = 0; i < \(n); i++) "
+                           + "t.\(lane)[i] = ctx->vr[\(vb)].\(lane)[\(idx)]; "
+                           + "ctx->vr[\(vd)] = t; }")
+        }
+        if xo == 1540 { // mfvscr: VSCR into low word
+            return Ins(text: "mfvscr vr\(vd)",
+                       c: "ctx->vr[\(vd)].w[0] = 0; ctx->vr[\(vd)].w[1] = 0; "
+                           + "ctx->vr[\(vd)].w[2] = 0; "
+                           + "ctx->vr[\(vd)].w[3] = ctx->vscr;")
+        }
+        if xo == 1604 { // mtvscr
+            return Ins(text: "mtvscr vr\(vb)",
+                       c: "ctx->vscr = ctx->vr[\(vb)].w[3];")
+        }
+        // Rotate word/half/byte (standard vrlw/vrlh/vrlb).
+        if xo == 132 || xo == 68 || xo == 4 {
+            let lane = xo == 132 ? "w" : xo == 68 ? "h" : "b"
+            let bits = xo == 132 ? 32 : xo == 68 ? 16 : 8
+            let n = 16 / (bits / 8)
+            let name = xo == 132 ? "vrlw" : xo == 68 ? "vrlh" : "vrlb"
+            return Ins(text: text3(name),
+                       c: "{ int i; for (i = 0; i < \(n); i++) { "
+                           + "uint32_t x = ctx->vr[\(va)].\(lane)[i]; "
+                           + "int sh = ctx->vr[\(vb)].\(lane)[i] & \(bits - 1); "
+                           + "ctx->vr[\(vd)].\(lane)[i] = sh "
+                           + "? (x << sh) | (x >> (\(bits) - sh)) : x; } }")
+        }
+        return unimpl("vmx-xo\(xo)")
     }
 
     private static func decodeVmx128(word: UInt32, pc: UInt32, op: Int,
@@ -2168,7 +2343,14 @@ enum Translator {
                                + "(ctx->vr[\(vb)].w[i] & "
                                + "ctx->vr[\(vd)].w[i]);"))
             }
-            return unimpl(name) // vslo128
+            // vslo128: shift left by octets, amount in low
+            // nibble of vb's last byte (AltiVec vslo semantics).
+            return Ins(text: text,
+                       c: "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 15; "
+                           + "int i; for (i = 0; i < 16; i++) "
+                           + "t.b[i] = i + sh < 16 "
+                           + "? ctx->vr[\(va)].b[i + sh] : 0; "
+                           + "ctx->vr[\(vd)] = t; }")
         }
         if op == 5 && marker == 0 {
             if (word >> 9) & 1 == 0 { // vperm128
@@ -2238,7 +2420,14 @@ enum Translator {
                 // 5 = FLOAT16_4 (halfwords 4..7 -> words 0..3).
                 // Other types stay loud, named by type so the log
                 // says which format Deadpool actually uses.
-                if imm5 == 3 {
+                // Types: 0 D3DCOLOR, 1 UDEC3, 2 DEC3N,
+                // 3 FLOAT16_2, 4 SHORT2N, 5 FLOAT16_4,
+                // 6 SHORT4N. 32-bit types unpack the low word
+                // (w[3]); 0/1/2 use the hardware mantissa trick
+                // (field placed in 3.0f mantissa, caller scales),
+                // matching XenonRecomp/Xenia notes for type 2.
+                switch imm5 {
+                case 3:
                     return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 3",
                                c: "{ PPCVec t = ctx->vr[\(vb)]; "
                                    + "ctx->vr[\(vd)].f[0] = "
@@ -2247,15 +2436,47 @@ enum Translator {
                                    + "PPC_HALF_TO_FLOAT(t.h[7]); "
                                    + "ctx->vr[\(vd)].f[2] = 0.0f; "
                                    + "ctx->vr[\(vd)].f[3] = 1.0f; }")
-                }
-                if imm5 == 5 {
+                case 5:
                     return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 5",
                                c: "{ PPCVec t = ctx->vr[\(vb)]; int i; "
                                    + "for (i = 0; i < 4; i++) "
                                    + "ctx->vr[\(vd)].f[i] = "
                                    + "PPC_HALF_TO_FLOAT(t.h[4 + i]); }")
+                case 0: // D3DCOLOR ARGB bytes, mantissa trick
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 0",
+                               c: "{ PPCVec t = ctx->vr[\(vb)]; int i; "
+                                   + "for (i = 0; i < 4; i++) "
+                                   + "ctx->vr[\(vd)].w[i] = 0x40400000u "
+                                   + "| ((uint32_t)t.b[12 + i] << 15); }")
+                case 1, 2: // UDEC3 / DEC3N 10.10.10.2, mantissa
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), \(imm5)",
+                               c: "{ uint32_t w = ctx->vr[\(vb)].w[3]; "
+                                   + "ctx->vr[\(vd)].w[0] = 0x40400000u "
+                                   + "| (((w >> 22) & 0x3FFu) << 13); "
+                                   + "ctx->vr[\(vd)].w[1] = 0x40400000u "
+                                   + "| (((w >> 12) & 0x3FFu) << 13); "
+                                   + "ctx->vr[\(vd)].w[2] = 0x40400000u "
+                                   + "| (((w >> 2) & 0x3FFu) << 13); "
+                                   + "ctx->vr[\(vd)].w[3] = 0x40400000u "
+                                   + "| ((w & 3u) << 21); }")
+                case 4: // SHORT2N
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 4",
+                               c: "{ PPCVec t = ctx->vr[\(vb)]; "
+                                   + "ctx->vr[\(vd)].f[0] = "
+                                   + "(int16_t)t.h[6] / 32767.0f; "
+                                   + "ctx->vr[\(vd)].f[1] = "
+                                   + "(int16_t)t.h[7] / 32767.0f; "
+                                   + "ctx->vr[\(vd)].f[2] = 0.0f; "
+                                   + "ctx->vr[\(vd)].f[3] = 1.0f; }")
+                case 6: // SHORT4N
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 6",
+                               c: "{ PPCVec t = ctx->vr[\(vb)]; int i; "
+                                   + "for (i = 0; i < 4; i++) "
+                                   + "ctx->vr[\(vd)].f[i] = "
+                                   + "(int16_t)t.h[4 + i] / 32767.0f; }")
+                default:
+                    return unimpl("vupkd3d128-type\(imm5)")
                 }
-                return unimpl("vupkd3d128-type\(imm5)")
             }
             if name == "vspltisw128" {
                 let simm = sign(UInt32(imm5), 5)
@@ -2372,10 +2593,44 @@ enum Translator {
             return Ins(text: "vpermwi128 vr\(vd), vr\(vb), \(perm)",
                        c: "{ PPCVec t; \(body) ctx->vr[\(vd)] = t; }")
         }
+        // vpkd3d128 (code4 12/13, bit5=0) and vrlimi128
+        // (code7 114/122): Deadpool shift12 / code122.
+        // Fields: type = ra>>2, mask = ra&3, shift = code4&1
+        // (vpkd3d) — placement/mask semantics are the documented
+        // approximation used by recomp projects, not bit-exact
+        // for every mask/shift combo.
+        if (code4 == 12 || code4 == 13) && (word >> 5) & 1 == 0 {
+            let type = ra >> 2
+            let mask = ra & 3
+            let shift = code4 & 1
+            return Ins(text: "vpkd3d128 vr\(vd), vr\(vb), \(type), \(mask), \(shift)",
+                       c: "PPC_PACK_D3D(ctx, \(vd), \(vb), \(type), \(mask), \(shift));")
+        }
+        if code7 == 114 || code7 == 122 {
+            let rot = ra & 31
+            let maskBit = (code7 >> 3) & 1
+            return Ins(text: "vrlimi128 vr\(vd), vr\(vb), \(ra), \(maskBit)",
+                       c: "{ int i; for (i = 0; i < 4; i++) { "
+                           + "uint32_t x = ctx->vr[\(vb)].w[i]; "
+                           + "uint32_t r = \(rot) ? (x << \(rot)) "
+                           + "| (x >> (32 - \(rot))) : x; "
+                           + (maskBit != 0
+                               ? "ctx->vr[\(vd)].w[i] = r; } }"
+                               : "ctx->vr[\(vd)].w[i] = "
+                                   + "(ctx->vr[\(vd)].w[i] & 0xFFFF0000u) "
+                                   + "| (r & 0xFFFFu); } }"))
+        }
         let shiftNames = [3: "vslw128", 5: "vsraw128",
                           7: "vsrw128", 15: "vsro128"]
         if let name = shiftNames[code4] {
-            if name == "vsro128" { return unimpl(name) }
+            if name == "vsro128" {
+                return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
+                           c: "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 15; "
+                               + "int i; for (i = 0; i < 16; i++) "
+                               + "t.b[i] = i >= sh "
+                               + "? ctx->vr[\(va)].b[i - sh] : 0; "
+                               + "ctx->vr[\(vd)] = t; }")
+            }
             var expr: String
             if name == "vslw128" {
                 expr = "ctx->vr[\(va)].w[i] << (ctx->vr[\(vb)].w[i] & 31)"
