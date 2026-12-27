@@ -263,6 +263,10 @@ enum GuestRuntime {
                 ["mnemonic": $0.name, "count": $0.count]
             },
             "entryPoints": translated.entryPoints,
+            "paddingWords": translated.paddingWords,
+            "trapInstructions": translated.trapInstructions,
+            "privilegedLoud": translated.privilegedLoud,
+            "emissionUnits": translated.units,
             "unresolvedInterior": translated.unresolvedInterior,
             "unresolvedGap": translated.unresolvedGap,
             "unresolvedOutside": translated.unresolvedOutside,

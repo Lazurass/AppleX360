@@ -9,9 +9,15 @@ import Foundation
 /// load/store, vcmpbfp128, vupkd3d128 half types). Anything outside
 /// the subset (vpkd3d128, other vupkd3d128 types, ...) emits
 /// PPC_UNIMPLEMENTED, which prints and aborts at runtime — never a
-/// silent miscompile. Output is chunked: lifted.h (preamble +
-/// prototypes) + lifted-N.c, 5,000 functions each. This writes C
-/// text only; compiling it and the runtime/HLE are not built yet.
+/// silent miscompile. Zero words are alignment padding: skipped and
+/// counted separately, never unimplemented. twi/tdi traps log and
+/// continue; mfmsr/mtsr stay loud (counted separately). Entry-point
+/// tails are NOT duplicated: each body is emitted once with an
+/// entry-PC switch and every entry point is a tiny wrapper, so
+/// 88k Deadpool entries cost wrappers, not another ~700 MB of C.
+/// Output is chunked: lifted.h (preamble + prototypes) +
+/// lifted-N.c, 5,000 emission units each. This writes C text only;
+/// compiling it and the runtime/HLE are not built yet.
 enum Translator {
     struct NameCount {
         let name: String
@@ -45,9 +51,20 @@ enum Translator {
         let unresolvedInterior: Int
         let unresolvedGap: Int
         let unresolvedOutside: Int
-        /// Total lifted units (functions + entryPoints); chunks and
-        /// the manifest count these.
-        var units: Int { functions + entryPoints }
+        /// Zero words inside .pdata functions: alignment padding,
+        /// skipped in emission and excluded from `instructions`
+        /// and `unimplemented` (44,958 of Deadpool's old op0 count).
+        let paddingWords: Int
+        /// twi/tdi traps: emitted as log-and-continue, counted
+        /// here, excluded from `unimplemented`.
+        let trapInstructions: Int
+        /// mfmsr/mtsr: emitted loud (PPC_UNIMPLEMENTED abort) and
+        /// counted here as well as in `unimplemented`.
+        let privilegedLoud: Int
+        /// Emission units actually written (bodies + gap clusters;
+        /// entry points are wrappers inside their body's unit).
+        /// Chunks and the manifest count these, not dispatch rows.
+        let units: Int
         var coveragePercent: Int {
             instructions > 0
                 ? (instructions - unimplemented) * 100 / instructions : 0
@@ -62,6 +79,9 @@ enum Translator {
         var bo: Int = 0
         var bi: Int = 0
         var lk: Bool = false
+        var isPadding: Bool = false
+        var isTrap: Bool = false
+        var isPrivilegedLoud: Bool = false
         var kind: Kind = .normal
         enum Kind { case normal, branch, condBranch, condLR, condCTR }
     }
@@ -106,6 +126,13 @@ enum Translator {
         fprintf(stderr, "[applex360] unimplemented PPC instruction "
                         "pc=0x%08x word=0x%08x\\n", pc, word);
         abort();
+    }
+
+    /* twi/tdi trap whose condition fired: log and continue (the
+     * guest trap handler is not modelled; never silently dropped). */
+    static inline void PPC_TRAP(uint32_t pc, uint32_t word) {
+        fprintf(stderr, "[applex360] trap pc=0x%08x word=0x%08x "
+                        "(logged, continuing)\\n", pc, word);
     }
 
     /* Big-endian guest memory: volatile + byte swap on every access. */
@@ -259,6 +286,9 @@ enum Translator {
 
         var instructions = 0
         var unimplemented = 0
+        var paddingWords = 0
+        var trapInstructions = 0
+        var privilegedLoud = 0
         var unimplementedByName: [String: Int] = [:]
         var prototypes: Set<UInt32> = []
         var unresolved: Set<UInt32> = []
@@ -267,7 +297,15 @@ enum Translator {
             prototypes.insert(function.address)
             let functionEnd = function.address &+ UInt32(function.size)
             for ins in decodeFunction(function) {
+                if ins.isPadding {
+                    // Alignment padding: not an instruction, not
+                    // unimplemented, not emitted (label only).
+                    paddingWords += 1
+                    continue
+                }
                 instructions += 1
+                if ins.isTrap { trapInstructions += 1 }
+                if ins.isPrivilegedLoud { privilegedLoud += 1 }
                 if !ins.implemented {
                     unimplemented += 1
                     // Unimplemented text is "<mnemonic> .word 0x........"
@@ -299,12 +337,16 @@ enum Translator {
         // imports. Lift each as a real entry: tail to the containing
         // function's end (interior) or to the next defined start /
         // code-section end (gap), capped at 2,048 instructions so a
-        // bogus target cannot duplicate megabytes. Tails can branch
+        // bogus target cannot claim megabytes. Tails can branch
         // to further undiscovered targets (leaf bodies were never
         // decoded), so this is a worklist. Only targets outside
         // code, unaligned, or over the cap stay loud stubs.
         // instructions/unimplemented above count .pdata functions
         // only; entry tails are not double-counted.
+        // Emission dedupes tails: an interior entry is a wrapper
+        // into its containing body (entry-PC switch), gap entries
+        // sharing an overlapping tail cluster into one body. The
+        // old emit-every-tail scheme wrote 1.09 GB on Deadpool.
         let imageBase = UInt64(UInt32(truncatingIfNeeded: info.imageBase))
         let codeRanges: [(start: UInt64, end: UInt64, raw: Int)] =
             info.sections.filter { $0.isCode }.map {
@@ -313,6 +355,9 @@ enum Translator {
                         Int($0.rawPointer))
             }
         var entries: [Lifter.Function] = []
+        // Interior entry -> containing .pdata function address.
+        // Gap entries have no containing body (clustered later).
+        var entryBody: [UInt32: UInt32] = [:]
         var entrySet: Set<UInt32> = []
         var stubSet: Set<UInt32> = []
         var unresolvedInterior = 0
@@ -340,10 +385,12 @@ enum Translator {
                 }
             }
             var entry: Lifter.Function? = nil
+            var containingAddress: UInt32? = nil
             var category = 2 // 0 interior, 1 gap, 2 outside
             if target % 4 == 0, lo < functions.count,
                functions[lo].address < target {
                 let containing = functions[lo]
+                containingAddress = containing.address
                 category = 0
                 let size = Int(containing.end - UInt64(target))
                 if size <= 8192 {
@@ -382,6 +429,9 @@ enum Translator {
                 continue
             }
             entries.append(entry)
+            if let containingAddress {
+                entryBody[target] = containingAddress
+            }
             entrySet.insert(target)
             prototypes.insert(target)
             let entryEnd = entry.address &+ UInt32(entry.size)
@@ -396,7 +446,53 @@ enum Translator {
                 }
             }
         }
-        let units = functions + entries
+        // Emission units: one body per .pdata function plus one per
+        // gap cluster. Interior entries wrap into the containing
+        // body; overlapping gap tails cluster into a single body
+        // (span capped at 64 KB, then a fresh cluster duplicates at
+        // most one 8 KB tail). Wrappers are ~70 bytes each, so
+        // 88k entries no longer duplicate their suffixes.
+        struct EmissionUnit {
+            var body: Lifter.Function
+            /// sub_ wrappers to emit after the body; empty means
+            /// the body itself is sub_<address> (no entry switch).
+            var wrappers: [UInt32]
+        }
+        var interiorByBody: [UInt32: [UInt32]] = [:]
+        for (entry, body) in entryBody {
+            interiorByBody[body, default: []].append(entry)
+        }
+        var units: [EmissionUnit] = functions.map { function in
+            let inside = (interiorByBody[function.address] ?? []).sorted()
+            return EmissionUnit(
+                body: function,
+                wrappers: inside.isEmpty ? [] : [function.address] + inside)
+        }
+        let gapEntries = entries
+            .filter { entryBody[$0.address] == nil }
+            .sorted { $0.address < $1.address }
+        for entry in gapEntries {
+            if var last = units.last, !last.wrappers.isEmpty,
+               entryBody[last.body.address] == nil,
+               !defined.contains(last.body.address),
+               UInt64(entry.address) <= last.body.end,
+               entry.end - UInt64(last.body.address) <= 65_536,
+               entry.fileOffset == last.body.fileOffset
+                   + Int(entry.address - last.body.address) {
+                let newEnd = max(last.body.end, entry.end)
+                last.body = Lifter.Function(
+                    address: last.body.address,
+                    size: Int(newEnd - UInt64(last.body.address)),
+                    fileOffset: last.body.fileOffset)
+                last.wrappers.append(entry.address)
+                units[units.count - 1] = last
+            } else {
+                units.append(EmissionUnit(body: entry,
+                                          wrappers: [entry.address]))
+            }
+        }
+        let bodyPrototypes = units.filter { !$0.wrappers.isEmpty }
+            .map { $0.body.address }
 
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else { return nil }
@@ -420,8 +516,7 @@ enum Translator {
         }
         var hbuf = "#pragma once\n" + preamble
         var hbufBytes = hbuf.utf8.count
-        for address in prototypes.sorted() {
-            let line = "void sub_\(hex(address))(PPCContext *ctx, uint8_t *base);\n"
+        func headerLine(_ line: String) {
             hbuf += line
             hbufBytes += line.utf8.count
             if hbufBytes >= 262_144 {
@@ -429,6 +524,14 @@ enum Translator {
                 header.write(chunk); bytes += chunk.count
                 hbuf = ""; hbufBytes = 0
             }
+        }
+        for address in prototypes.sorted() {
+            headerLine("void sub_\(hex(address))(PPCContext *ctx, uint8_t *base);\n")
+        }
+        // Shared bodies behind entry wrappers (entry-PC switch).
+        for address in bodyPrototypes.sorted() {
+            headerLine("void body_\(hex(address))(PPCContext *ctx, "
+                + "uint8_t *base, uint32_t entry);\n")
         }
         if !hbuf.isEmpty {
             let chunk = Data(hbuf.utf8)
@@ -463,9 +566,10 @@ enum Translator {
                 }
             }
             for index in lo..<hi {
-                let function = units[index]
-                append(liftFunction(address: function.address,
-                                    list: decodeFunction(function)))
+                let unit = units[index]
+                append(liftFunction(address: unit.body.address,
+                                    list: decodeFunction(unit.body),
+                                    wrappers: unit.wrappers))
                 if (index + 1) % 5000 == 0 || index + 1 == units.count {
                     progress?(index + 1, units.count,
                               "writing lifted-\(chunkIndex).c")
@@ -487,20 +591,30 @@ enum Translator {
                       unimplemented: unimplemented, bytes: bytes,
                       chunks: chunks,
                       path: docs.appendingPathComponent("lifted-0.c").path,
-                      functionAddresses: units.map { $0.address }.sorted(),
+                      functionAddresses: (functions.map { $0.address }
+                          + entries.map { $0.address }).sorted(),
                       unresolvedTargets: stubSet.sorted(),
                       topUnimplemented: topUnimplemented,
                       entryPoints: entries.count,
                       unresolvedInterior: unresolvedInterior,
                       unresolvedGap: unresolvedGap,
-                      unresolvedOutside: unresolvedOutside)
+                      unresolvedOutside: unresolvedOutside,
+                      paddingWords: paddingWords,
+                      trapInstructions: trapInstructions,
+                      privilegedLoud: privilegedLoud,
+                      units: units.count)
     }
 
     private static func hex(_ value: UInt32) -> String {
         String(format: "%08x", value)
     }
 
-    private static func liftFunction(address: UInt32, list: [Ins]) -> String {
+    /// Emit one body. With no wrappers it is sub_<address> itself.
+    /// With wrappers it becomes body_<address>(ctx, base, entry)
+    /// with an entry-PC switch, followed by a tiny sub_ wrapper per
+    /// entry point — tails share the body instead of duplicating it.
+    private static func liftFunction(address: UInt32, list: [Ins],
+                                     wrappers: [UInt32] = []) -> String {
         let end = address &+ UInt32(list.count * 4)
         var labels: Set<UInt32> = []
         for ins in list {
@@ -508,15 +622,35 @@ enum Translator {
                 labels.insert(target)
             }
         }
-        var lines = ["void sub_\(hex(address))(PPCContext *ctx, uint8_t *base) {"]
+        for wrapper in wrappers where wrapper > address && wrapper < end {
+            labels.insert(wrapper)
+        }
+        var lines: [String]
+        if wrappers.isEmpty {
+            lines = ["void sub_\(hex(address))(PPCContext *ctx, uint8_t *base) {"]
+        } else {
+            lines = ["void body_\(hex(address))(PPCContext *ctx, "
+                + "uint8_t *base, uint32_t entry) {"]
+            let cases = wrappers
+                .filter { $0 > address && $0 < end }
+                .map { "case 0x\(hex($0))u: goto L_\(hex($0));" }
+                .joined(separator: " ")
+            lines.append("  switch (entry) { \(cases) default: break; }")
+        }
         for (index, ins) in list.enumerated() {
             let pc = address &+ UInt32(index * 4)
             if labels.contains(pc) { lines.append("  L_\(hex(pc)):;") }
+            if ins.isPadding { continue } // label only, no C text
             lines.append("  /* \(hex(pc)): \(ins.text) */")
             let stmt = emit(ins, pc: pc, start: address, end: end)
             if !stmt.isEmpty { lines.append("  \(stmt)") }
         }
         lines.append("}")
+        for wrapper in wrappers {
+            lines.append("void sub_\(hex(wrapper))(PPCContext *ctx, "
+                + "uint8_t *base) { body_\(hex(address))(ctx, base, "
+                + "0x\(hex(wrapper))u); }")
+        }
         return lines.joined(separator: "\n") + "\n\n"
     }
 
@@ -622,6 +756,10 @@ enum Translator {
                 implemented: false)
         }
 
+        if word == 0 {
+            // Alignment padding inside .pdata ranges, not code.
+            return Ins(text: "padding", c: "", isPadding: true)
+        }
         if word == 0x6000_0000 {
             return Ins(text: "nop", c: "/* nop */")
         }
@@ -792,10 +930,34 @@ enum Translator {
             return decodeRld(word: word, pc: pc, rt: rt, ra: ra, rb: rb)
         case 17:
             return unimpl("sc")
-        case 3:
-            return unimpl("twi")
-        case 2:
-            return unimpl("tdi")
+        case 3, 2: // twi / tdi: log-and-continue trap
+            let name = op == 3 ? "twi" : "tdi"
+            let to = rt
+            let lhs = op == 3 ? "(int32_t)ctx->r[\(ra)]"
+                              : "(int64_t)ctx->r[\(ra)]"
+            let conds = [(16, "<"), (8, ">"), (4, "=="),
+                         (2, "<"), (1, ">")]
+            var parts: [String] = []
+            for (bit, oper) in conds where to & bit != 0 {
+                let rhs = "(\(si))"
+                // TO bits: 16 lt, 8 gt, 4 eq (signed vs SI),
+                // 2 llt, 1 lgt (unsigned vs SI zero-extended).
+                if bit == 2 {
+                    parts.append("(uint64_t)ctx->r[\(ra)] < "
+                        + "(uint64_t)(uint16_t)(\(si))")
+                } else if bit == 1 {
+                    parts.append("(uint64_t)ctx->r[\(ra)] > "
+                        + "(uint64_t)(uint16_t)(\(si))")
+                } else {
+                    parts.append("\(lhs) \(oper) \(rhs)")
+                }
+            }
+            let c = parts.isEmpty
+                ? "/* \(name) TO=0: never traps */"
+                : "if (\(parts.joined(separator: " || "))) "
+                    + "PPC_TRAP(0x\(hex(pc))u, 0x\(hex(word))u);"
+            return Ins(text: "\(name) \(to), r\(ra), \(si)", c: c,
+                       isTrap: true)
         case 46:
             return unimpl("lmw")
         case 47:
@@ -1319,8 +1481,15 @@ enum Translator {
             }
             return Ins(text: "\(name) r\(ra), r\(rb)",
                        c: "/* \(name): host-coherent nop */")
-        case 83, 4, 533, 661, 597, 725:
-            let names = [83: "mfmsr", 4: "tw", 533: "lswx",
+        case 83, 178: // mfmsr / mtsr: privileged, loud + counted
+            let text = xo == 83 ? "mfmsr r\(rt)"
+                                : "mtsr \(ra >> 1), r\(rt)"
+            return Ins(text: "\(text) .word 0x\(hex(word))",
+                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
+                           + "0x\(hex(word))u);",
+                       implemented: false, isPrivilegedLoud: true)
+        case 4, 533, 661, 597, 725:
+            let names = [4: "tw", 533: "lswx",
                          661: "stswx", 597: "lswi", 725: "stswi"]
             return unimpl(names[xo] ?? "op31-xo\(xo)")
         default:
@@ -1328,7 +1497,7 @@ enum Translator {
             let known = [50: "rfi", 146: "mtmsr", 306: "tlbie",
                          370: "tlbia", 434: "slbie", 512: "mcrxr",
                          310: "eciwx", 438: "ecowx", 210: "mtsrin",
-                         242: "mfsrin", 178: "mtsr", 114: "mfsr"]
+                         242: "mfsrin", 114: "mfsr"]
             return unimpl(known[xo] ?? "op31-xo\(xo)")
         }
     }
@@ -1592,12 +1761,17 @@ enum Translator {
         if op == 4 && word & 3 == 3 {
             // VMX128 load/store: opcode bits 4-10.
             let xo = Int((word >> 4) & 0x7F)
+            // Keys are (xop >> 4): lvx128 xop195->0x0C,
+            // stvewx128 xop387->0x18, stvx128 xop451->0x1C,
+            // stvxl128 xop963->0x3C. The old stvx/stvxl/stvewx
+            // keys were wrong, so those fell through to AltiVec
+            // as vmx-xo451/455/463 (vd high bits in low xo).
             let names = [0x00: "lvsl128", 0x04: "lvsr128",
                          0x08: "lvewx128", 0x0C: "lvx128",
                          0x2C: "lvxl128", 0x40: "lvlx128",
                          0x44: "lvrx128", 0x60: "lvlxl128",
-                         0x64: "lvrxl128", 0x18: "stvx128",
-                         0x38: "stvxl128", 0x30: "stvewx128",
+                         0x64: "lvrxl128", 0x1C: "stvx128",
+                         0x3C: "stvxl128", 0x18: "stvewx128",
                          0x50: "stvlx128", 0x54: "stvrx128",
                          0x70: "stvlxl128", 0x74: "stvrxl128"]
             // Unknown xo here is usually a standard AltiVec VA form

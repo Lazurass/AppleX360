@@ -695,6 +695,7 @@ struct ContentView: View {
                         if let translated {
                             await uiLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.h + \(translated.chunks) chunks lifted-0.c..lifted-\(translated.chunks - 1).c (\(translated.bytes) bytes)")
                             await uiLog("[lift] entry points \(translated.entryPoints) lifted from branch targets; stubs left interior=\(translated.unresolvedInterior) gap=\(translated.unresolvedGap) outside=\(translated.unresolvedOutside)")
+                            await uiLog("[lift] padding \(translated.paddingWords) zero words skipped; traps \(translated.trapInstructions) nop-logged; privileged loud \(translated.privilegedLoud) (mfmsr/mtsr); emission units \(translated.units)")
                             if !translated.topUnimplemented.isEmpty {
                                 await uiLog("[lift] top unimplemented " + translated.topUnimplemented.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                             }
