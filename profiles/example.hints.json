@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "profile": "profiles/example.profile.json",
+  "xex_sha256": "",
+  "caps": {
+    "max_hints": 512,
+    "max_iterations": 8
+  },
+  "entry_points": [],
+  "jump_tables": [],
+  "hooks": [],
+  "unresolved_harvested": [],
+  "note": "Hint entries: {\"address\":\"0x82xxxxxx\",\"source\":\"runtime|crash-diag|manifest|manual\",\"note\":\"why\"}. Jump tables: {\"address\":...,\"entries\":[...]}. Hooks: {\"address\":...,\"kind\":\"sleep|renderer|patch\",\"note\":...} \u2014 strong sub_ definition overrides weak stub."
+}

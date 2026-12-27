@@ -1,1 +1,13 @@
-{"entry_point":null,"notes":"Fill from your own dump. Empty xex_sha256 = unverified profile.","region":"NTSC","title":"Example Game (replace me)","title_id":"00000000","xex_sha256":""}
+{
+  "title": "Example Game (replace me)",
+  "region": "NTSC",
+  "title_id": "00000000",
+  "title_update": null,
+  "xex_sha256": "",
+  "entry_point": null,
+  "furthest_stage": "inspect",
+  "furthest_stage_detail": "unverified template \u2014 no dump checked yet",
+  "last_verified": null,
+  "hints_file": "profiles/example.hints.json",
+  "notes": "Fill from your own dump. Empty xex_sha256 = unverified profile. furthest_stage only moves with evidence (on-device log), one of: inspect extract verify decrypt lift compile boot graphics playable."
+}

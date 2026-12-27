@@ -13,7 +13,14 @@ import Foundation
 ///    targets abort loudly, never guessed;
 ///  - loud stubs for every direct-call target with no translated
 ///    definition (kernel/XAM imports, undiscovered boundaries): each
-///    prints its guest address and aborts. No fake HLE returns;
+///    prints its guest address and aborts. No fake HLE returns.
+///    Stubs are weak symbols, so a real HLE/hook definition wins at
+///    link time; with weakStubs (bring-up only, default off) a stub
+///    instead logs once and returns 0 — never a release claim;
+///  - crash diagnostics: SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT handler
+///    printing fault address, guest VA (fault - guest base), the
+///    containing section, nearest dispatched sub_ symbol and the
+///    recent indirect-call trace, then re-raising;
 ///  - context init + boot entry that loads the image and dispatches
 ///    to the guest entry point. Stack/TLS/kernel HLE are NOT set up
 ///    yet, so boot is groundwork, not a runnable game.
@@ -30,6 +37,7 @@ enum GuestRuntime {
         let manifestBytes: Int
         let runtimePath: String
         let manifestPath: String
+        let weakStubs: Bool
     }
 
     private static func hex(_ value: UInt32) -> String {
@@ -46,7 +54,8 @@ enum GuestRuntime {
     /// translated function). Returns nil on any write failure.
     static func generate(info: PeInfo.Info,
                          translated: Translator.Result,
-                         hle: Hle.Result? = nil) -> Result? {
+                         hle: Hle.Result? = nil,
+                         weakStubs: Bool = false) -> Result? {
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else {
             return nil
@@ -84,14 +93,25 @@ enum GuestRuntime {
          * kernel-import stubs. Kernel/XAM HLE, GPU and stack/TLS setup
          * are NOT built yet; stubs abort, nothing is faked. */
         #include "lifted.h"
+        #include <signal.h>
         #include <sys/mman.h>
         #include <unistd.h>
+
+        /* Weak-stub bring-up mode: 1 = unresolved stubs log once and
+         * return 0 instead of aborting. Default is the Swift-side
+         * setting; override at compile time with
+         * -DAPPLEX360_WEAK_STUBS=1. Bring-up only — a boot under weak
+         * stubs is NOT evidence the game runs. */
+        #ifndef APPLEX360_WEAK_STUBS
+        #define APPLEX360_WEAK_STUBS \(weakStubs ? 1 : 0)
+        #endif
 
         #define APPLEX360_IMAGE_BASE 0x\(hex(imageBase))u
         #define APPLEX360_ENTRY      0x\(hex(entry))u
         #define APPLEX360_GUEST_SPACE ((size_t)1 << 32)
 
         typedef struct {
+            const char *name;
             uint32_t va;           /* guest virtual address */
             uint32_t virtual_size;
             uint32_t raw_offset;   /* offset inside basefile.pe */
@@ -103,9 +123,9 @@ enum GuestRuntime {
         """)
         for section in info.sections {
             let va = imageBase &+ section.virtualAddress
-            append("    { 0x\(hex(va))u, \(section.virtualSize)u, "
-                + "\(section.rawPointer)u, \(section.rawSize)u },"
-                + " /* \(sanitize(section.name)) */\n")
+            append("    { \"\(sanitize(section.name))\", 0x\(hex(va))u, "
+                + "\(section.virtualSize)u, \(section.rawPointer)u, "
+                + "\(section.rawSize)u },\n")
         }
         append("""
         };
@@ -113,6 +133,10 @@ enum GuestRuntime {
             (sizeof(applex360_sections) / sizeof(applex360_sections[0]))
 
         static uint8_t *applex360_guest_base = NULL;
+
+        /* Crash diagnostics (defined after the dispatch table). */
+        void applex360_install_crash_diag(void);
+        void applex360_trace_push(uint32_t target);
 
         static void applex360_fatal(const char *what, uint32_t addr) {
             fprintf(stderr, "[applex360] %s addr=0x%08x\\n", what, addr);
@@ -129,6 +153,7 @@ enum GuestRuntime {
             if (p == MAP_FAILED)
                 applex360_fatal("guest memory reservation failed", 0);
             applex360_guest_base = (uint8_t *)p;
+            applex360_install_crash_diag();
             return applex360_guest_base;
         }
 
@@ -174,11 +199,159 @@ enum GuestRuntime {
         #define APPLEX360_DISPATCH_COUNT \\
             (sizeof(applex360_dispatch) / sizeof(applex360_dispatch[0]))
 
+        /* ---- Crash diagnostics -------------------------------------
+         * First thing to read on any guest crash (360tools lesson):
+         * fault address vs guest base, containing section, nearest
+         * dispatched sub_ symbol, recent indirect-call trace.
+         * Handler uses write(2) + manual hex only (async-signal-safe
+         * enough), prints, then re-raises so exit status is honest. */
+        #define APPLEX360_TRACE_LEN 64
+        static uint32_t applex360_trace[APPLEX360_TRACE_LEN];
+        static unsigned applex360_trace_pos = 0;
+        static volatile sig_atomic_t applex360_in_diag = 0;
+
+        void applex360_trace_push(uint32_t target) {
+            applex360_trace[applex360_trace_pos++ % APPLEX360_TRACE_LEN]
+                = target;
+        }
+
+        static void applex360_diag_write(const char *s) {
+            size_t n = 0;
+            while (s[n]) n++;
+            (void)!write(STDERR_FILENO, s, n);
+        }
+        static void applex360_diag_hex(uint64_t v, int digits) {
+            char buf[17];
+            int i;
+            for (i = digits - 1; i >= 0; i--) {
+                buf[i] = "0123456789abcdef"[v & 0xF];
+                v >>= 4;
+            }
+            buf[digits] = 0;
+            applex360_diag_write(buf);
+        }
+        static void applex360_diag_guest(uint32_t va) {
+            /* nearest dispatched sub_ at or below va + offset */
+            size_t lo = 0, hi = APPLEX360_DISPATCH_COUNT;
+            applex360_diag_write("sub_");
+            if (APPLEX360_DISPATCH_COUNT == 0
+                || va < applex360_dispatch[0].addr) {
+                applex360_diag_write("???????? (no dispatch entry <= va)");
+                return;
+            }
+            while (lo + 1 < hi) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (applex360_dispatch[mid].addr <= va) lo = mid;
+                else hi = mid;
+            }
+            applex360_diag_hex(applex360_dispatch[lo].addr, 8);
+            applex360_diag_write("+0x");
+            applex360_diag_hex(va - applex360_dispatch[lo].addr, 8);
+        }
+        static void applex360_diag_dump(int sig, const void *fault) {
+            size_t i;
+            unsigned shown, start;
+            applex360_diag_write("\\n[applex360] crash diag: signal=");
+            applex360_diag_hex((uint64_t)sig, 2);
+            applex360_diag_write(" fault=0x");
+            applex360_diag_hex((uint64_t)(uintptr_t)fault, 16);
+            applex360_diag_write(" guest_base=0x");
+            applex360_diag_hex(
+                (uint64_t)(uintptr_t)applex360_guest_base, 16);
+            applex360_diag_write(" image_base=0x");
+            applex360_diag_hex(APPLEX360_IMAGE_BASE, 8);
+            applex360_diag_write(" entry=0x");
+            applex360_diag_hex(APPLEX360_ENTRY, 8);
+            applex360_diag_write("\\n");
+            if (applex360_guest_base && fault
+                && (const uint8_t *)fault >= applex360_guest_base
+                && (const uint8_t *)fault
+                       < applex360_guest_base + APPLEX360_GUEST_SPACE) {
+                uint32_t va = (uint32_t)((const uint8_t *)fault
+                                         - applex360_guest_base);
+                applex360_diag_write("[applex360] guest VA=0x");
+                applex360_diag_hex(va, 8);
+                applex360_diag_write(" nearest ");
+                applex360_diag_guest(va);
+                applex360_diag_write("\\n");
+                for (i = 0; i < APPLEX360_SECTION_COUNT; i++) {
+                    const AppleX360Section *s = &applex360_sections[i];
+                    uint32_t span = s->virtual_size > s->raw_size
+                                  ? s->virtual_size : s->raw_size;
+                    if (va >= s->va && va < s->va + span) {
+                        applex360_diag_write("[applex360] section ");
+                        applex360_diag_write(s->name);
+                        applex360_diag_write(" va=0x");
+                        applex360_diag_hex(s->va, 8);
+                        applex360_diag_write(" offset=0x");
+                        applex360_diag_hex(va - s->va, 8);
+                        applex360_diag_write("\\n");
+                        break;
+                    }
+                }
+                if (i == APPLEX360_SECTION_COUNT)
+                    applex360_diag_write("[applex360] guest VA outside "
+                                         "all image sections "
+                                         "(uncommitted/MMIO?)\\n");
+            } else {
+                applex360_diag_write("[applex360] fault outside guest "
+                                     "address space (host bug?)\\n");
+            }
+            shown = applex360_trace_pos < 16 ? applex360_trace_pos : 16;
+            start = applex360_trace_pos - shown;
+            applex360_diag_write("[applex360] indirect-call trace "
+                                 "(oldest..newest):\\n");
+            for (i = 0; i < shown; i++) {
+                uint32_t t = applex360_trace[(start + i)
+                                             % APPLEX360_TRACE_LEN];
+                applex360_diag_write("  -> 0x");
+                applex360_diag_hex(t, 8);
+                applex360_diag_write(" ");
+                applex360_diag_guest(t);
+                applex360_diag_write("\\n");
+            }
+            if (shown == 0)
+                applex360_diag_write("  (none recorded)\\n");
+        }
+        static void applex360_crash_handler(int sig, siginfo_t *info,
+                                            void *uctx) {
+            (void)uctx;
+            if (!applex360_in_diag) {
+                applex360_in_diag = 1;
+                applex360_diag_dump(sig, info ? info->si_addr : NULL);
+            }
+            signal(sig, SIG_DFL);
+            raise(sig);
+            _exit(128 + sig);
+        }
+        void applex360_install_crash_diag(void) {
+            static int installed = 0;
+            struct sigaction sa;
+            int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+            size_t i;
+            if (installed) return;
+            installed = 1;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = applex360_crash_handler;
+            sa.sa_flags = SA_SIGINFO;
+            sigemptyset(&sa.sa_mask);
+            for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++)
+                sigaction(sigs[i], &sa, NULL);
+        }
+        /* Callable without a crash (e.g. from a stub) for a snapshot. */
+        void applex360_crash_diag_dump(const char *why) {
+            applex360_diag_write("[applex360] diag dump: ");
+            applex360_diag_write(why ? why : "?");
+            applex360_diag_dump(0, NULL);
+        }
+
+
         /* Indirect/virtual call dispatch by guest address. Unknown
          * targets (kernel imports reached indirectly, undiscovered
          * boundaries) abort loudly — never guessed. */
         void ppc_call_indirect(PPCContext *ctx, uint8_t *base, uint32_t target) {
             size_t lo = 0, hi = APPLEX360_DISPATCH_COUNT;
+            applex360_trace_push(target);
             while (lo < hi) {
                 size_t mid = lo + (hi - lo) / 2;
                 uint32_t addr = applex360_dispatch[mid].addr;
@@ -199,10 +372,21 @@ enum GuestRuntime {
         let hleThunks = hle?.functionThunkAddresses ?? []
         for address in translated.unresolvedTargets
         where !hleThunks.contains(address) {
-            append("void sub_\(hex(address))(PPCContext *ctx, uint8_t *base) {\n"
+            // Weak symbol: a real HLE/hook definition of the same
+            // sub_ wins at link time (per-game patch mechanism).
+            append("__attribute__((weak)) void sub_\(hex(address))"
+                + "(PPCContext *ctx, uint8_t *base) {\n"
+                + "#if APPLEX360_WEAK_STUBS\n"
+                + "    static int warned; (void)base;\n"
+                + "    if (!warned) { warned = 1; fprintf(stderr, "
+                + "\"[applex360] weak stub sub_\(hex(address)) "
+                + "returning 0 (bring-up only)\\n\"); }\n"
+                + "    ctx->r[3] = 0;\n"
+                + "#else\n"
                 + "    (void)ctx; (void)base;\n"
                 + "    applex360_fatal(\"kernel/missing import stub\", "
-                + "0x\(hex(address))u);\n}\n")
+                + "0x\(hex(address))u);\n"
+                + "#endif\n}\n")
         }
         append("""
         void applex360_context_init(PPCContext *ctx) {
@@ -214,7 +398,9 @@ enum GuestRuntime {
         /* Groundwork boot: reserve, load, dispatch to guest entry.
          * Not a runnable game until HLE/GPU land. */
         int applex360_boot(const uint8_t *image, size_t image_size) {
-            uint8_t *base = applex360_reserve_guest_memory();
+            uint8_t *base;
+            applex360_install_crash_diag();
+            base = applex360_reserve_guest_memory();
             PPCContext ctx;
             applex360_load_image(base, image, image_size);
             applex360_context_init(&ctx);
@@ -274,6 +460,8 @@ enum GuestRuntime {
             "unresolvedInterior": translated.unresolvedInterior,
             "unresolvedGap": translated.unresolvedGap,
             "unresolvedOutside": translated.unresolvedOutside,
+            "crashDiag": true,
+            "weakStubs": weakStubs,
             "dispatchEntries": translated.functionAddresses.count,
             "unresolvedStubs": translated.unresolvedTargets.count,
             "unresolvedExamples": translated.unresolvedTargets.prefix(50)
@@ -300,6 +488,8 @@ enum GuestRuntime {
                  }] as [String: Any]
             } ?? ["file": "hle.c", "bytes": 0, "libraries": []],
             "suggestedCommands": [
+                "# bring-up only: add -DAPPLEX360_WEAK_STUBS=1 for "
+                    + "log+return-0 stubs (never a release claim)",
                 "clang -O2 -arch arm64 -c lifted-*.c runtime.c hle.c",
                 "clang -arch arm64 lifted-*.o runtime.o hle.o -lm -o guest",
             ],
@@ -317,6 +507,7 @@ enum GuestRuntime {
                       runtimeBytes: bytes,
                       manifestBytes: manifestData.count,
                       runtimePath: runtimeURL.path,
-                      manifestPath: manifestURL.path)
+                      manifestPath: manifestURL.path,
+                      weakStubs: weakStubs)
     }
 }

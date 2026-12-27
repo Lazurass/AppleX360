@@ -1,1 +1,20 @@
-{"image_files":2014,"notes":"First target profile. Hash from Lazura's own dump, verified in-app 2026-12-26 (beta-12).","region":"USA","title":"Deadpool","xex_sha256":"5a78a5f5319d79a2d64eebff5be10aed83b06263c1ad69a39d077fd6da82c002","xex_size":23183360}
+{
+  "title": "Deadpool",
+  "region": "USA",
+  "title_id": "415608EC",
+  "title_update": null,
+  "xex_sha256": "5a78a5f5319d79a2d64eebff5be10aed83b06263c1ad69a39d077fd6da82c002",
+  "xex_size": 23183360,
+  "image_files": 2014,
+  "image_base": "0x82000000",
+  "entry_point": "0x82d7c338",
+  "furthest_stage": "lift",
+  "furthest_stage_detail": "inspect/extract/verify/decrypt verified on-device; 55,584 functions lifted, 633 unimplemented at beta-50 (fix pushed, not yet re-verified on device); runtime.c + loud HLE stubs generated. Not compiled, not booted, no GPU \u2014 not playable.",
+  "last_verified": {
+    "date": "2026-12-27",
+    "build": "beta-50",
+    "evidence": "on-device Deadpool (USA) log: exact profile matched, decrypt MZ confirmed, translated ALL 55584 functions, 633 unimplemented, 144357 dispatch entries, 782 stubs"
+  },
+  "hints_file": "profiles/deadpool-usa.hints.json",
+  "notes": "First target profile. Hash from Lazura's own dump, verified in-app 2026-12-26 (beta-12). Title Update not recorded \u2014 a TU dump will hash-mismatch and stop until pinned as its own profile."
+}

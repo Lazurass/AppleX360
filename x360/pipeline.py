@@ -18,6 +18,57 @@ from .pe import PeError, load_pe
 
 STAGES = ("inspect", "extract", "verify", "decrypt", "lift", "compile", "package")
 
+# Profile furthest-stage ladder (evidence-based, mirrors profiles/README):
+# a profile that lifts 99.9% but never boots is still "lift".
+PROFILE_STAGES = ("inspect", "extract", "verify", "decrypt", "lift",
+                  "compile", "boot", "graphics", "playable")
+HINT_KINDS = ("entry_points", "jump_tables", "hooks", "unresolved_harvested")
+
+
+def load_profile(profile_path: str) -> dict:
+    """Load + validate an exact profile and its hints file.
+
+    Validates furthest_stage against the ladder and, when hints_file
+    is set, that the file exists, hint kinds are lists, and the total
+    hand-hint count is within the divergence cap. Raises StageNotBuilt
+    loudly on any mismatch — profiles are never guessed at.
+    Returns the profile dict with "_hints" (parsed hints or None) and
+    "_hint_count" attached.
+    """
+    with open(profile_path) as f:
+        profile = json.load(f)
+    stage = profile.get("furthest_stage", "inspect")
+    if stage not in PROFILE_STAGES:
+        raise StageNotBuilt(
+            f"profile furthest_stage {stage!r} not in {PROFILE_STAGES}")
+    profile["_hints"] = None
+    profile["_hint_count"] = 0
+    hints_file = profile.get("hints_file")
+    if hints_file:
+        candidates = [hints_file,
+                      os.path.join(os.path.dirname(
+                          os.path.abspath(profile_path)),
+                          os.path.basename(hints_file))]
+        path = next((c for c in candidates if os.path.isfile(c)), None)
+        if path is None:
+            raise StageNotBuilt(f"profile hints_file not found: {hints_file}")
+        with open(path) as f:
+            hints = json.load(f)
+        count = 0
+        for kind in HINT_KINDS:
+            entries = hints.get(kind, [])
+            if not isinstance(entries, list):
+                raise StageNotBuilt(f"hints {kind} must be a list")
+            count += len(entries)
+        cap = hints.get("caps", {}).get("max_hints", 512)
+        if count > cap:
+            raise StageNotBuilt(
+                f"{count} hand hints exceeds cap {cap}: divergence is a "
+                "boundary-analysis bug, not more hints")
+        profile["_hints"] = hints
+        profile["_hint_count"] = count
+    return profile
+
 
 class StageNotBuilt(RuntimeError):
     pass
@@ -96,8 +147,7 @@ class Pipeline:
                 "no exact profile given (--profile profiles/<game>.json); "
                 "unknown builds are never guessed"
             )
-        with open(self.profile_path) as f:
-            profile = json.load(f)
+        profile = load_profile(self.profile_path)
         digest = sha256(self.dump)
         self.state["facts"]["sha256"] = digest
         expected = profile.get("xex_sha256", "")
@@ -105,7 +155,16 @@ class Pipeline:
             raise StageNotBuilt(
                 f"hash mismatch: profile expects {expected}, dump is {digest}"
             )
+        self.state["facts"]["profile"] = {
+            "title": profile.get("title"),
+            "furthest_stage": profile.get("furthest_stage", "inspect"),
+            "hints_file": profile.get("hints_file"),
+            "hint_count": profile["_hint_count"],
+        }
         self.log(f"  profile={profile.get('title', '?')} sha256={digest}")
+        self.log(f"  furthest-stage={profile.get('furthest_stage', 'inspect')} "
+                 f"hints={profile.get('hints_file') or 'none'} "
+                 f"({profile['_hint_count']} hand hints)")
 
     # --- not built yet (fail loudly, never fake) ----------------------------
     def stage_decrypt(self) -> None:

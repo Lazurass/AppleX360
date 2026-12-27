@@ -26,3 +26,16 @@ xcodebuild -project Guest.xcodeproj -scheme Guest \
 Package stage will copy this shell, drop in the compiled
 lifted/runtime/hle objects + game data, and zip `Payload/Guest.app`
 into an unsigned IPA. Signing stays external.
+
+## Entitlements (load-bearing)
+
+`Guest.entitlements` declares **Extended Virtual Addressing** +
+**Increased Memory Limit** — required for the runtime's 4 GiB guest
+address-space reservation and to stop iOS jetsamming the guest on
+4 GB-RAM devices. Unsigned builds don't embed entitlements, so the
+external signer **must keep both** when signing; a signer that
+strips them breaks boot silently.
+
+Honest minimums (until measured on device): iOS 17+, 4 GB RAM min /
+6 GB recommended, several GiB free storage for game data + lifted
+objects. Not yet verified on a real guest build — no game runs yet.

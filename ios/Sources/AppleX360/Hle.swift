@@ -17,6 +17,9 @@ import Foundation
 /// Imports are by ordinal only — no name table is bundled or guessed,
 /// so stubs are named hle_<library>_<ordinal>. Every stub logs loudly
 /// and aborts; real HLE replaces them one by one. No fake returns.
+/// Stubs are weak symbols (a real HLE definition wins at link time);
+/// with weakStubs (bring-up only, default off) they log once and
+/// return 0 instead of aborting — never a release claim.
 enum Hle {
     struct Import {
         let library: String
@@ -42,6 +45,7 @@ enum Hle {
         let libraries: [Library]
         let hleBytes: Int
         let hlePath: String
+        var weakStubs: Bool = false
         var totalImports: Int { libraries.reduce(0) { $0 + $1.imports.count } }
         var functionImports: Int {
             libraries.reduce(0) { $0 + $1.imports.filter { $0.isFunction }.count }
@@ -227,7 +231,8 @@ enum Hle {
     /// Write Documents/hle.c: one loud stub per import, named by
     /// library + ordinal, plus sub_<thunk> wrappers so lifted direct
     /// calls land in the named stub. Call OFF the main thread.
-    static func generate(libraries: [Library]) -> Result? {
+    static func generate(libraries: [Library],
+                         weakStubs: Bool = false) -> Result? {
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else {
             return nil
@@ -240,6 +245,10 @@ enum Hle {
          * one by one. No fake returns, no fake game. */
         #include "lifted.h"
 
+        #ifndef APPLEX360_WEAK_STUBS
+        #define APPLEX360_WEAK_STUBS \(weakStubs ? 1 : 0)
+        #endif
+
         typedef struct {
             const char *library;
             uint32_t ordinal;
@@ -248,7 +257,8 @@ enum Hle {
             void (*fn)(PPCContext *ctx, uint8_t *base);
         } AppleX360HleImport;
 
-        static void applex360_hle_fatal(const char *library,
+        static void __attribute__((unused)) applex360_hle_fatal(
+                                        const char *library,
                                         uint32_t ordinal, uint32_t thunk) {
             fprintf(stderr,
                     "[applex360] HLE stub hit: %s ordinal %u thunk=0x%08x"
@@ -269,15 +279,26 @@ enum Hle {
             for imp in library.imports {
                 if imp.isFunction {
                     if seenStubs.insert(imp.stubName).inserted {
-                        text += "void \(imp.stubName)(PPCContext *ctx, "
+                        text += "__attribute__((weak)) void "
+                            + "\(imp.stubName)(PPCContext *ctx, "
                             + "uint8_t *base) {\n"
+                            + "#if APPLEX360_WEAK_STUBS\n"
+                            + "    static int warned; (void)base;\n"
+                            + "    if (!warned) { warned = 1; "
+                            + "fprintf(stderr, \"[applex360] weak HLE stub "
+                            + "\(imp.stubName) returning 0 "
+                            + "(bring-up only)\\n\"); }\n"
+                            + "    ctx->r[3] = 0;\n"
+                            + "#else\n"
                             + "    (void)ctx; (void)base;\n"
                             + "    applex360_hle_fatal(\""
                             + "\(sanitize(imp.library))\", \(imp.ordinal)u, "
-                            + "0x\(hex(imp.thunkAddress))u);\n}\n"
+                            + "0x\(hex(imp.thunkAddress))u);\n"
+                            + "#endif\n}\n"
                     }
                     if seenThunks.insert(imp.thunkAddress).inserted {
-                        text += "void sub_\(hex(imp.thunkAddress))"
+                        text += "__attribute__((weak)) void "
+                            + "sub_\(hex(imp.thunkAddress))"
                             + "(PPCContext *ctx, uint8_t *base) {\n"
                             + "    \(imp.stubName)(ctx, base);\n}\n"
                     }
@@ -310,7 +331,7 @@ enum Hle {
         let data = Data(text.utf8)
         guard (try? data.write(to: url)) != nil else { return nil }
         return Result(libraries: libraries, hleBytes: data.count,
-                      hlePath: url.path)
+                      hlePath: url.path, weakStubs: weakStubs)
     }
 }
 

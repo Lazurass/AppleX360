@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Load-bearing (stolen from UnleashedRecompilediOS): the guest
+	     runtime reserves the full 4 GiB guest address space
+	     (PROT_NONE mmap in runtime.c). Without Extended Virtual
+	     Addressing that reservation fails / is killed on device;
+	     without Increased Memory Limit iOS jetsams the guest on
+	     4 GB-RAM devices. Unsigned builds (CODE_SIGNING_ALLOWED=NO)
+	     do not embed these — the external signer MUST keep both
+	     entitlements when signing the guest IPA; some signers strip
+	     them, which breaks boot silently. -->
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+</dict>
+</plist>

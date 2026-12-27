@@ -29,3 +29,7 @@ targets:
         SWIFT_VERSION: "5.9"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        # Extended Virtual Addressing + Increased Memory Limit:
+        # required for the 4 GiB guest reservation (runtime.c).
+        # External signing must preserve Guest.entitlements.
+        CODE_SIGN_ENTITLEMENTS: Guest.entitlements

@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "profile": "profiles/deadpool-usa.json",
+  "xex_sha256": "5a78a5f5319d79a2d64eebff5be10aed83b06263c1ad69a39d077fd6da82c002",
+  "caps": {
+    "max_hints": 512,
+    "max_iterations": 8,
+    "note": "Divergence guard: past the cap it is a boundary-analysis bug, not more hints (Earthworm Jim: 1496 hints never converged). Harvest at runtime, never bulk-guess."
+  },
+  "entry_points": [],
+  "jump_tables": [],
+  "hooks": [],
+  "unresolved_harvested": [],
+  "auto_discovered": {
+    "entry_points_tail_lifted": 88773,
+    "note": "branch-target tails lifted automatically by Translator.swift; not hand hints, not counted against the cap"
+  },
+  "unresolved_counts_last_run": {
+    "build": "beta-50",
+    "date": "2026-12-27",
+    "interior": 754,
+    "gap": 15,
+    "outside": 13,
+    "stubs_total": 782,
+    "note": "addresses not yet harvested; next run: copy compile-manifest.json unresolvedExamples + crash-diag trace targets here with source=manifest|crash-diag"
+  }
+}

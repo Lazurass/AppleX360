@@ -25,6 +25,9 @@ struct ContentView: View {
 
     @AppStorage("accentName") private var accentName = "Xbox Green"
     @AppStorage("retailKeyHex") private var retailKeyHex = ""
+    /// Bring-up only: unresolved HLE/kernel stubs log + return 0
+    /// instead of aborting. Default off (loud). Never a release claim.
+    @AppStorage("weakStubs") private var weakStubs = false
     @State private var tab = 0
     @State private var stageState: [Int: String] = [:]
     @State private var log = "[inspect] ready\n[engine] recomp, not emu\n[profile] exact match only\n[sign] external, your app"
@@ -400,6 +403,25 @@ struct ContentView: View {
                         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                 }
             }
+            sectionLabel("BRING-UP")
+            glass {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        iconTile("bandage.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Weak stubs").font(.headline)
+                            Text("Log + return 0 instead of aborting")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $weakStubs).labelsHidden()
+                            .tint(accent)
+                    }
+                    Text("Bring-up only. A boot under weak stubs is not "
+                         + "proof a game runs — loud stubs stay default.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             sectionLabel("STORAGE")
             glass {
                 VStack(spacing: 10) {
@@ -594,6 +616,7 @@ struct ContentView: View {
             return
         }
         let keyHex = retailKeyHex
+        let weak = weakStubs
         appendLog("[extract] walking XDVDFS…")
         // Whole pipeline OFF the main thread. Only tiny log/stage
         // updates hop back, so the UI (and spinner) stays alive
@@ -627,6 +650,7 @@ struct ContentView: View {
                 }
                 await uiStage(2, "done")
                 await uiLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
+                await uiLog("[profile] furthest-stage=\(profile.furthestStage) hints=\(profile.hintsFile ?? "none")")
                 do {
                     let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
                     await uiLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
@@ -711,15 +735,16 @@ struct ContentView: View {
                                     let fns = library.imports.filter { $0.isFunction }.count
                                     await uiLog("[hle] import \(library.name) v\(Hle.versionString(library.version)): \(library.imports.count) imports (\(fns) functions, \(library.imports.count - fns) variables) ordinals \(library.imports.prefix(20).map { String($0.ordinal) }.joined(separator: ","))\(library.imports.count > 20 ? ",…" : "")")
                                 }
-                                hle = Hle.generate(libraries: libraries)
+                                hle = Hle.generate(libraries: libraries,
+                                                   weakStubs: weak)
                                 if let hle {
-                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.functionImports) named loud stubs + \(hle.variableImports) variable imports (slot patching not built)")
+                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.functionImports) named \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slot patching not built)")
                                 } else {
                                     await uiLog("[hle] hle.c generation failed")
                                 }
                             }
-                            if let runtime = GuestRuntime.generate(info: pe, translated: translated, hle: hle) {
-                                await uiLog("[compile] runtime.c \(runtime.runtimeBytes) bytes: guest memory + \(runtime.dispatchEntries) dispatch entries + \(runtime.unresolvedStubs) loud kernel/missing stubs")
+                            if let runtime = GuestRuntime.generate(info: pe, translated: translated, hle: hle, weakStubs: weak) {
+                                await uiLog("[compile] runtime.c \(runtime.runtimeBytes) bytes: guest memory + crash diag + \(runtime.dispatchEntries) dispatch entries + \(runtime.unresolvedStubs) \(weak ? "weak" : "loud") kernel/missing stubs")
                                 await uiLog("[compile] manifest ready -> compile-manifest.json (\(runtime.manifestBytes) bytes, \(translated.chunks) chunks + runtime.c + hle.c)")
                             } else {
                                 await uiLog("[compile] runtime/manifest generation failed")
