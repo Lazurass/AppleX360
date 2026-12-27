@@ -130,6 +130,10 @@ enum Translator {
         abort();
     }
 
+    static inline uint64_t PPC_TIMEBASE(void) {
+        static uint64_t counter = 0;
+        return counter += 1000; /* monotonic-ish; HLE may replace */
+    }
     /* twi/tdi trap whose condition fired: log and continue (the
      * guest trap handler is not modelled; never silently dropped). */
     static inline void PPC_TRAP(uint32_t pc, uint32_t word) {
@@ -819,6 +823,15 @@ enum Translator {
             // Alignment padding inside .pdata ranges, not code.
             return Ins(text: "padding", c: "", isPadding: true)
         }
+        if op == 0 {
+            // Nonzero op0 is not an instruction: data embedded in
+            // .pdata ranges (jump tables, constants, import thunk
+            // records). Counted with padding, excluded from
+            // coverage; aborts loudly if ever executed.
+            return Ins(text: "data .word 0x\(hex(word))",
+                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, 0x\(hex(word))u);",
+                       isPadding: true)
+        }
         if word == 0x6000_0000 {
             return Ins(text: "nop", c: "/* nop */")
         }
@@ -987,8 +1000,9 @@ enum Translator {
             return decodeOp31(word: word, pc: pc, rt: rt, ra: ra, rb: rb)
         case 30: // rldicl/rldicr/rldic/rldimi + rldcl/rldcr
             return decodeRld(word: word, pc: pc, rt: rt, ra: ra, rb: rb)
-        case 17:
-            return unimpl("sc")
+        case 17: // sc: syscall trap, log + continue (HLE hook later)
+            return Ins(text: "sc", c: "PPC_TRAP(0x\(hex(pc))u, 0x\(hex(word))u);",
+                       isTrap: true)
         case 3, 2: // twi / tdi: log-and-continue trap
             let name = op == 3 ? "twi" : "tdi"
             let to = rt
@@ -1017,10 +1031,18 @@ enum Translator {
                     + "PPC_TRAP(0x\(hex(pc))u, 0x\(hex(word))u);"
             return Ins(text: "\(name) \(to), r\(ra), \(si)", c: c,
                        isTrap: true)
-        case 46:
-            return unimpl("lmw")
-        case 47:
-            return unimpl("stmw")
+        case 46, 47: // lmw / stmw r<rt>..r31
+            let load = op == 46
+            var parts: [String] = []
+            for reg in rt...31 {
+                let off = (reg - rt) * 4
+                parts.append(load
+                    ? "ctx->r[\(reg)] = PPC_LOAD32(base, ea + \(off));"
+                    : "PPC_STORE32(base, ea + \(off), (uint32_t)ctx->r[\(reg)]);")
+            }
+            return Ins(text: "\(load ? "lmw" : "stmw") r\(rt), \(si)(r\(ra))",
+                       c: "{ uint32_t ea = \(ea(ra, si)); "
+                           + parts.joined(separator: " ") + " }")
         default:
             // Never a bare "unimplemented": name by primary opcode
             // so the top-unimplemented log is actionable.
@@ -1567,10 +1589,69 @@ enum Translator {
                            c: "ctx->sr[(ctx->r[\(rb)] >> 28) & 15] = "
                                + "(uint32_t)ctx->r[\(rt)];")
             }
-        case 4, 533, 661, 597, 725:
-            let names = [4: "tw", 533: "lswx",
-                         661: "stswx", 597: "lswi", 725: "stswi"]
-            return unimpl(names[xo] ?? "op31-xo\(xo)")
+        case 519, 551, 647, 679, 775, 807, 903, 935:
+            // lvlx/lvrx/stvlx/stvrx (+LRU): partial vector, vr=rt
+            let left = [519, 647, 775, 903].contains(xo)
+            let load = [519, 551, 775, 807].contains(xo)
+            let name = load ? (left ? "lvlx" : "lvrx")
+                            : (left ? "stvlx" : "stvrx")
+            let address = eaIndexed(ra, rb)
+            var c: String
+            if load && left {
+                c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                    + "int i; for (i = 0; i < 16; i++) "
+                    + "ctx->vr[\(rt)].b[i] = i < 16 - sh "
+                    + "? PPC_LOAD8(base, ea + i) : 0; }"
+            } else if load {
+                c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                    + "int i; for (i = 0; i < 16; i++) "
+                    + "ctx->vr[\(rt)].b[i] = i >= 16 - sh "
+                    + "? PPC_LOAD8(base, (ea & ~15u) + i - (16 - sh)) : 0; }"
+            } else if left {
+                c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                    + "int i; for (i = 0; i < 16 - sh; i++) "
+                    + "PPC_STORE8(base, ea + i, ctx->vr[\(rt)].b[i]); }"
+            } else {
+                c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                    + "int i; for (i = 16 - sh; i < 16; i++) "
+                    + "PPC_STORE8(base, (ea & ~15u) + i - (16 - sh), "
+                    + "ctx->vr[\(rt)].b[i]); }"
+            }
+            return Ins(text: "\(name) vr\(rt), r\(ra), r\(rb)", c: c)
+        case 371: // mftb: timebase (host monotonic via counter)
+            return Ins(text: "mftb r\(rt)",
+                       c: "ctx->r[\(rt)] = PPC_TIMEBASE();")
+        case 4: // tw: trap word, log + continue like twi
+            return Ins(text: "tw \(rt), r\(ra), r\(rb)",
+                       c: "PPC_TRAP(0x\(hex(pc))u, 0x\(hex(word))u);",
+                       isTrap: true)
+        case 533, 661, 597, 725: // lswx/stswx/lswi/stswi
+            let load = xo == 533 || xo == 597
+            let name = [533: "lswx", 661: "stswx", 597: "lswi",
+                        725: "stswi"][xo] ?? "?"
+            let count = xo == 597 || xo == 725
+                ? (rb == 0 ? 32 : rb) : -1
+            let address = xo == 597 || xo == 725
+                ? ea(ra, 0) : eaIndexed(ra, rb)
+            let bytes = count >= 0 ? "\(count)"
+                : "(ctx->xer & 0x7Fu)"
+            var body: String
+            if load {
+                body = "int n = \(bytes); int i; "
+                    + "for (i = 0; i < n; i++) { "
+                    + "int reg = (\(rt) + i / 4) & 31; "
+                    + "if (i % 4 == 0) ctx->r[reg] = 0; "
+                    + "ctx->r[reg] |= (uint64_t)PPC_LOAD8(base, ea + i) "
+                    + "<< (24 - 8 * (i % 4)); }"
+            } else {
+                body = "int n = \(bytes); int i; "
+                    + "for (i = 0; i < n; i++) "
+                    + "PPC_STORE8(base, ea + i, (uint8_t)"
+                    + "(ctx->r[(\(rt) + i / 4) & 31] "
+                    + ">> (24 - 8 * (i % 4))));"
+            }
+            return Ins(text: "\(name) r\(rt), r\(ra), r\(rb)",
+                       c: "{ uint32_t ea = \(address); \(body) }")
         default:
             // Name by extended opcode, never bare "unimplemented".
             let known = [50: "rfi", 306: "tlbie",
@@ -1721,10 +1802,22 @@ enum Translator {
                 return make("mtfsfi", "mtfsfi cr\(bf), \(imm)",
                             "ctx->fpscr = (ctx->fpscr & ~(0xFu << \(shift))) "
                                 + "| (\(imm)u << \(shift));")
-            case 711:
-                return unimpl("mtfsf")
-            case 64:
-                return unimpl("mcrfs")
+            case 711: // mtfsf: fields selected by FM mask in fra
+                let fm = fra
+                var c = ""
+                for i in 0..<8 where fm & (1 << (7 - i)) != 0 {
+                    let shift = 28 - i * 4
+                    c += "ctx->fpscr = (ctx->fpscr & ~(0xFu << \(shift))) | "
+                        + "((uint32_t)(PPC_BITS_FROM_F64(\(b)) >> \(shift)) & 0xFu) << \(shift); "
+                }
+                return make("mtfsf", "mtfsf \(fm), f\(frb)",
+                            c.isEmpty ? "/* mtfsf FM=0 */" : c)
+            case 64: // mcrfs: FPSCR field -> CR field, clear FX etc
+                let bf = Int((word >> 23) & 7)
+                let bfa = Int((word >> 18) & 7)
+                return make("mcrfs", "mcrfs cr\(bf), cr\(bfa)",
+                            "ctx->cr = (ctx->cr & ~(0xFu << \(28 - bf * 4))) | "
+                                + "(((ctx->fpscr >> \(28 - bfa * 4)) & 0xFu) << \(28 - bf * 4));")
             default:
                 break
             }
@@ -1994,6 +2087,20 @@ enum Translator {
                            + "ctx->vr[\(vd)].\(lane)[i] = "
                            + "ctx->vr[\(va)].\(lane)[i] \(oper) "
                            + "ctx->vr[\(vb)].\(lane)[i]; }")
+        }
+        if xo == 12 || xo == 76 || xo == 268 || xo == 332 {
+            // vmrghb / vmrghh / vmrglb / vmrglh
+            let lane = xo == 12 || xo == 268 ? "b" : "h"
+            let n = lane == "b" ? 16 : 8
+            let off = xo == 12 || xo == 76 ? 0 : n / 2
+            let name = [12: "vmrghb", 76: "vmrghh",
+                        268: "vmrglb", 332: "vmrglh"][xo] ?? "?"
+            return Ins(text: text3(name),
+                       c: "{ PPCVec t; int i; "
+                           + "for (i = 0; i < \(n / 2); i++) { "
+                           + "t.\(lane)[2*i] = ctx->vr[\(va)].\(lane)[\(off)+i]; "
+                           + "t.\(lane)[2*i+1] = ctx->vr[\(vb)].\(lane)[\(off)+i]; } "
+                           + "ctx->vr[\(vd)] = t; }")
         }
         if xo == 140 || xo == 396 { // vmrghw / vmrglw
             let name = xo == 140 ? "vmrghw" : "vmrglw"
@@ -2507,6 +2614,23 @@ enum Translator {
                        c: "{ int i; for (i = 0; i < 4; i++) { "
                            + body + " } }")
         }
+        if code7 == 114 || code7 == 122 || code7 == 118 || code7 == 126 {
+            // vrlimi128 (code7 114/122 + variants): must run
+            // before marker==0 cmp path, which otherwise eats it
+            // (Deadpool code122:34 code126:24).
+            let rot = ra & 31
+            let maskBit = (code7 >> 3) & 1
+            return Ins(text: "vrlimi128 vr\(vd), vr\(vb), \(ra), \(maskBit)",
+                       c: "{ int i; for (i = 0; i < 4; i++) { "
+                           + "uint32_t x = ctx->vr[\(vb)].w[i]; "
+                           + "uint32_t r = \(rot) ? (x << \(rot)) "
+                           + "| (x >> (32 - \(rot))) : x; "
+                           + (maskBit != 0
+                               ? "ctx->vr[\(vd)].w[i] = r; } }"
+                               : "ctx->vr[\(vd)].w[i] = "
+                                   + "(ctx->vr[\(vd)].w[i] & 0xFFFF0000u) "
+                                   + "| (r & 0xFFFFu); } }"))
+        }
         if marker == 0 {
             let cmpCode = Int((word >> 7) & 7)
             let cmpNames = [0: "vcmpeqfp128", 1: "vcmpgefp128",
@@ -2621,7 +2745,8 @@ enum Translator {
                                    + "| (r & 0xFFFFu); } }"))
         }
         let shiftNames = [3: "vslw128", 5: "vsraw128",
-                          7: "vsrw128", 15: "vsro128"]
+                          7: "vsrw128", 15: "vsro128",
+                          14: "vrlw128"]
         if let name = shiftNames[code4] {
             if name == "vsro128" {
                 return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
@@ -2632,6 +2757,14 @@ enum Translator {
                                + "ctx->vr[\(vd)] = t; }")
             }
             var expr: String
+            if name == "vrlw128" {
+                return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
+                           c: "{ int i; for (i = 0; i < 4; i++) { "
+                               + "uint32_t x = ctx->vr[\(va)].w[i]; "
+                               + "int sh = ctx->vr[\(vb)].w[i] & 31; "
+                               + "ctx->vr[\(vd)].w[i] = sh "
+                               + "? (x << sh) | (x >> (32 - sh)) : x; } }")
+            }
             if name == "vslw128" {
                 expr = "ctx->vr[\(va)].w[i] << (ctx->vr[\(vb)].w[i] & 31)"
             } else if name == "vsrw128" {

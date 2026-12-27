@@ -9,7 +9,7 @@ import Foundation
 ///   library names, each padded to a 4-byte boundary.
 ///   Then per library: u32 size, 20-byte next-import digest, u32 id,
 ///   u32 version, u32 version_min, u16 name_index, u16 count,
-///   then count u32 guest thunk addresses.
+///   then count u32 guest slot addresses (descriptor+thunk pairs).
 ///   The first big-endian word at each thunk address in the decrypted
 ///   PE is the import record: type<<24 | lib<<16 | ordinal
 ///   (type 0 = variable, 1 = function).
@@ -22,7 +22,8 @@ enum Hle {
         let library: String
         let ordinal: UInt32
         let type: UInt32          // 0 variable, 1 function, else unknown
-        let thunkAddress: UInt32  // guest VA of the thunk slot
+        let thunkAddress: UInt32  // guest VA of thunk (fn) / slot (var)
+        var valueAddress: UInt32 = 0  // descriptor slot for functions
         var isFunction: Bool { type == 1 }
         var stubName: String {
             "hle_\(Hle.sanitize(library))_\(ordinal)"
@@ -127,22 +128,39 @@ enum Hle {
         }
 
         let imageBase = UInt32(truncatingIfNeeded: pe.imageBase)
+        func wordAt(_ offset: Int) -> UInt32? {
+            guard offset >= 0, offset + 4 <= peData.count else { return nil }
+            return UInt32(peData[offset]) << 24
+                | UInt32(peData[offset + 1]) << 16
+                | UInt32(peData[offset + 2]) << 8
+                | UInt32(peData[offset + 3])
+        }
+        // basefile.pe is the loaded (flat) image, but PE section
+        // rawPointer may differ from virtualAddress, and sections
+        // overlap (.text contains BINK etc). Try flat RVA first,
+        // then every containing section; prefer a plausible record
+        // (type 0/1, ordinal < 4096). Deadpool beta-50 read thunk
+        // slots through the wrong mapping: all type!=1, garbage
+        // ordinals like 65528.
         func thunkRecord(_ thunkVA: UInt32) -> UInt32 {
             guard thunkVA >= imageBase else { return 0 }
             let rva = thunkVA - imageBase
+            var candidates: [UInt32] = []
+            if let w = wordAt(Int(rva)) { candidates.append(w) }
             for section in pe.sections {
                 let start = section.virtualAddress
                 let span = max(section.virtualSize, section.rawSize)
                 guard rva >= start, rva + 4 <= start + span,
                       rva - start + 4 <= section.rawSize else { continue }
-                let offset = Int(section.rawPointer + (rva - start))
-                guard offset + 4 <= peData.count else { return 0 }
-                return UInt32(peData[offset]) << 24
-                    | UInt32(peData[offset + 1]) << 16
-                    | UInt32(peData[offset + 2]) << 8
-                    | UInt32(peData[offset + 3])
+                if let w = wordAt(Int(section.rawPointer + (rva - start))) {
+                    candidates.append(w)
+                }
             }
-            return 0
+            func plausible(_ w: UInt32) -> Bool {
+                (w >> 24) <= 1 && (w & 0xFFFF) < 4096
+            }
+            return candidates.first(where: plausible)
+                ?? candidates.first ?? 0
         }
 
         var libraries: [Library] = []
@@ -161,17 +179,42 @@ enum Hle {
             let count = Int(be16(libraryOffset + 0x26))
             let name = nameIndex < names.count ? names[nameIndex]
                                                : "lib\(nameIndex)"
+            // Slots come in pairs for functions: a type-0
+            // descriptor slot (value address) followed by a
+            // type-1 thunk slot with the same ordinal (Xenia
+            // SetupLibraryImports). Variables are a lone type-0
+            // slot. count counts slots, not imports (Deadpool:
+            // xam 192 slots, xboxkrnl 338 slots).
             var imports: [Import] = []
-            for index in 0..<count {
+            var index = 0
+            while index < count {
                 let at = libraryOffset + 0x28 + index * 4
                 guard at + 4 <= libraryOffset + size else { break }
-                let thunk = be32(at)
-                let record = thunkRecord(thunk)
+                let slot = be32(at)
+                let record = thunkRecord(slot)
+                let type = record >> 24
+                let ordinal = record & 0xFFFF
+                if type == 0, index + 1 < count {
+                    let nextAt = at + 4
+                    if nextAt + 4 <= libraryOffset + size {
+                        let nextSlot = be32(nextAt)
+                        let next = thunkRecord(nextSlot)
+                        if next >> 24 == 1,
+                           next & 0xFFFF == ordinal {
+                            imports.append(Import(
+                                library: name, ordinal: ordinal,
+                                type: 1, thunkAddress: nextSlot,
+                                valueAddress: slot))
+                            index += 2
+                            continue
+                        }
+                    }
+                }
                 imports.append(Import(
-                    library: name,
-                    ordinal: record & 0xFFFF,
-                    type: record >> 24,
-                    thunkAddress: thunk))
+                    library: name, ordinal: ordinal, type: type,
+                    thunkAddress: slot,
+                    valueAddress: type == 0 ? slot : 0))
+                index += 1
             }
             libraries.append(Library(name: name, id: id, version: version,
                                      minVersion: minVersion,
