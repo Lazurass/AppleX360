@@ -694,10 +694,23 @@ struct ContentView: View {
                         }
                         if let translated {
                             await uiLog("[lift] translated ALL \(translated.functions) functions, \(translated.instructions) instructions, \(translated.unimplemented) unimplemented, coverage \(translated.coveragePercent)% -> lifted.h + \(translated.chunks) chunks lifted-0.c..lifted-\(translated.chunks - 1).c (\(translated.bytes) bytes)")
+                            if !translated.topUnimplemented.isEmpty {
+                                await uiLog("[lift] top unimplemented " + translated.topUnimplemented.map { "\($0.name):\($0.count)" }.joined(separator: " "))
+                            }
+                            await uiStage(4, "stop")
+                            if let runtime = GuestRuntime.generate(info: pe, translated: translated) {
+                                await uiLog("[compile] runtime.c \(runtime.runtimeBytes) bytes: guest memory + \(runtime.dispatchEntries) dispatch entries + \(runtime.unresolvedStubs) loud kernel/missing stubs")
+                                await uiLog("[compile] manifest ready -> compile-manifest.json (\(runtime.manifestBytes) bytes, \(translated.chunks) chunks + runtime.c)")
+                            } else {
+                                await uiLog("[compile] runtime/manifest generation failed")
+                            }
+                            await uiStage(5, "stop")
+                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE/GPU not built yet, no fake build.")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
+                            await uiStage(4, "stop")
+                            await uiLog("[lift] STOP: compile/runtime not built yet")
                         }
-                        await uiLog("[lift] STOP: compile/runtime not built yet")
                     }
                 } catch {
                     await uiLog("[decrypt] STOP: unpack failed \(error)")

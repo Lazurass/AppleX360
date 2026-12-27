@@ -12,6 +12,11 @@ import Foundation
 /// prototypes) + lifted-N.c, 5,000 functions each. This writes C
 /// text only; compiling it and the runtime/HLE are not built yet.
 enum Translator {
+    struct NameCount {
+        let name: String
+        let count: Int
+    }
+
     struct Result {
         let functions: Int
         let instructions: Int
@@ -19,6 +24,14 @@ enum Translator {
         let bytes: Int
         let chunks: Int
         let path: String
+        /// Sorted guest addresses of every translated function.
+        let functionAddresses: [UInt32]
+        /// Direct-call targets with no translated definition (kernel
+        /// imports / undiscovered boundaries). Runtime stubs these
+        /// loudly; they are never silently dropped.
+        let unresolvedTargets: [UInt32]
+        /// Most frequent unimplemented mnemonics, descending.
+        let topUnimplemented: [NameCount]
         var coveragePercent: Int {
             instructions > 0
                 ? (instructions - unimplemented) * 100 / instructions : 0
@@ -199,13 +212,33 @@ enum Translator {
 
         var instructions = 0
         var unimplemented = 0
+        var unimplementedByName: [String: Int] = [:]
         var prototypes: Set<UInt32> = []
+        var unresolved: Set<UInt32> = []
+        let defined = Set(functions.map { $0.address })
         for (index, function) in functions.enumerated() {
             prototypes.insert(function.address)
+            let functionEnd = function.address &+ UInt32(function.size)
             for ins in decodeFunction(function) {
                 instructions += 1
-                if !ins.implemented { unimplemented += 1 }
-                if let target = ins.target { prototypes.insert(target) }
+                if !ins.implemented {
+                    unimplemented += 1
+                    // Unimplemented text is "<mnemonic> .word 0x........"
+                    let name = ins.text.split(separator: " ").first
+                        .map(String.init) ?? "unimplemented"
+                    unimplementedByName[name, default: 0] += 1
+                }
+                if let target = ins.target {
+                    prototypes.insert(target)
+                    // Intra-function targets emit goto, not a sub_ call.
+                    // Anything else without a definition needs a loud
+                    // runtime stub (kernel import / missing boundary).
+                    let inside = target >= function.address
+                        && target < functionEnd
+                    if !inside && !defined.contains(target) {
+                        unresolved.insert(target)
+                    }
+                }
             }
             if (index + 1) % 5000 == 0 {
                 progress?(index + 1, functions.count, "scanning")
@@ -292,10 +325,18 @@ enum Translator {
             }
             try? handle.close()
         }
+        let topUnimplemented = unimplementedByName
+            .sorted { $0.value != $1.value ? $0.value > $1.value
+                                           : $0.key < $1.key }
+            .prefix(12)
+            .map { NameCount(name: $0.key, count: $0.value) }
         return Result(functions: functions.count, instructions: instructions,
                       unimplemented: unimplemented, bytes: bytes,
                       chunks: chunks,
-                      path: docs.appendingPathComponent("lifted-0.c").path)
+                      path: docs.appendingPathComponent("lifted-0.c").path,
+                      functionAddresses: functions.map { $0.address },
+                      unresolvedTargets: unresolved.sorted(),
+                      topUnimplemented: topUnimplemented)
     }
 
     private static func hex(_ value: UInt32) -> String {
