@@ -1,0 +1,28 @@
+# AppleX360 guest app shell (template)
+
+Template for the unsigned guest IPA AppleX360 will package per game.
+**Not a runnable game yet**: no compiled lifted code, HLE, or Xenos→Metal
+GPU layer is linked in. The shell is honest about that on screen.
+
+Ships in the template:
+
+- Touch controls overlay — Xbox 360 layout (A/B/X/Y, LB/RB, LT/RT,
+  sticks, D-pad, Back/Start/Guide), customizable opacity, edit mode
+  with drag-to-move buttons, layout persisted per game.
+- Graphics settings — resolution scale, FPS cap, MSAA, texture
+  filtering; persisted per game (`GameSettings`, UserDefaults JSON).
+- Controller support — GameController framework (MFi / Xbox /
+  PlayStation pads), polled into the same `PadState` as touch.
+- Per-game settings saved in the guest app, keyed by title ID.
+
+Build (Mac/CI only, like the builder IPA):
+
+```sh
+cd guest && xcodegen generate
+xcodebuild -project Guest.xcodeproj -scheme Guest \
+  -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO build
+```
+
+Package stage will copy this shell, drop in the compiled
+lifted/runtime/hle objects + game data, and zip `Payload/Guest.app`
+into an unsigned IPA. Signing stays external.

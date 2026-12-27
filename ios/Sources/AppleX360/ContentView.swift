@@ -700,14 +700,32 @@ struct ContentView: View {
                                 await uiLog("[lift] top unimplemented " + translated.topUnimplemented.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                             }
                             await uiStage(4, "stop")
-                            if let runtime = GuestRuntime.generate(info: pe, translated: translated) {
+                            let libraries = Hle.parseImports(
+                                xexURL: XexInfo.extractedXexURL(),
+                                peData: peData, pe: pe)
+                            var hle: Hle.Result? = nil
+                            if libraries.isEmpty {
+                                await uiLog("[hle] no import libraries parsed (0x103FF missing/malformed)")
+                            } else {
+                                for library in libraries {
+                                    let fns = library.imports.filter { $0.isFunction }.count
+                                    await uiLog("[hle] import \(library.name) v\(Hle.versionString(library.version)): \(library.imports.count) imports (\(fns) functions, \(library.imports.count - fns) variables) ordinals \(library.imports.prefix(20).map { String($0.ordinal) }.joined(separator: ","))\(library.imports.count > 20 ? ",…" : "")")
+                                }
+                                hle = Hle.generate(libraries: libraries)
+                                if let hle {
+                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.functionImports) named loud stubs + \(hle.variableImports) variable imports (slot patching not built)")
+                                } else {
+                                    await uiLog("[hle] hle.c generation failed")
+                                }
+                            }
+                            if let runtime = GuestRuntime.generate(info: pe, translated: translated, hle: hle) {
                                 await uiLog("[compile] runtime.c \(runtime.runtimeBytes) bytes: guest memory + \(runtime.dispatchEntries) dispatch entries + \(runtime.unresolvedStubs) loud kernel/missing stubs")
-                                await uiLog("[compile] manifest ready -> compile-manifest.json (\(runtime.manifestBytes) bytes, \(translated.chunks) chunks + runtime.c)")
+                                await uiLog("[compile] manifest ready -> compile-manifest.json (\(runtime.manifestBytes) bytes, \(translated.chunks) chunks + runtime.c + hle.c)")
                             } else {
                                 await uiLog("[compile] runtime/manifest generation failed")
                             }
                             await uiStage(5, "stop")
-                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE/GPU not built yet, no fake build.")
+                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE stubs loud-only, GPU not built yet, no fake build.")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                             await uiStage(4, "stop")

@@ -45,7 +45,8 @@ enum GuestRuntime {
     /// Call OFF the main thread (dispatch table has one row per
     /// translated function). Returns nil on any write failure.
     static func generate(info: PeInfo.Info,
-                         translated: Translator.Result) -> Result? {
+                         translated: Translator.Result,
+                         hle: Hle.Result? = nil) -> Result? {
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else {
             return nil
@@ -195,7 +196,9 @@ enum GuestRuntime {
          * real HLE replaces these one by one, no fake returns. */
 
         """)
-        for address in translated.unresolvedTargets {
+        let hleThunks = hle?.functionThunkAddresses ?? []
+        for address in translated.unresolvedTargets
+        where !hleThunks.contains(address) {
             append("void sub_\(hex(address))(PPCContext *ctx, uint8_t *base) {\n"
                 + "    (void)ctx; (void)base;\n"
                 + "    applex360_fatal(\"kernel/missing import stub\", "
@@ -249,6 +252,7 @@ enum GuestRuntime {
             ])
         }
         sources.append("runtime.c")
+        if hle != nil { sources.append("hle.c") }
         let manifest: [String: Any] = [
             "format": 1,
             "status": "not compiled: no clang toolchain on iOS; "
@@ -284,9 +288,20 @@ enum GuestRuntime {
             "sources": sources,
             "chunks": chunkEntries,
             "runtime": ["file": "runtime.c", "bytes": bytes],
+            "hle": hle.map { result in
+                ["file": "hle.c", "bytes": result.hleBytes,
+                 "libraries": result.libraries.map { library in
+                     ["name": library.name,
+                      "version": Hle.versionString(library.version),
+                      "minVersion": Hle.versionString(library.minVersion),
+                      "imports": library.imports.count,
+                      "functions": library.imports.filter { $0.isFunction }.count,
+                      "ordinals": library.imports.map { Int($0.ordinal) }]
+                 }] as [String: Any]
+            } ?? ["file": "hle.c", "bytes": 0, "libraries": []],
             "suggestedCommands": [
-                "clang -O2 -arch arm64 -c lifted-*.c runtime.c",
-                "clang -arch arm64 lifted-*.o runtime.o -lm -o guest",
+                "clang -O2 -arch arm64 -c lifted-*.c runtime.c hle.c",
+                "clang -arch arm64 lifted-*.o runtime.o hle.o -lm -o guest",
             ],
         ]
         guard let manifestData = try? JSONSerialization.data(
@@ -298,7 +313,7 @@ enum GuestRuntime {
         }
 
         return Result(dispatchEntries: translated.functionAddresses.count,
-                      unresolvedStubs: translated.unresolvedTargets.count,
+                      unresolvedStubs: translated.unresolvedTargets.filter { !(hle?.functionThunkAddresses.contains($0) ?? false) }.count,
                       runtimeBytes: bytes,
                       manifestBytes: manifestData.count,
                       runtimePath: runtimeURL.path,

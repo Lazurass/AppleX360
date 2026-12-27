@@ -11,8 +11,9 @@ the real thing — no fake stages, no "games run" claims before they do.
 3. **Decrypt** — XEX unpack (bring your own dump; no keys in-repo).
 4. **Lift** — Xenon PPC64 BE + VMX128 → ARM64 AOT, function-boundary
    analysis driven by the exact profile.
-5. **Runtime HLE** — kernel/XAM imports, threads, memory, XMA audio,
-   controller input.
+5. **Runtime HLE** 🚧 XEX import parsing (0x103FF) + loud named
+   ordinal stubs (`hle.c`) + guest shell template (`guest/`) done;
+   real kernel/XAM implementations, threads, XMA audio next.
 6. **GPU** — Xenos shader/command translation to Metal.
 7. **Compile + package** — unsigned guest IPA + data folder out, sign
    externally, iOS 17+.
