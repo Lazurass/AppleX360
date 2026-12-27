@@ -389,10 +389,12 @@ enum GuestRuntime {
                 + "#endif\n}\n")
         }
         append("""
+        /* HLE init from hle.c (weak: absent when no imports). Sets
+         * guest stack r1, PCR r13, heap, variable-import slots. */
+        extern void __attribute__((weak))
+            applex360_hle_init(PPCContext *ctx, uint8_t *base);
         void applex360_context_init(PPCContext *ctx) {
             memset(ctx, 0, sizeof(*ctx));
-            /* TODO(HLE): guest stack (r1), TLS and kernel args are not
-             * set up yet; entry will abort at the first stub. */
         }
 
         /* Groundwork boot: reserve, load, dispatch to guest entry.
@@ -404,6 +406,7 @@ enum GuestRuntime {
             PPCContext ctx;
             applex360_load_image(base, image, image_size);
             applex360_context_init(&ctx);
+            if (applex360_hle_init) applex360_hle_init(&ctx, base);
             ppc_call_indirect(&ctx, base, APPLEX360_ENTRY);
             return 0;
         }
@@ -478,13 +481,16 @@ enum GuestRuntime {
             "runtime": ["file": "runtime.c", "bytes": bytes],
             "hle": hle.map { result in
                 ["file": "hle.c", "bytes": result.hleBytes,
+                 "implemented": result.implementedImports,
+                 "functionImports": result.functionImports,
                  "libraries": result.libraries.map { library in
                      ["name": library.name,
                       "version": Hle.versionString(library.version),
                       "minVersion": Hle.versionString(library.minVersion),
                       "imports": library.imports.count,
                       "functions": library.imports.filter { $0.isFunction }.count,
-                      "ordinals": library.imports.map { Int($0.ordinal) }]
+                      "ordinals": library.imports.map { Int($0.ordinal) },
+                      "names": library.imports.map { $0.name }]
                  }] as [String: Any]
             } ?? ["file": "hle.c", "bytes": 0, "libraries": []],
             "suggestedCommands": [

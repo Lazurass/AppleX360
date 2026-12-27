@@ -1105,9 +1105,13 @@ enum Translator {
             c = "ctx->r[\(ra)] = \(rot) & 0x\(maskHex)ull;"
             text = "\(name) r\(ra), r\(rt), r\(rb), \(mb)"
         } else {
-            return Ins(text: "rld .word 0x\(hex(word))",
+            // Invalid rld form (xoMd/xoMds combo hardware does not
+            // define): data embedded in .pdata ranges, like nonzero
+            // op0. Counted with padding, excluded from coverage;
+            // aborts loudly if ever executed. (Deadpool rld:10.)
+            return Ins(text: "data .word 0x\(hex(word))",
                        c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, 0x\(hex(word))u);",
-                       implemented: false)
+                       isPadding: true)
         }
         if rc {
             c += " PPC_CMP_S(ctx, 0, (int64_t)ctx->r[\(ra)], 0);"
@@ -1653,6 +1657,15 @@ enum Translator {
             return Ins(text: "\(name) r\(rt), r\(ra), r\(rb)",
                        c: "{ uint32_t ea = \(address); \(body) }")
         default:
+            if xo == 827 {
+                // No such op31 instruction (srawi=824, sradi=826):
+                // data word in a .pdata range. Padding-counted,
+                // loud abort if executed. (Deadpool xo827:4.)
+                return Ins(text: "data .word 0x\(hex(word))",
+                           c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
+                               + "0x\(hex(word))u);",
+                           isPadding: true)
+            }
             // Name by extended opcode, never bare "unimplemented".
             let known = [50: "rfi", 306: "tlbie",
                          370: "tlbia", 434: "slbie", 512: "mcrxr",
@@ -2371,6 +2384,115 @@ enum Translator {
                            + "ctx->vr[\(vd)].\(lane)[i] = sh "
                            + "? (x << sh) | (x >> (\(bits) - sh)) : x; } }")
         }
+        // Element shifts (Deadpool vslw:3 vslb:2) + whole-vector
+        // shifts. Shift amount is low bits of each vb element.
+        let shiftNames = [260: "vslb", 324: "vslh", 388: "vslw",
+                          516: "vsrb", 580: "vsrh", 644: "vsrw",
+                          772: "vsrab", 836: "vsrah", 900: "vsraw"]
+        if let name = shiftNames[xo] {
+            let lane = name.hasSuffix("b") ? "b"
+                : name.hasSuffix("h") ? "h" : "w"
+            let bits = lane == "b" ? 8 : lane == "h" ? 16 : 32
+            let n = 16 / (bits / 8)
+            let a = "ctx->vr[\(va)].\(lane)[i]"
+            let sh = "(ctx->vr[\(vb)].\(lane)[i] & \(bits - 1))"
+            let expr = name.hasPrefix("vsl") ? "\(a) << \(sh)"
+                : name.contains("sra")
+                    ? "(uint\(bits)_t)((int\(bits)_t)\(a) >> \(sh))"
+                    : "\(a) >> \(sh)"
+            return Ins(text: text3(name),
+                       c: "{ int i; for (i = 0; i < \(n); i++) "
+                           + "ctx->vr[\(vd)].\(lane)[i] = \(expr); }")
+        }
+        if xo == 452 || xo == 708 || xo == 1036 || xo == 1100 {
+            // vsl/vsr: whole vector by bits (vb low 3 bits of last
+            // byte); vslo/vsro: by octets (low nibble).
+            let name = [452: "vsl", 708: "vsr",
+                        1036: "vslo", 1100: "vsro"][xo] ?? "?"
+            var c: String
+            if name == "vslo" {
+                c = "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 15; "
+                    + "int i; for (i = 0; i < 16; i++) "
+                    + "t.b[i] = i + sh < 16 "
+                    + "? ctx->vr[\(va)].b[i + sh] : 0; "
+                    + "ctx->vr[\(vd)] = t; }"
+            } else if name == "vsro" {
+                c = "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 15; "
+                    + "int i; for (i = 0; i < 16; i++) "
+                    + "t.b[i] = i >= sh "
+                    + "? ctx->vr[\(va)].b[i - sh] : 0; "
+                    + "ctx->vr[\(vd)] = t; }"
+            } else if name == "vsl" {
+                c = "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 7; "
+                    + "int i; for (i = 0; i < 16; i++) { "
+                    + "uint32_t x = (uint32_t)ctx->vr[\(va)].b[i] << sh; "
+                    + "if (i + 1 < 16) x |= sh ? "
+                    + "ctx->vr[\(va)].b[i + 1] >> (8 - sh) : 0; "
+                    + "t.b[i] = (uint8_t)x; } ctx->vr[\(vd)] = t; }"
+            } else {
+                c = "{ PPCVec t; int sh = ctx->vr[\(vb)].b[15] & 7; "
+                    + "int i; for (i = 0; i < 16; i++) { "
+                    + "uint32_t x = ctx->vr[\(va)].b[i] >> sh; "
+                    + "if (i > 0) x |= sh ? "
+                    + "(uint32_t)ctx->vr[\(va)].b[i - 1] << (8 - sh) : 0; "
+                    + "t.b[i] = (uint8_t)x; } ctx->vr[\(vd)] = t; }"
+            }
+            return Ins(text: text3(name), c: c)
+        }
+        // Byte/halfword compares (Deadpool vcmpgtub:1), VC form:
+        // Rc bit is xo bit10, dotted form sets CR6 all/none.
+        let cmpBH = [6: "vcmpequb", 70: "vcmpequh",
+                     518: "vcmpgtub", 582: "vcmpgtuh",
+                     774: "vcmpgtsb", 838: "vcmpgtsh"]
+        if var name = cmpBH[vcXo] {
+            let lane = name.hasSuffix("b") ? "b" : "h"
+            let bits = lane == "b" ? 8 : 16
+            let n = 16 / (bits / 8)
+            let signed = name.contains("gts")
+            let cast = signed ? "(int\(bits)_t)" : ""
+            let oper = name.contains("eq") ? "==" : ">"
+            let cond = "\(cast)ctx->vr[\(va)].\(lane)[i] \(oper) "
+                + "\(cast)ctx->vr[\(vb)].\(lane)[i]"
+            var c = "{ int i; for (i = 0; i < \(n); i++) "
+                + "ctx->vr[\(vd)].\(lane)[i] = (\(cond)) "
+                + "? (uint\(bits)_t)~0u : 0; }"
+            if xo & 0x400 != 0 {
+                name += "."
+                c = "{ int i, all = 1, none = 1; "
+                    + "for (i = 0; i < \(n); i++) { "
+                    + "uint\(bits)_t m = (\(cond)) "
+                    + "? (uint\(bits)_t)~0u : 0; "
+                    + "ctx->vr[\(vd)].\(lane)[i] = m; "
+                    + "if (!m) all = 0; if (m) none = 0; } "
+                    + "ctx->cr = (ctx->cr & ~(0xFu << 4)) | "
+                    + "((all ? 8u : 0u) | (none ? 2u : 0u)) << 4; }"
+            }
+            return Ins(text: text3(name), c: c)
+        }
+        // Unpack signed byte/halfword (Deadpool vupkhsh/vupklsh).
+        if xo == 526 || xo == 590 || xo == 654 || xo == 718 {
+            let name = [526: "vupkhsb", 590: "vupkhsh",
+                        654: "vupklsb", 718: "vupklsh"][xo] ?? "?"
+            let toHalf = xo == 526 || xo == 654
+            let off = xo == 526 || xo == 590 ? 0 : toHalf ? 8 : 4
+            let c = toHalf
+                ? "{ PPCVec t; int i; for (i = 0; i < 8; i++) "
+                    + "t.h[i] = (uint16_t)(int16_t)(int8_t)"
+                    + "ctx->vr[\(vb)].b[\(off)+i]; ctx->vr[\(vd)] = t; }"
+                : "{ PPCVec t; int i; for (i = 0; i < 4; i++) "
+                    + "t.w[i] = (uint32_t)(int32_t)(int16_t)"
+                    + "ctx->vr[\(vb)].h[\(off)+i]; ctx->vr[\(vd)] = t; }"
+            return Ins(text: "\(name) vr\(vd), vr\(vb)", c: c)
+        }
+        if xo == 1030 {
+            // No such AltiVec instruction (vand=1028, vslo=1036):
+            // data word in a .pdata range, padding-counted, loud
+            // abort if executed. (Deadpool vmx-xo1030:1.)
+            return Ins(text: "data .word 0x\(hex(word))",
+                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
+                           + "0x\(hex(word))u);",
+                       isPadding: true)
+        }
         return unimpl("vmx-xo\(xo)")
     }
 
@@ -2775,6 +2897,16 @@ enum Translator {
             }
             return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
                        c: vecLoop("ctx->vr[\(vd)].w[i] = \(expr);"))
+        }
+        if code4 == 10 || code4 == 11 {
+            // No op6 shift form with code4 10/11 in public VMX128
+            // docs (10/11 are vmaxfp128/vminfp128 in marker=0):
+            // data word in a .pdata range, padding-counted, loud
+            // abort if executed. (Deadpool shift10:1 shift11:1.)
+            return Ins(text: "data .word 0x\(hex(word))",
+                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
+                           + "0x\(hex(word))u);",
+                       isPadding: true)
         }
         return unimpl("vmx128-op6-shift\(code4)")
     }

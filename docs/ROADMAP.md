@@ -12,8 +12,23 @@ the real thing — no fake stages, no "games run" claims before they do.
 4. **Lift** — Xenon PPC64 BE + VMX128 → ARM64 AOT, function-boundary
    analysis driven by the exact profile.
 5. **Runtime HLE** 🚧 XEX import parsing (0x103FF) + loud named
-   ordinal stubs (`hle.c`) + guest shell template (`guest/`) done;
-   real kernel/XAM implementations, threads, XMA audio next.
+   ordinal stubs (`hle.c`) + guest shell template (`guest/`, with
+   Extended Virtual Addressing + Increased Memory Limit entitlements)
+   done; runtime.c crash diagnostics (fault vs guest base, nearest
+   sub_, indirect-call trace), weak-symbol stubs with opt-in
+   log+return-0 bring-up mode (default loud), profile
+   furthest-stage + hints files (`profiles/*.hints.json`) done;
+   real HLE core in generated `hle.c` (96 exports: pool/physical/
+   virtual memory, ExCreateThread host threads, events/semaphores/
+   mutants/critical sections/spinlocks, Nt file I/O mapped to
+   `$APPLEX360_GAME_DIR`, time/TLS/strings/DbgPrint, local-profile
+   XAM user/video; variable-import slots patched at boot, main
+   stack/PCR set by `applex360_hle_init`) done — remaining imports
+   stay loud stubs; XMA audio, D3D/GPU, content/input next.
+   Translator: Deadpool's last 25 unimplemented closed (vslb/vslw/
+   vcmpgtub/vupkhsh/vupklsh implemented; invalid rld/op31-xo827/
+   vmx-xo1030/op6-shift10/11 data words padding-counted, loud if
+   executed) — expect 0 unimplemented next on-device run.
 6. **GPU** — Xenos shader/command translation to Metal.
 7. **Compile + package** — unsigned guest IPA + data folder out, sign
    externally, iOS 17+.

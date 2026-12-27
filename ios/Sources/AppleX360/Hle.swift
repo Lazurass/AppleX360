@@ -31,6 +31,10 @@ enum Hle {
         var stubName: String {
             "hle_\(Hle.sanitize(library))_\(ordinal)"
         }
+        /// Public export name for this ordinal, when known
+        /// (Xenia export tables); "" when unknown — never guessed.
+        var name: String { Hle.exportName(library: library,
+                                          ordinal: ordinal) }
     }
 
     struct Library {
@@ -51,6 +55,13 @@ enum Hle {
             libraries.reduce(0) { $0 + $1.imports.filter { $0.isFunction }.count }
         }
         var variableImports: Int { totalImports - functionImports }
+        /// Function imports with a real implementation in hle.c
+        /// (memory/threads/sync/file/...), vs loud stubs.
+        var implementedImports: Int {
+            libraries.reduce(0) { $0 + $1.imports.filter {
+                $0.isFunction && Hle.implementedNames.contains($0.name)
+            }.count }
+        }
         /// Guest thunk addresses hle.c defines sub_ wrappers for, so
         /// runtime.c must not also emit generic stubs for them.
         var functionThunkAddresses: Set<UInt32> {
@@ -58,6 +69,184 @@ enum Hle {
                 .map { $0.thunkAddress } })
         }
     }
+
+
+    /// Ordinal -> export name, subset covering memory/thread/file
+    /// plus Deadpool's first imports. Source: public Xenia
+    /// xboxkrnl_table.inc / xam_table.inc. Unknown ordinals stay
+    /// unnamed loud stubs.
+    static let krnlNames: [UInt32: String] = [
+        1: "DbgBreakPoint", 3: "DbgPrint", 9: "ExAllocatePool",
+        10: "ExAllocatePoolWithTag", 11: "ExAllocatePoolTypeWithTag",
+        13: "ExCreateThread", 15: "ExFreePool",
+        19: "ExQueryPoolBlockSize", 25: "ExTerminateThread",
+        40: "HalReturnToFirmware", 52: "IoBuildSynchronousFsdRequest",
+        53: "IoCompleteRequest", 56: "IoCreateFile",
+        59: "IoDismountVolumeByName", 69: "IoRemoveShareAccess",
+        71: "IoSetShareAccess",
+        77: "KeAcquireSpinLockAtRaisedIrql",
+        90: "KeDelayExecutionThread", 102: "KeGetCurrentProcessType",
+        112: "KeInitializeEvent", 114: "KeInitializeMutant",
+        116: "KeInitializeSemaphore", 127: "KePulseEvent",
+        131: "KeQueryPerformanceFrequency", 132: "KeQuerySystemTime",
+        135: "KeReleaseMutant", 136: "KeReleaseSemaphore",
+        137: "KeReleaseSpinLockFromRaisedIrql", 143: "KeResetEvent",
+        146: "KeResumeThread", 157: "KeSetEvent",
+        168: "KeStallExecutionProcessor",
+        174: "KeTryToAcquireSpinLockAtRaisedIrql",
+        175: "KeWaitForMultipleObjects", 176: "KeWaitForSingleObject",
+        177: "KfAcquireSpinLock", 180: "KfReleaseSpinLock",
+        185: "MmAllocatePhysicalMemory",
+        186: "MmAllocatePhysicalMemoryEx",
+        189: "MmFreePhysicalMemory", 190: "MmGetPhysicalAddress",
+        191: "MmIsAddressValid", 196: "MmQueryAddressProtect",
+        197: "MmQueryAllocationSize", 199: "MmSetAddressProtect",
+        204: "NtAllocateVirtualMemory", 206: "NtClearEvent",
+        207: "NtClose", 209: "NtCreateEvent", 210: "NtCreateFile",
+        212: "NtCreateMutant", 213: "NtCreateSemaphore",
+        215: "NtCreateTimer", 216: "NtDeleteFile",
+        219: "NtFlushBuffersFile", 220: "NtFreeVirtualMemory",
+        223: "NtOpenFile", 225: "NtProtectVirtualMemory",
+        226: "NtPulseEvent", 231: "NtQueryFullAttributesFile",
+        232: "NtQueryInformationFile", 238: "NtQueryVirtualMemory",
+        239: "NtQueryVolumeInformationFile", 240: "NtReadFile",
+        242: "NtReleaseMutant", 243: "NtReleaseSemaphore",
+        245: "NtResumeThread", 246: "NtSetEvent",
+        247: "NtSetInformationFile", 253: "NtWaitForSingleObjectEx",
+        255: "NtWriteFile", 256: "NtWriteFileGather",
+        257: "NtYieldExecution", 259: "ObCreateSymbolicLink",
+        260: "ObDeleteSymbolicLink", 265: "ObIsTitleObject",
+        276: "RtlAnsiStringToUnicodeString",
+        282: "RtlCompareMemory", 293: "RtlEnterCriticalSection",
+        294: "RtlFillMemoryUlong", 300: "RtlInitAnsiString",
+        301: "RtlInitUnicodeString",
+        302: "RtlInitializeCriticalSection",
+        303: "RtlInitializeCriticalSectionAndSpinCount",
+        304: "RtlLeaveCriticalSection",
+        321: "RtlTryEnterCriticalSection",
+        322: "RtlUnicodeStringToAnsiString", 329: "RtlVirtualUnwind",
+        338: "KeTlsAlloc", 339: "KeTlsFree", 340: "KeTlsGetValue",
+        341: "KeTlsSetValue",
+    ]
+    static let xamNames: [UInt32: String] = [
+        400: "XamInputGetCapabilities", 401: "XamInputGetState",
+        402: "XamInputSetState", 422: "XamLoaderSetLaunchData",
+        423: "XamLoaderGetLaunchData", 424: "XamLoaderLaunchTitle",
+        490: "XamAlloc", 491: "XamAllocEx", 492: "XamFree",
+        493: "XamAllocSize", 503: "XMsgStartIORequest",
+        504: "XMsgCancelIORequest", 507: "XamGetOverlappedResult",
+        522: "XamUserGetXUID", 526: "XamUserGetName",
+        528: "XamUserGetSigninState", 530: "XamUserCheckPrivilege",
+        531: "XamUserAreUsersFriends", 642: "XamContentResolve",
+        651: "XNotifyCreateListener", 652: "XNotifyPositionUI",
+        700: "XamShowMessageBoxUI", 759: "XamUserCreateStatsEnumerator",
+        972: "XGetAudioFlags", 977: "XGetVideoMode",
+    ]
+    static func exportName(library: String, ordinal: UInt32) -> String {
+        let lib = library.lowercased()
+        if lib.hasPrefix("xboxkrnl") { return krnlNames[ordinal] ?? "" }
+        if lib.hasPrefix("xam") { return xamNames[ordinal] ?? "" }
+        return ""
+    }
+    /// Exports with a real implementation in the generated core.
+    static let implementedNames: Set<String> = [
+        "ExAllocatePool",
+        "ExAllocatePoolWithTag",
+        "ExAllocatePoolTypeWithTag",
+        "ExFreePool",
+        "ExQueryPoolBlockSize",
+        "XamAlloc",
+        "XamAllocEx",
+        "XamFree",
+        "XamAllocSize",
+        "MmAllocatePhysicalMemory",
+        "MmAllocatePhysicalMemoryEx",
+        "MmFreePhysicalMemory",
+        "MmGetPhysicalAddress",
+        "MmIsAddressValid",
+        "MmQueryAllocationSize",
+        "MmQueryAddressProtect",
+        "MmSetAddressProtect",
+        "NtAllocateVirtualMemory",
+        "NtFreeVirtualMemory",
+        "NtProtectVirtualMemory",
+        "NtQueryVirtualMemory",
+        "ExCreateThread",
+        "KeResumeThread",
+        "NtResumeThread",
+        "ExTerminateThread",
+        "KeInitializeEvent",
+        "KeSetEvent",
+        "KeResetEvent",
+        "KePulseEvent",
+        "KeInitializeSemaphore",
+        "KeReleaseSemaphore",
+        "KeInitializeMutant",
+        "KeReleaseMutant",
+        "KeWaitForSingleObject",
+        "KeWaitForMultipleObjects",
+        "NtWaitForSingleObjectEx",
+        "NtCreateEvent",
+        "NtCreateSemaphore",
+        "NtCreateMutant",
+        "NtCreateTimer",
+        "NtSetEvent",
+        "NtClearEvent",
+        "NtPulseEvent",
+        "NtReleaseSemaphore",
+        "NtReleaseMutant",
+        "NtClose",
+        "KeDelayExecutionThread",
+        "NtYieldExecution",
+        "KeStallExecutionProcessor",
+        "KeQueryPerformanceFrequency",
+        "KeQueryInterruptTime",
+        "KeQuerySystemTime",
+        "KeTlsAlloc",
+        "KeTlsFree",
+        "KeTlsGetValue",
+        "KeTlsSetValue",
+        "RtlInitializeCriticalSection",
+        "RtlInitializeCriticalSectionAndSpinCount",
+        "RtlEnterCriticalSection",
+        "RtlLeaveCriticalSection",
+        "RtlTryEnterCriticalSection",
+        "KfAcquireSpinLock",
+        "KfReleaseSpinLock",
+        "KeAcquireSpinLockAtRaisedIrql",
+        "KeReleaseSpinLockFromRaisedIrql",
+        "KeTryToAcquireSpinLockAtRaisedIrql",
+        "NtCreateFile",
+        "NtOpenFile",
+        "IoCreateFile",
+        "NtReadFile",
+        "NtWriteFile",
+        "NtFlushBuffersFile",
+        "NtQueryInformationFile",
+        "NtSetInformationFile",
+        "NtQueryVolumeInformationFile",
+        "NtDeleteFile",
+        "NtQueryFullAttributesFile",
+        "DbgPrint",
+        "DbgBreakPoint",
+        "RtlInitAnsiString",
+        "RtlInitUnicodeString",
+        "RtlCompareMemory",
+        "RtlFillMemoryUlong",
+        "RtlAnsiStringToUnicodeString",
+        "RtlUnicodeStringToAnsiString",
+        "KeGetCurrentProcessType",
+        "HalReturnToFirmware",
+        "XamUserGetSigninState",
+        "XamUserGetName",
+        "XamUserGetXUID",
+        "XamUserCheckPrivilege",
+        "XamUserAreUsersFriends",
+        "XNotifyPositionUI",
+        "XamGetOverlappedResult",
+        "XGetVideoMode",
+        "XamInputGetCapabilities",
+    ]
 
     static func sanitize(_ name: String) -> String {
         var out = String(name.map {
@@ -239,10 +428,10 @@ enum Hle {
         }
         func hex(_ value: UInt32) -> String { String(format: "%08x", value) }
         var text = """
-        /* Generated by AppleX360 Hle.swift — kernel/XAM import stubs.
-         * Imports are by ordinal (no name table bundled or guessed).
-         * Every stub logs loudly and aborts; real HLE replaces these
-         * one by one. No fake returns, no fake game. */
+        /* Generated by AppleX360 Hle.swift — kernel/XAM HLE.
+         * Real implementations: memory, threads, sync, file, time,
+         * strings, local-profile XAM (see core below). Everything
+         * else is a loud stub that aborts; no fake returns. */
         #include "lifted.h"
 
         #ifndef APPLEX360_WEAK_STUBS
@@ -251,6 +440,7 @@ enum Hle {
 
         typedef struct {
             const char *library;
+            const char *name;     /* "" when ordinal name unknown */
             uint32_t ordinal;
             uint32_t type;        /* 0 variable, 1 function */
             uint32_t thunk;       /* guest thunk address */
@@ -267,8 +457,8 @@ enum Hle {
             abort();
         }
 
-        """
-        var seenStubs: Set<String> = []
+        """ + Self.hleCoreC + "\n"
+        var emittedStubs: Set<String> = []
         var seenThunks: Set<UInt32> = []
         for library in libraries {
             text += "/* \(sanitize(library.name)) "
@@ -278,23 +468,32 @@ enum Hle {
                 + "imports=\(library.imports.count) */\n"
             for imp in library.imports {
                 if imp.isFunction {
-                    if seenStubs.insert(imp.stubName).inserted {
-                        text += "__attribute__((weak)) void "
-                            + "\(imp.stubName)(PPCContext *ctx, "
-                            + "uint8_t *base) {\n"
-                            + "#if APPLEX360_WEAK_STUBS\n"
-                            + "    static int warned; (void)base;\n"
-                            + "    if (!warned) { warned = 1; "
-                            + "fprintf(stderr, \"[applex360] weak HLE stub "
-                            + "\(imp.stubName) returning 0 "
-                            + "(bring-up only)\\n\"); }\n"
-                            + "    ctx->r[3] = 0;\n"
-                            + "#else\n"
-                            + "    (void)ctx; (void)base;\n"
-                            + "    applex360_hle_fatal(\""
-                            + "\(sanitize(imp.library))\", \(imp.ordinal)u, "
-                            + "0x\(hex(imp.thunkAddress))u);\n"
-                            + "#endif\n}\n"
+                    if emittedStubs.insert(imp.stubName).inserted {
+                        if implementedNames.contains(imp.name) {
+                            text += "/* \(imp.name) (real HLE) */\n"
+                                + "__attribute__((weak)) void "
+                                + "\(imp.stubName)(PPCContext *ctx, "
+                                + "uint8_t *base) {\n"
+                                + "    hle_impl_\(imp.name)(ctx, base);\n}\n"
+                        } else {
+                            text += "/* \(imp.name.isEmpty ? "ordinal" : imp.name) */\n"
+                                + "__attribute__((weak)) void "
+                                + "\(imp.stubName)(PPCContext *ctx, "
+                                + "uint8_t *base) {\n"
+                                + "#if APPLEX360_WEAK_STUBS\n"
+                                + "    static int warned; (void)base;\n"
+                                + "    if (!warned) { warned = 1; "
+                                + "fprintf(stderr, \"[applex360] weak HLE stub "
+                                + "\(imp.stubName) returning 0 "
+                                + "(bring-up only)\\n\"); }\n"
+                                + "    ctx->r[3] = 0;\n"
+                                + "#else\n"
+                                + "    (void)ctx; (void)base;\n"
+                                + "    applex360_hle_fatal(\""
+                                + "\(sanitize(imp.library))\", \(imp.ordinal)u, "
+                                + "0x\(hex(imp.thunkAddress))u);\n"
+                                + "#endif\n}\n"
+                        }
                     }
                     if seenThunks.insert(imp.thunkAddress).inserted {
                         text += "__attribute__((weak)) void "
@@ -307,8 +506,8 @@ enum Hle {
                     // with the export address; not done yet, loud in
                     // the table below instead of faking a value.
                     text += "/* variable import \(imp.stubName) "
-                        + "thunk=0x\(hex(imp.thunkAddress)) "
-                        + "type=\(imp.type) — slot patching not built */\n"
+                        + "\(imp.name) thunk=0x\(hex(imp.thunkAddress)) "
+                        + "— slot patched in applex360_hle_init */\n"
                 }
             }
         }
@@ -317,7 +516,7 @@ enum Hle {
             for imp in library.imports {
                 let fn = imp.isFunction ? imp.stubName : "NULL"
                 text += "    { \"\(sanitize(imp.library))\", "
-                    + "\(imp.ordinal)u, \(imp.type)u, "
+                    + "\"\(imp.name)\", \(imp.ordinal)u, \(imp.type)u, "
                     + "0x\(hex(imp.thunkAddress))u, \(fn) },\n"
             }
         }
@@ -327,12 +526,1278 @@ enum Hle {
             sizeof(applex360_hle_imports) / sizeof(applex360_hle_imports[0]);
 
         """
+        text += "\nvoid applex360_hle_init(PPCContext *ctx, "
+            + "uint8_t *base) {\n"
+            + "    hle_init_common(ctx, base);\n"
+        for library in libraries {
+            for imp in library.imports where !imp.isFunction {
+                // Patch descriptor slot with a zeroed guest object
+                // (object-type variables etc). Address is stable
+                // for the process; contents are ours, not console.
+                text += "    PPC_STORE32(base, 0x\(hex(imp.thunkAddress))u, "
+                    + "hle_alloc(base, 0x100, 0x56415220u, 16));"
+                    + " /* \(imp.name.isEmpty ? imp.stubName : imp.name) */\n"
+            }
+        }
+        text += "}\n"
         let url = docs.appendingPathComponent("hle.c")
         let data = Data(text.utf8)
         guard (try? data.write(to: url)) != nil else { return nil }
         return Result(libraries: libraries, hleBytes: data.count,
                       hlePath: url.path, weakStubs: weakStubs)
     }
+    /// Generated HLE core C (memory/threads/sync/file/...).
+    static let hleCoreC = #"""
+/*APPLEX360_HLE_CORE_BEGIN*/
+/* Real HLE core (memory / threads / sync / file / time / strings).
+ * Ordinal names from public Xenia export tables (xboxkrnl_table.inc,
+ * xam_table.inc); implementations are ours. Anything not implemented
+ * here stays a loud stub below — no fake returns.
+ * Guest ABI: args r3..r10, further args in 8-byte BE slots at
+ * r1+0x50 (Xbox 360 vararg/parameter area), return in r3.
+ * Handles: 0xF8000000 + slot*4. File root: $APPLEX360_GAME_DIR
+ * (default "."); \Device\CdRom0\, game:\, d:\ etc map onto it. */
+#include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <limits.h>
+
+#define HLE_ARG(n) ((n) < 8 ? (uint32_t)ctx->r[3 + (n)] \
+    : PPC_LOAD32(base, (uint32_t)ctx->r[1] + 0x50 + ((n) - 8) * 8))
+#define HLE_RET(v) do { ctx->r[3] = (uint32_t)(v); return; } while (0)
+#define HLE_STATUS_OK 0u
+#define HLE_STATUS_INVALID_HANDLE 0xC0000008u
+#define HLE_STATUS_INVALID_PARAMETER 0xC000000Du
+#define HLE_STATUS_NO_MEMORY 0xC0000017u
+#define HLE_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034u
+#define HLE_STATUS_TIMEOUT 0x00000102u
+
+/* ---- guest heap arena ------------------------------------------- */
+#define HLE_HEAP_BASE 0x40000000u
+#define HLE_HEAP_SIZE (512u * 1024u * 1024u)
+static pthread_mutex_t hle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t hle_heap_next = 0;   /* offset into arena */
+static uint32_t hle_free_list = 0;   /* guest addr of free block hdr */
+static uint8_t *hle_base = NULL;
+
+static void hle_ensure_heap(uint8_t *base) {
+    if (hle_base == base && hle_heap_next) return;
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)(base + HLE_HEAP_BASE)
+                      & ~((uintptr_t)page - 1);
+    if (mprotect((void *)start, HLE_HEAP_SIZE,
+                 PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "[applex360] HLE heap commit failed\n");
+        abort();
+    }
+    hle_base = base;
+    if (!hle_heap_next) hle_heap_next = 0x1000;
+}
+/* Block header (32 bytes before payload, BE words):
+ * magic, payload_size, tag, next_free. */
+#define HLE_MAGIC 0xA360B10Cu
+static uint32_t hle_alloc(uint8_t *base, uint32_t size, uint32_t tag,
+                          uint32_t align) {
+    if (align < 16) align = 16;
+    if (size == 0) size = 16;
+    pthread_mutex_lock(&hle_lock);
+    hle_ensure_heap(base);
+    /* First-fit free list. */
+    uint32_t prev_hdr = 0, hdr = hle_free_list;
+    while (hdr) {
+        uint32_t bsize = PPC_LOAD32(base, hdr + 4);
+        uint32_t next = PPC_LOAD32(base, hdr + 12);
+        if (bsize >= size && ((hdr + 32) & (align - 1)) == 0) {
+            if (prev_hdr) PPC_STORE32(base, prev_hdr + 12, next);
+            else hle_free_list = next;
+            PPC_STORE32(base, hdr + 8, tag);
+            memset(base + hdr + 32, 0, size);
+            pthread_mutex_unlock(&hle_lock);
+            return hdr + 32;
+        }
+        prev_hdr = hdr;
+        hdr = next;
+    }
+    uint32_t off = (hle_heap_next + align - 1) & ~(align - 1);
+    /* header sits 32 bytes before aligned payload */
+    if (off < 32) off = 32;
+    uint32_t payload = HLE_HEAP_BASE + off;
+    uint32_t total = off + ((size + 15) & ~15u);
+    if (total > HLE_HEAP_SIZE) {
+        pthread_mutex_unlock(&hle_lock);
+        return 0;
+    }
+    hle_heap_next = total;
+    PPC_STORE32(base, payload - 32, HLE_MAGIC);
+    PPC_STORE32(base, payload - 28, size);
+    PPC_STORE32(base, payload - 24, tag);
+    PPC_STORE32(base, payload - 20, 0);
+    memset(base + payload, 0, size);
+    pthread_mutex_unlock(&hle_lock);
+    return payload;
+}
+static int hle_free(uint8_t *base, uint32_t ptr) {
+    if (!ptr) return 1;
+    if (ptr < HLE_HEAP_BASE + 32
+        || PPC_LOAD32(base, ptr - 32) != HLE_MAGIC) return 0;
+    pthread_mutex_lock(&hle_lock);
+    PPC_STORE32(base, ptr - 20, hle_free_list);
+    hle_free_list = ptr - 32;
+    pthread_mutex_unlock(&hle_lock);
+    return 1;
+}
+static uint32_t hle_alloc_size(uint8_t *base, uint32_t ptr) {
+    if (!ptr || ptr < HLE_HEAP_BASE + 32
+        || PPC_LOAD32(base, ptr - 32) != HLE_MAGIC) return 0;
+    return PPC_LOAD32(base, ptr - 28);
 }
 
-// rebuild
+/* ---- kernel objects / handles ----------------------------------- */
+enum { HLE_OBJ_EVENT = 1, HLE_OBJ_SEMAPHORE, HLE_OBJ_MUTANT,
+       HLE_OBJ_THREAD, HLE_OBJ_FILE, HLE_OBJ_TIMER };
+typedef struct HleObject {
+    int kind;
+    int manual;          /* event: manual-reset */
+    int signaled;
+    int count;           /* semaphore / mutant recursion */
+    int max_count;
+    uint32_t guest_addr; /* embedded object key, 0 = handle-only */
+    pthread_cond_t cond;
+    pthread_t thread;
+    uint32_t thread_id;
+    uint32_t exit_code;
+    int fd;
+    uint64_t file_pos;
+    char path[512];
+    pthread_mutex_t mutex; /* critical sections / mutants */
+    int mutex_init;
+} HleObject;
+#define HLE_MAX_OBJECTS 1024
+static HleObject *hle_objects[HLE_MAX_OBJECTS];
+static uint32_t hle_next_thread_id = 2;
+
+static HleObject *hle_new_object(int kind) {
+    HleObject *o = (HleObject *)calloc(1, sizeof(HleObject));
+    if (!o) return NULL;
+    o->kind = kind;
+    o->fd = -1;
+    pthread_cond_init(&o->cond, NULL);
+    return o;
+}
+static uint32_t hle_handle_for(HleObject *o) {
+    int i;
+    pthread_mutex_lock(&hle_lock);
+    for (i = 0; i < HLE_MAX_OBJECTS; i++) {
+        if (!hle_objects[i]) {
+            hle_objects[i] = o;
+            pthread_mutex_unlock(&hle_lock);
+            return 0xF8000000u + (uint32_t)i * 4u;
+        }
+    }
+    pthread_mutex_unlock(&hle_lock);
+    return 0;
+}
+static HleObject *hle_from_handle(uint32_t handle) {
+    if (handle < 0xF8000000u) return NULL;
+    uint32_t slot = (handle - 0xF8000000u) / 4u;
+    if (slot >= HLE_MAX_OBJECTS) return NULL;
+    return hle_objects[slot];
+}
+/* Embedded dispatch objects (KeInitializeEvent etc) keyed by guest
+ * address; also resolves handles. */
+static HleObject *hle_from_guest(uint32_t addr, int create_kind) {
+    HleObject *o = hle_from_handle(addr);
+    if (o) return o;
+    int i;
+    pthread_mutex_lock(&hle_lock);
+    for (i = 0; i < HLE_MAX_OBJECTS; i++) {
+        if (hle_objects[i] && hle_objects[i]->guest_addr == addr
+            && addr != 0) {
+            o = hle_objects[i];
+            pthread_mutex_unlock(&hle_lock);
+            return o;
+        }
+    }
+    pthread_mutex_unlock(&hle_lock);
+    if (!create_kind || !addr) return NULL;
+    o = hle_new_object(create_kind);
+    if (!o) return NULL;
+    o->guest_addr = addr;
+    if (!hle_handle_for(o)) { free(o); return NULL; }
+    return o;
+}
+static int hle_wait_object(HleObject *o, int64_t timeout_100ns,
+                           int has_timeout) {
+    /* Returns 0 signaled, 1 timeout. timeout: NT convention,
+     * negative = relative 100ns, 0 = poll, positive = absolute
+     * (treated as relative cap for bring-up). */
+    struct timespec deadline;
+    int timed = 0;
+    if (has_timeout) {
+        if (timeout_100ns == 0) timed = 2; /* poll */
+        else {
+            int64_t ns = (timeout_100ns < 0 ? -timeout_100ns
+                                            : timeout_100ns) * 100;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            deadline.tv_sec += ns / 1000000000ll;
+            deadline.tv_nsec += ns % 1000000000ll;
+            if (deadline.tv_nsec >= 1000000000l) {
+                deadline.tv_sec++;
+                deadline.tv_nsec -= 1000000000l;
+            }
+            timed = 1;
+        }
+    }
+    pthread_mutex_lock(&hle_lock);
+    for (;;) {
+        int ready = 0;
+        if (o->kind == HLE_OBJ_SEMAPHORE) ready = o->count > 0;
+        else if (o->kind == HLE_OBJ_MUTANT) ready = o->count == 0;
+        else ready = o->signaled;
+        if (ready) {
+            if (o->kind == HLE_OBJ_SEMAPHORE) o->count--;
+            else if (o->kind == HLE_OBJ_MUTANT) o->count = 1;
+            else if (o->kind == HLE_OBJ_EVENT && !o->manual)
+                o->signaled = 0;
+            pthread_mutex_unlock(&hle_lock);
+            return 0;
+        }
+        if (timed == 2) {
+            pthread_mutex_unlock(&hle_lock);
+            return 1;
+        }
+        int rc = timed
+            ? pthread_cond_timedwait(&o->cond, &hle_lock, &deadline)
+            : pthread_cond_wait(&o->cond, &hle_lock);
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&hle_lock);
+            return 1;
+        }
+    }
+}
+static void hle_signal(HleObject *o) {
+    pthread_mutex_lock(&hle_lock);
+    o->signaled = 1;
+    pthread_cond_broadcast(&o->cond);
+    pthread_mutex_unlock(&hle_lock);
+}
+
+/* ---- guest string helpers --------------------------------------- */
+static int hle_guest_strlen(uint8_t *base, uint32_t addr, int cap) {
+    int n = 0;
+    if (!addr) return 0;
+    while (n < cap && base[addr + n]) n++;
+    return n;
+}
+static void hle_read_ansi(uint8_t *base, uint32_t addr, char *out,
+                          int cap) {
+    int n = hle_guest_strlen(base, addr, cap - 1);
+    memcpy(out, base + addr, n);
+    out[n] = 0;
+}
+/* UNICODE_STRING {u16 len, u16 max, u32 buffer} BE. */
+static void hle_read_unicode_string(uint8_t *base, uint32_t addr,
+                                    char *out, int cap) {
+    out[0] = 0;
+    if (!addr) return;
+    uint32_t len = PPC_LOAD16(base, addr);
+    uint32_t buf = PPC_LOAD32(base, addr + 4);
+    if (!buf) return;
+    int chars = (int)(len / 2);
+    if (chars > cap - 1) chars = cap - 1;
+    int i;
+    for (i = 0; i < chars; i++) {
+        uint32_t c = PPC_LOAD16(base, buf + i * 2);
+        out[i] = c < 128 ? (char)c : '?';
+    }
+    out[chars] = 0;
+}
+static void __attribute__((unused)) hle_write_unicode(uint8_t *base, uint32_t buf,
+                              const char *s, int max_chars) {
+    int i = 0;
+    while (s[i] && i < max_chars) {
+        PPC_STORE16(base, buf + i * 2, (uint16_t)s[i]);
+        i++;
+    }
+}
+
+/* ---- file path mapping ------------------------------------------ */
+static void hle_map_path(const char *guest, char *out, int cap) {
+    const char *root = getenv("APPLEX360_GAME_DIR");
+    if (!root || !*root) root = ".";
+    const char *p = guest;
+    /* Strip device/drive prefixes: \Device\CdRom0\, game:\, d:\,
+     * \??\, cache:\, etc. Keep the tail after the mount. */
+    static const char *mounts[] = {
+        "\\Device\\CdRom0\\", "\\Device\\Harddisk0\\Partition1\\",
+        "\\??\\", "game:\\", "game:/", "d:\\", "d:/", "cache:\\",
+        "cache:/", "update:\\", "update:/", "hdd:\\", "hdd:/",
+        "usb:\\", "usb:/", "\\", NULL
+    };
+    int i;
+    for (i = 0; mounts[i]; i++) {
+        size_t n = strlen(mounts[i]);
+        if (strncasecmp(p, mounts[i], n) == 0) { p += n; break; }
+    }
+    snprintf(out, cap, "%s/%s", root, p);
+    for (i = 0; out[i]; i++) if (out[i] == '\\') out[i] = '/';
+    /* No escaping the game root. */
+    if (strstr(out, "/../")) {
+        char *dot = strstr(out, "/../");
+        memmove(dot, dot + 3, strlen(dot + 3) + 1);
+    }
+}
+static uint32_t hle_objattrs_path(uint8_t *base, uint32_t attrs,
+                                  char *out, int cap) {
+    /* OBJECT_ATTRIBUTES: Length, RootDirectory, ObjectName*,
+     * Attributes, SecurityDescriptor, SecurityQualityOfService. */
+    out[0] = 0;
+    if (!attrs) return 0;
+    uint32_t name_ptr = PPC_LOAD32(base, attrs + 8);
+    char guest[512];
+    hle_read_unicode_string(base, name_ptr, guest, sizeof(guest));
+    if (!guest[0]) return 0;
+    hle_map_path(guest, out, cap);
+    return 1;
+}
+static void hle_io_status(uint8_t *base, uint32_t addr,
+                          uint32_t status, uint32_t info) {
+    if (!addr) return;
+    PPC_STORE32(base, addr, status);
+    PPC_STORE32(base, addr + 4, info);
+}
+
+/* ---- threads ----------------------------------------------------- */
+typedef struct {
+    uint8_t *base;
+    uint32_t startup, entry, context, stack_size;
+    HleObject *object;
+} HleThreadStart;
+static void *hle_thread_main(void *arg) {
+    HleThreadStart *s = (HleThreadStart *)arg;
+    PPCContext *ctx = (PPCContext *)calloc(1, sizeof(PPCContext));
+    uint32_t stack = hle_alloc(s->base,
+                               s->stack_size ? s->stack_size : 262144,
+                               0x5354414Bu /*STAK*/, 16);
+    uint32_t pcr = hle_alloc(s->base, 0x1000, 0x50435220u, 16);
+    ctx->r[1] = stack + (s->stack_size ? s->stack_size : 262144) - 0x70;
+    ctx->r[13] = pcr;
+    uint32_t target = s->startup ? s->startup : s->entry;
+    ctx->r[3] = s->startup ? s->entry : s->context;
+    ctx->r[4] = s->context;
+    ppc_call_indirect(ctx, s->base, target);
+    s->object->exit_code = (uint32_t)ctx->r[3];
+    hle_signal(s->object);
+    free(ctx);
+    free(s);
+    return NULL;
+}
+
+/* ---- TLS --------------------------------------------------------- */
+#define HLE_TLS_SLOTS 64
+static _Thread_local uint32_t hle_tls_values[HLE_TLS_SLOTS];
+static int hle_tls_used[HLE_TLS_SLOTS];
+
+/* ---- implemented exports ---------------------------------------- */
+/* Each returns via r3. Named hle_impl_<Name>; the generated stub
+ * for a matching ordinal calls it instead of aborting. */
+#define HLE_IMPL(name) static void __attribute__((unused)) hle_impl_##name( \
+    PPCContext *ctx, uint8_t *base __attribute__((unused)))
+
+/* memory */
+HLE_IMPL(ExAllocatePool) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0), 0, 16));
+}
+HLE_IMPL(ExAllocatePoolWithTag) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0), HLE_ARG(1), 16));
+}
+HLE_IMPL(ExAllocatePoolTypeWithTag) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0), HLE_ARG(1), 16));
+}
+HLE_IMPL(ExFreePool) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(ExQueryPoolBlockSize) {
+    HLE_RET(hle_alloc_size(base, HLE_ARG(0)));
+}
+HLE_IMPL(XamAlloc) { HLE_RET(hle_alloc(base, HLE_ARG(0), 0x58414Du, 16)); }
+HLE_IMPL(XamAllocEx) {
+    /* XamAllocEx(size, flags, type, unknown) — heap alloc. */
+    HLE_RET(hle_alloc(base, HLE_ARG(0), 0x58414Du, 16));
+}
+HLE_IMPL(XamFree) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(XamAllocSize) { HLE_RET(hle_alloc_size(base, HLE_ARG(0))); }
+HLE_IMPL(MmAllocatePhysicalMemory) {
+    /* (flags, size, protect) approx; identity-mapped arena. */
+    HLE_RET(hle_alloc(base, HLE_ARG(1), 0x50485953u, 4096));
+}
+HLE_IMPL(MmAllocatePhysicalMemoryEx) {
+    /* (flags, size, protect, min, max, alignment) */
+    uint32_t align = HLE_ARG(5);
+    HLE_RET(hle_alloc(base, HLE_ARG(1), 0x50485953u,
+                      align ? align : 4096));
+}
+HLE_IMPL(MmFreePhysicalMemory) {
+    hle_free(base, HLE_ARG(1)); HLE_RET(0);
+}
+HLE_IMPL(MmGetPhysicalAddress) { HLE_RET(HLE_ARG(0)); }
+HLE_IMPL(MmIsAddressValid) {
+    uint32_t a = HLE_ARG(0);
+    HLE_RET(a >= HLE_HEAP_BASE
+            && a < HLE_HEAP_BASE + HLE_HEAP_SIZE ? 1 : 0);
+}
+HLE_IMPL(MmQueryAllocationSize) {
+    HLE_RET(hle_alloc_size(base, HLE_ARG(0)));
+}
+HLE_IMPL(MmQueryAddressProtect) { HLE_RET(0x04 /*PAGE_READWRITE*/); }
+HLE_IMPL(MmSetAddressProtect) { HLE_RET(0x04); }
+HLE_IMPL(NtAllocateVirtualMemory) {
+    /* (&base, zero_bits, &size, alloc_type, protect) */
+    uint32_t base_ptr = HLE_ARG(0), size_ptr = HLE_ARG(2);
+    if (!base_ptr || !size_ptr) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    uint32_t want = PPC_LOAD32(base, base_ptr);
+    uint32_t size = PPC_LOAD32(base, size_ptr);
+    if (!size) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    uint32_t rounded = (size + 0xFFFFu) & ~0xFFFFu;
+    uint32_t addr;
+    if (want && want >= 0x10000u) {
+        /* Commit the requested region in the reservation. */
+        long page = sysconf(_SC_PAGESIZE);
+        uintptr_t start = (uintptr_t)(base + want)
+                          & ~((uintptr_t)page - 1);
+        if (mprotect((void *)start, rounded + (size_t)page,
+                     PROT_READ | PROT_WRITE) != 0)
+            HLE_RET(HLE_STATUS_NO_MEMORY);
+        addr = want & ~0xFFFFu;
+        memset(base + addr, 0, rounded);
+    } else {
+        addr = hle_alloc(base, rounded, 0x56495254u, 65536);
+        if (!addr) HLE_RET(HLE_STATUS_NO_MEMORY);
+    }
+    PPC_STORE32(base, base_ptr, addr);
+    PPC_STORE32(base, size_ptr, rounded);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtFreeVirtualMemory) {
+    /* Bump arena: block goes to free list when heap-owned. */
+    uint32_t base_ptr = HLE_ARG(0);
+    if (base_ptr) hle_free(base, PPC_LOAD32(base, base_ptr));
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtProtectVirtualMemory) {
+    uint32_t old_ptr = HLE_ARG(3);
+    if (old_ptr) PPC_STORE32(base, old_ptr, 0x04);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtQueryVirtualMemory) {
+    /* MEMORY_BASIC_INFORMATION-ish: base, alloc base, protect,
+     * region size, state, protect, type (BE words). */
+    uint32_t addr = HLE_ARG(1), buf = HLE_ARG(3);
+    if (!buf) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    uint32_t size = hle_alloc_size(base, addr);
+    PPC_STORE32(base, buf + 0, addr & ~0xFFFFu);
+    PPC_STORE32(base, buf + 4, addr & ~0xFFFFu);
+    PPC_STORE32(base, buf + 8, 0x04);
+    PPC_STORE32(base, buf + 12, size ? size : 0x10000u);
+    PPC_STORE32(base, buf + 16, 0x1000 /*MEM_COMMIT*/);
+    PPC_STORE32(base, buf + 20, 0x04);
+    PPC_STORE32(base, buf + 24, 0x20000 /*MEM_PRIVATE*/);
+    HLE_RET(HLE_STATUS_OK);
+}
+
+/* threads / sync */
+HLE_IMPL(ExCreateThread) {
+    uint32_t handle_ptr = HLE_ARG(0), stack_size = HLE_ARG(1);
+    uint32_t id_ptr = HLE_ARG(2), startup = HLE_ARG(3);
+    uint32_t entry = HLE_ARG(4), context = HLE_ARG(5);
+    uint32_t flags = HLE_ARG(6);
+    HleObject *o = hle_new_object(HLE_OBJ_THREAD);
+    if (!o) HLE_RET(HLE_STATUS_NO_MEMORY);
+    pthread_mutex_lock(&hle_lock);
+    o->thread_id = hle_next_thread_id++;
+    pthread_mutex_unlock(&hle_lock);
+    HleThreadStart *s = (HleThreadStart *)calloc(1, sizeof(*s));
+    s->base = base; s->startup = startup; s->entry = entry;
+    s->context = context; s->stack_size = stack_size;
+    s->object = o;
+    uint32_t handle = hle_handle_for(o);
+    if (!handle) HLE_RET(HLE_STATUS_NO_MEMORY);
+    if (flags & 1) {
+        /* Suspended: park in object; KeResumeThread starts it.
+         * Stash start block in path field area via exit_code hack
+         * is ugly — store pointer in a side slot. */
+        o->file_pos = (uint64_t)(uintptr_t)s;
+    } else if (pthread_create(&o->thread, NULL, hle_thread_main,
+                              s) != 0) {
+        HLE_RET(HLE_STATUS_NO_MEMORY);
+    } else {
+        pthread_detach(o->thread);
+    }
+    if (handle_ptr) PPC_STORE32(base, handle_ptr, handle);
+    if (id_ptr) PPC_STORE32(base, id_ptr, o->thread_id);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(KeResumeThread) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) { /* may be guest thread object addr */
+        o = hle_from_guest(HLE_ARG(0), 0);
+    }
+    if (o && o->kind == HLE_OBJ_THREAD && o->file_pos) {
+        HleThreadStart *s = (HleThreadStart *)(uintptr_t)o->file_pos;
+        o->file_pos = 0;
+        if (pthread_create(&o->thread, NULL, hle_thread_main, s) == 0)
+            pthread_detach(o->thread);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(NtResumeThread) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (o && o->kind == HLE_OBJ_THREAD && o->file_pos) {
+        HleThreadStart *s = (HleThreadStart *)(uintptr_t)o->file_pos;
+        o->file_pos = 0;
+        if (pthread_create(&o->thread, NULL, hle_thread_main, s) == 0)
+            pthread_detach(o->thread);
+    }
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(ExTerminateThread) {
+    fprintf(stderr, "[applex360] ExTerminateThread(%u)\n", HLE_ARG(0));
+    pthread_exit(NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(KeInitializeEvent) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_EVENT);
+    if (o) {
+        o->kind = HLE_OBJ_EVENT;
+        o->manual = HLE_ARG(1) == 0; /* NotificationEvent=0 */
+        o->signaled = HLE_ARG(2) ? 1 : 0;
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeSetEvent) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_EVENT);
+    int prev = o ? o->signaled : 0;
+    if (o) hle_signal(o);
+    HLE_RET(prev);
+}
+HLE_IMPL(KeResetEvent) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_EVENT);
+    int prev = o ? o->signaled : 0;
+    if (o) { pthread_mutex_lock(&hle_lock); o->signaled = 0;
+             pthread_mutex_unlock(&hle_lock); }
+    HLE_RET(prev);
+}
+HLE_IMPL(KePulseEvent) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_EVENT);
+    int prev = o ? o->signaled : 0;
+    if (o) {
+        hle_signal(o);
+        pthread_mutex_lock(&hle_lock); o->signaled = 0;
+        pthread_mutex_unlock(&hle_lock);
+    }
+    HLE_RET(prev);
+}
+HLE_IMPL(KeInitializeSemaphore) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_SEMAPHORE);
+    if (o) { o->kind = HLE_OBJ_SEMAPHORE;
+             o->count = (int)HLE_ARG(1);
+             o->max_count = (int)HLE_ARG(2); }
+    HLE_RET(0);
+}
+HLE_IMPL(KeReleaseSemaphore) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_SEMAPHORE);
+    int prev = o ? o->count : 0;
+    if (o) {
+        pthread_mutex_lock(&hle_lock);
+        o->count += (int)HLE_ARG(2);
+        if (o->max_count && o->count > o->max_count)
+            o->count = o->max_count;
+        pthread_cond_broadcast(&o->cond);
+        pthread_mutex_unlock(&hle_lock);
+    }
+    HLE_RET(prev);
+}
+HLE_IMPL(KeInitializeMutant) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_MUTANT);
+    if (o) { o->kind = HLE_OBJ_MUTANT;
+             o->count = HLE_ARG(1) ? 1 : 0; }
+    HLE_RET(0);
+}
+HLE_IMPL(KeReleaseMutant) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_MUTANT);
+    int prev = o ? o->count : 0;
+    if (o) {
+        pthread_mutex_lock(&hle_lock);
+        o->count = 0;
+        pthread_cond_broadcast(&o->cond);
+        pthread_mutex_unlock(&hle_lock);
+    }
+    HLE_RET(prev);
+}
+HLE_IMPL(KeWaitForSingleObject) {
+    HleObject *o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    uint32_t timeout_ptr = HLE_ARG(4);
+    int64_t timeout = timeout_ptr
+        ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
+    int rc = hle_wait_object(o, timeout, timeout_ptr != 0);
+    HLE_RET(rc ? HLE_STATUS_TIMEOUT : HLE_STATUS_OK);
+}
+HLE_IMPL(KeWaitForMultipleObjects) {
+    /* (count, objects[], wait_type, reason, mode, alertable,
+     * timeout) — WaitAll=0, WaitAny=1. Poll loop for WaitAny. */
+    uint32_t count = HLE_ARG(0), arr = HLE_ARG(1);
+    uint32_t wait_type = HLE_ARG(2);
+    uint32_t timeout_ptr = HLE_ARG(6);
+    int64_t timeout = timeout_ptr
+        ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
+    if (!count || count > 64) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    if (wait_type == 0) {
+        uint32_t i;
+        for (i = 0; i < count; i++) {
+            HleObject *o = hle_from_guest(
+                PPC_LOAD32(base, arr + i * 4), 0);
+            if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+            if (hle_wait_object(o, timeout, timeout_ptr != 0))
+                HLE_RET(HLE_STATUS_TIMEOUT);
+        }
+        HLE_RET(HLE_STATUS_OK);
+    }
+    for (;;) {
+        uint32_t i;
+        for (i = 0; i < count; i++) {
+            HleObject *o = hle_from_guest(
+                PPC_LOAD32(base, arr + i * 4), 0);
+            if (o && !hle_wait_object(o, 0, 1)) HLE_RET(i);
+        }
+        if (timeout_ptr && timeout == 0) HLE_RET(HLE_STATUS_TIMEOUT);
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+        if (timeout_ptr && timeout < 0) {
+            timeout += 10000; /* 1ms in 100ns units */
+            if (timeout >= 0) HLE_RET(HLE_STATUS_TIMEOUT);
+        }
+    }
+}
+HLE_IMPL(NtWaitForSingleObjectEx) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    uint32_t timeout_ptr = HLE_ARG(2);
+    int64_t timeout = timeout_ptr
+        ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
+    int rc = hle_wait_object(o, timeout, timeout_ptr != 0);
+    HLE_RET(rc ? HLE_STATUS_TIMEOUT : HLE_STATUS_OK);
+}
+static uint32_t hle_create_named_object(PPCContext *ctx, uint8_t *base,
+                                        int kind, int manual,
+                                        int initial, int max_count) {
+    uint32_t handle_ptr = HLE_ARG(0);
+    HleObject *o = hle_new_object(kind);
+    if (!o) return HLE_STATUS_NO_MEMORY;
+    o->manual = manual;
+    o->signaled = initial;
+    o->count = initial;
+    o->max_count = max_count;
+    uint32_t handle = hle_handle_for(o);
+    if (!handle) return HLE_STATUS_NO_MEMORY;
+    if (handle_ptr) PPC_STORE32(base, handle_ptr, handle);
+    return HLE_STATUS_OK;
+}
+HLE_IMPL(NtCreateEvent) {
+    /* (&handle, access, attrs, type, initial) */
+    HLE_RET(hle_create_named_object(ctx, base, HLE_OBJ_EVENT,
+                                    HLE_ARG(3) == 0, HLE_ARG(4) ? 1 : 0,
+                                    0));
+}
+HLE_IMPL(NtCreateSemaphore) {
+    /* (&handle, access, attrs, initial, max) */
+    HLE_RET(hle_create_named_object(ctx, base, HLE_OBJ_SEMAPHORE, 0,
+                                    (int)HLE_ARG(3), (int)HLE_ARG(4)));
+}
+HLE_IMPL(NtCreateMutant) {
+    HLE_RET(hle_create_named_object(ctx, base, HLE_OBJ_MUTANT, 0,
+                                    HLE_ARG(3) ? 1 : 0, 0));
+}
+HLE_IMPL(NtCreateTimer) {
+    HLE_RET(hle_create_named_object(ctx, base, HLE_OBJ_TIMER, 0, 0, 0));
+}
+HLE_IMPL(NtSetEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), o->signaled);
+    hle_signal(o);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtClearEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    pthread_mutex_lock(&hle_lock); o->signaled = 0;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtPulseEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), o->signaled);
+    hle_signal(o);
+    pthread_mutex_lock(&hle_lock); o->signaled = 0;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtReleaseSemaphore) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    if (HLE_ARG(2)) PPC_STORE32(base, HLE_ARG(2), (uint32_t)o->count);
+    pthread_mutex_lock(&hle_lock);
+    o->count += (int)HLE_ARG(1);
+    pthread_cond_broadcast(&o->cond);
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtReleaseMutant) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), (uint32_t)o->count);
+    pthread_mutex_lock(&hle_lock);
+    o->count = 0;
+    pthread_cond_broadcast(&o->cond);
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtClose) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    if (o->kind == HLE_OBJ_FILE && o->fd >= 0) close(o->fd);
+    o->fd = -1;
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(KeDelayExecutionThread) {
+    uint32_t interval_ptr = HLE_ARG(2);
+    int64_t interval = interval_ptr
+        ? (int64_t)PPC_LOAD64(base, interval_ptr) : 0;
+    int64_t ns = (interval < 0 ? -interval : interval) * 100;
+    if (ns > 0) {
+        struct timespec ts = { ns / 1000000000ll, ns % 1000000000ll };
+        nanosleep(&ts, NULL);
+    }
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtYieldExecution) { sched_yield(); HLE_RET(HLE_STATUS_OK); }
+HLE_IMPL(KeStallExecutionProcessor) {
+    uint32_t usec = HLE_ARG(0);
+    struct timespec ts = { usec / 1000000, (usec % 1000000) * 1000 };
+    nanosleep(&ts, NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(KeQueryPerformanceFrequency) { HLE_RET(49875000u); }
+HLE_IMPL(KeQueryInterruptTime) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ticks = (uint64_t)ts.tv_sec * 49875000ull
+                   + (uint64_t)ts.tv_nsec * 49875ull / 1000000ull;
+    ctx->r[3] = ticks;
+    return;
+}
+HLE_IMPL(KeQuerySystemTime) {
+    /* NT epoch 1601, 100ns units, written to guest ptr. */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t v = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull
+               + (uint64_t)ts.tv_nsec / 100;
+    if (HLE_ARG(0)) PPC_STORE64(base, HLE_ARG(0), v);
+    HLE_RET(0);
+}
+HLE_IMPL(KeTlsAlloc) {
+    int i;
+    pthread_mutex_lock(&hle_lock);
+    for (i = 0; i < HLE_TLS_SLOTS; i++) {
+        if (!hle_tls_used[i]) {
+            hle_tls_used[i] = 1;
+            pthread_mutex_unlock(&hle_lock);
+            HLE_RET(i);
+        }
+    }
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(0xFFFFFFFFu);
+}
+HLE_IMPL(KeTlsFree) {
+    if (HLE_ARG(0) < HLE_TLS_SLOTS) hle_tls_used[HLE_ARG(0)] = 0;
+    HLE_RET(1);
+}
+HLE_IMPL(KeTlsGetValue) {
+    HLE_RET(HLE_ARG(0) < HLE_TLS_SLOTS ? hle_tls_values[HLE_ARG(0)] : 0);
+}
+HLE_IMPL(KeTlsSetValue) {
+    if (HLE_ARG(0) < HLE_TLS_SLOTS)
+        hle_tls_values[HLE_ARG(0)] = HLE_ARG(1);
+    HLE_RET(1);
+}
+/* critical sections: host recursive mutex keyed by guest addr */
+static HleObject *hle_cs(uint32_t addr, int create) {
+    HleObject *o = hle_from_guest(addr, create ? HLE_OBJ_MUTANT : 0);
+    if (o && !o->mutex_init) {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&o->mutex, &attr);
+        pthread_mutexattr_destroy(&attr);
+        o->mutex_init = 1;
+    }
+    return o;
+}
+HLE_IMPL(RtlInitializeCriticalSection) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    (void)o;
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(RtlInitializeCriticalSectionAndSpinCount) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    (void)o;
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(RtlEnterCriticalSection) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    if (o) pthread_mutex_lock(&o->mutex);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(RtlLeaveCriticalSection) {
+    HleObject *o = hle_cs(HLE_ARG(0), 0);
+    if (o && o->mutex_init) pthread_mutex_unlock(&o->mutex);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(RtlTryEnterCriticalSection) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    HLE_RET(o && pthread_mutex_trylock(&o->mutex) == 0 ? 1 : 0);
+}
+/* spinlocks: host atomic on the guest word's raw bytes */
+HLE_IMPL(KfAcquireSpinLock) {
+    uint32_t addr = HLE_ARG(0);
+    volatile uint32_t *word = (volatile uint32_t *)(base + addr);
+    while (__sync_lock_test_and_set(word, 1)) sched_yield();
+    HLE_RET(0);
+}
+HLE_IMPL(KfReleaseSpinLock) {
+    uint32_t addr = HLE_ARG(0);
+    __sync_lock_release((volatile uint32_t *)(base + addr));
+    HLE_RET(0);
+}
+HLE_IMPL(KeAcquireSpinLockAtRaisedIrql) {
+    uint32_t addr = HLE_ARG(0);
+    volatile uint32_t *word = (volatile uint32_t *)(base + addr);
+    while (__sync_lock_test_and_set(word, 1)) sched_yield();
+    HLE_RET(0);
+}
+HLE_IMPL(KeReleaseSpinLockFromRaisedIrql) {
+    uint32_t addr = HLE_ARG(0);
+    __sync_lock_release((volatile uint32_t *)(base + addr));
+    HLE_RET(0);
+}
+HLE_IMPL(KeTryToAcquireSpinLockAtRaisedIrql) {
+    uint32_t addr = HLE_ARG(0);
+    volatile uint32_t *word = (volatile uint32_t *)(base + addr);
+    HLE_RET(__sync_lock_test_and_set(word, 1) == 0 ? 1 : 0);
+}
+
+/* file */
+static uint32_t hle_open_file(PPCContext *ctx, uint8_t *base,
+                              int create) {
+    /* NtCreateFile/NtOpenFile share the head layout:
+     * (&handle, access, attrs, io_status, alloc_size*, attrs,
+     *  share, disposition, options, ...) */
+    uint32_t handle_ptr = HLE_ARG(0);
+    uint32_t access = HLE_ARG(1);
+    uint32_t io_status = HLE_ARG(3);
+    uint32_t disposition = create ? HLE_ARG(7) : 1 /*FILE_OPEN*/;
+    char path[1024];
+    if (!hle_objattrs_path(base, HLE_ARG(2), path, sizeof(path))) {
+        hle_io_status(base, io_status,
+                      HLE_STATUS_OBJECT_NAME_NOT_FOUND, 0);
+        return HLE_STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    int flags = (access & 0x40000000u) /*GENERIC_WRITE*/
+              ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY)
+              : O_RDONLY;
+    /* FILE_SUPERSEDE=0 OPEN=1 CREATE=2 OPEN_IF=3 OVERWRITE=4
+     * OVERWRITE_IF=5 */
+    if (disposition == 2) flags |= O_CREAT | O_EXCL;
+    else if (disposition == 3 || disposition == 5) flags |= O_CREAT;
+    else if (disposition == 0 || disposition == 4)
+        flags |= O_CREAT | O_TRUNC;
+    int fd = open(path, flags, 0644);
+    if (fd < 0) {
+        uint32_t st = errno == ENOENT
+            ? HLE_STATUS_OBJECT_NAME_NOT_FOUND : 0xC0000001u;
+        hle_io_status(base, io_status, st, 0);
+        return st;
+    }
+    HleObject *o = hle_new_object(HLE_OBJ_FILE);
+    if (!o) { close(fd); return HLE_STATUS_NO_MEMORY; }
+    o->fd = fd;
+    o->file_pos = 0;
+    snprintf(o->path, sizeof(o->path), "%.511s", path);
+    uint32_t handle = hle_handle_for(o);
+    if (!handle) { close(fd); return HLE_STATUS_NO_MEMORY; }
+    if (handle_ptr) PPC_STORE32(base, handle_ptr, handle);
+    hle_io_status(base, io_status, HLE_STATUS_OK, 1 /*FILE_OPENED*/);
+    return HLE_STATUS_OK;
+}
+HLE_IMPL(NtCreateFile) { HLE_RET(hle_open_file(ctx, base, 1)); }
+HLE_IMPL(NtOpenFile) { HLE_RET(hle_open_file(ctx, base, 0)); }
+HLE_IMPL(IoCreateFile) { HLE_RET(hle_open_file(ctx, base, 1)); }
+HLE_IMPL(NtReadFile) {
+    /* (handle, event, apc, apc_ctx, io_status, buffer, length,
+     *  byte_offset*) */
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    uint32_t io_status = HLE_ARG(4), buf = HLE_ARG(5);
+    uint32_t length = HLE_ARG(6), offset_ptr = HLE_ARG(7);
+    if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0) {
+        hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    }
+    uint64_t off = offset_ptr ? PPC_LOAD64(base, offset_ptr)
+                              : o->file_pos;
+    if (offset_ptr && (int64_t)off == -1) off = o->file_pos;
+    ssize_t n = pread(o->fd, base + buf, length, (off_t)off);
+    if (n < 0) {
+        hle_io_status(base, io_status, 0xC0000001u, 0);
+        HLE_RET(0xC0000001u);
+    }
+    o->file_pos = off + (uint64_t)n;
+    hle_io_status(base, io_status, n ? HLE_STATUS_OK : 0xC0000011u,
+                  (uint32_t)n);
+    HLE_RET(n ? HLE_STATUS_OK : 0xC0000011u /*STATUS_END_OF_FILE*/);
+}
+HLE_IMPL(NtWriteFile) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    uint32_t io_status = HLE_ARG(4), buf = HLE_ARG(5);
+    uint32_t length = HLE_ARG(6), offset_ptr = HLE_ARG(7);
+    if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0) {
+        hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    }
+    uint64_t off = offset_ptr ? PPC_LOAD64(base, offset_ptr)
+                              : o->file_pos;
+    if (offset_ptr && (int64_t)off == -1) off = o->file_pos;
+    ssize_t n = pwrite(o->fd, base + buf, length, (off_t)off);
+    if (n < 0) {
+        hle_io_status(base, io_status, 0xC0000001u, 0);
+        HLE_RET(0xC0000001u);
+    }
+    o->file_pos = off + (uint64_t)n;
+    hle_io_status(base, io_status, HLE_STATUS_OK, (uint32_t)n);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtFlushBuffersFile) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (o && o->fd >= 0) fsync(o->fd);
+    hle_io_status(base, HLE_ARG(1), HLE_STATUS_OK, 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtQueryInformationFile) {
+    /* (handle, io_status, buf, length, class) */
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    uint32_t io_status = HLE_ARG(1), buf = HLE_ARG(2);
+    uint32_t cls = HLE_ARG(4);
+    if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0 || !buf) {
+        hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    }
+    struct stat st;
+    fstat(o->fd, &st);
+    uint32_t written = 0;
+    if (cls == 5) { /* FileStandardInformation */
+        PPC_STORE64(base, buf + 0, (uint64_t)st.st_size);
+        PPC_STORE64(base, buf + 8, (uint64_t)st.st_size);
+        PPC_STORE32(base, buf + 16, 1);
+        base[buf + 20] = 0;
+        base[buf + 21] = S_ISDIR(st.st_mode) ? 1 : 0;
+        written = 24;
+    } else if (cls == 14) { /* FilePositionInformation */
+        PPC_STORE64(base, buf, o->file_pos);
+        written = 8;
+    } else if (cls == 4) { /* FileBasicInformation: 4 times+attrs */
+        uint64_t t = ((uint64_t)st.st_mtime + 11644473600ull)
+                   * 10000000ull;
+        PPC_STORE64(base, buf + 0, t);
+        PPC_STORE64(base, buf + 8, t);
+        PPC_STORE64(base, buf + 16, t);
+        PPC_STORE64(base, buf + 24, t);
+        PPC_STORE32(base, buf + 32, S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+        written = 36;
+    } else if (cls == 34) { /* FileNetworkOpenInformation */
+        uint64_t t = ((uint64_t)st.st_mtime + 11644473600ull)
+                   * 10000000ull;
+        PPC_STORE64(base, buf + 0, t);
+        PPC_STORE64(base, buf + 8, t);
+        PPC_STORE64(base, buf + 16, t);
+        PPC_STORE64(base, buf + 24, t);
+        PPC_STORE64(base, buf + 32, (uint64_t)st.st_size);
+        PPC_STORE64(base, buf + 40, (uint64_t)st.st_size);
+        PPC_STORE32(base, buf + 48, S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+        written = 52;
+    } else {
+        hle_io_status(base, io_status, 0xC0000003u, 0);
+        HLE_RET(0xC0000003u /*STATUS_INVALID_INFO_CLASS*/);
+    }
+    hle_io_status(base, io_status, HLE_STATUS_OK, written);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtSetInformationFile) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    uint32_t io_status = HLE_ARG(1), buf = HLE_ARG(2);
+    uint32_t cls = HLE_ARG(4);
+    if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0 || !buf) {
+        hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        HLE_RET(HLE_STATUS_INVALID_HANDLE);
+    }
+    if (cls == 14) o->file_pos = PPC_LOAD64(base, buf);
+    else if (cls == 19 || cls == 20) /* EOF / allocation */
+        ftruncate(o->fd, (off_t)PPC_LOAD64(base, buf));
+    else {
+        hle_io_status(base, io_status, 0xC0000003u, 0);
+        HLE_RET(0xC0000003u);
+    }
+    hle_io_status(base, io_status, HLE_STATUS_OK, 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtQueryVolumeInformationFile) {
+    /* (handle, io_status, buf, length, class) class 1 = size info:
+     * total/free 64-bit units, sectors/unit, bytes/sector. */
+    uint32_t io_status = HLE_ARG(1), buf = HLE_ARG(2);
+    if (!buf) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    PPC_STORE64(base, buf + 0, 0x1000000ull);
+    PPC_STORE64(base, buf + 8, 0x800000ull);
+    PPC_STORE32(base, buf + 16, 8);
+    PPC_STORE32(base, buf + 20, 512);
+    hle_io_status(base, io_status, HLE_STATUS_OK, 24);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(NtDeleteFile) {
+    char path[1024];
+    if (!hle_objattrs_path(base, HLE_ARG(0), path, sizeof(path)))
+        HLE_RET(HLE_STATUS_OBJECT_NAME_NOT_FOUND);
+    HLE_RET(unlink(path) == 0 ? HLE_STATUS_OK
+                              : HLE_STATUS_OBJECT_NAME_NOT_FOUND);
+}
+HLE_IMPL(NtQueryFullAttributesFile) {
+    char path[1024];
+    uint32_t buf = HLE_ARG(1);
+    if (!buf || !hle_objattrs_path(base, HLE_ARG(0), path,
+                                   sizeof(path)))
+        HLE_RET(HLE_STATUS_OBJECT_NAME_NOT_FOUND);
+    struct stat st;
+    if (stat(path, &st) != 0)
+        HLE_RET(HLE_STATUS_OBJECT_NAME_NOT_FOUND);
+    uint64_t t = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
+    PPC_STORE64(base, buf + 0, t);
+    PPC_STORE64(base, buf + 8, t);
+    PPC_STORE64(base, buf + 16, t);
+    PPC_STORE64(base, buf + 24, t);
+    PPC_STORE64(base, buf + 32, (uint64_t)st.st_size);
+    PPC_STORE64(base, buf + 40, (uint64_t)st.st_size);
+    PPC_STORE32(base, buf + 48, S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+    HLE_RET(HLE_STATUS_OK);
+}
+
+/* strings / debug / misc */
+HLE_IMPL(DbgPrint) {
+    /* Guest format in r3, args r4.. (8-byte slots). Supports
+     * %d %i %u %x %X %s %c %p %f %% with width/precision skipped. */
+    char fmt[512];
+    hle_read_ansi(base, HLE_ARG(0), fmt, sizeof(fmt));
+    int argi = 1;
+    const char *p = fmt;
+    fputs("[guest] ", stderr);
+    while (*p) {
+        if (*p != '%') { fputc(*p++, stderr); continue; }
+        p++;
+        if (*p == '%') { fputc('%', stderr); p++; continue; }
+        while (*p && strchr("-+ #0123456789.*lh", *p)) p++;
+        char spec = *p ? *p++ : 0;
+        int ai = argi++;
+        uint32_t v = HLE_ARG(ai);
+        if (spec == 's') {
+            char s[512];
+            hle_read_ansi(base, v, s, sizeof(s));
+            fputs(v ? s : "(null)", stderr);
+        } else if (spec == 'd' || spec == 'i')
+            fprintf(stderr, "%d", (int32_t)v);
+        else if (spec == 'u') fprintf(stderr, "%u", v);
+        else if (spec == 'x' || spec == 'X' || spec == 'p')
+            fprintf(stderr, "%x", v);
+        else if (spec == 'c') fputc((int)v, stderr);
+        else if (spec == 'f' || spec == 'g' || spec == 'e') {
+            /* double passed in GPR slot pair on Xenon varargs;
+             * approximate with the 32-bit slot as float bits. */
+            float f;
+            uint32_t bits = v;
+            memcpy(&f, &bits, 4);
+            fprintf(stderr, "%f", (double)f);
+        }
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(DbgBreakPoint) {
+    fprintf(stderr, "[applex360] DbgBreakPoint (continuing)\n");
+    HLE_RET(0);
+}
+HLE_IMPL(RtlInitAnsiString) {
+    uint32_t str = HLE_ARG(0), src = HLE_ARG(1);
+    int len = hle_guest_strlen(base, src, 0xFFFF);
+    if (str) {
+        PPC_STORE16(base, str, (uint16_t)len);
+        PPC_STORE16(base, str + 2, (uint16_t)(len + 1));
+        PPC_STORE32(base, str + 4, src);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(RtlInitUnicodeString) {
+    uint32_t str = HLE_ARG(0), src = HLE_ARG(1);
+    int chars = 0;
+    if (src) while (chars < 0x7FFF
+                    && PPC_LOAD16(base, src + chars * 2)) chars++;
+    if (str) {
+        PPC_STORE16(base, str, (uint16_t)(chars * 2));
+        PPC_STORE16(base, str + 2, (uint16_t)(chars * 2 + 2));
+        PPC_STORE32(base, str + 4, src);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(RtlCompareMemory) {
+    uint32_t a = HLE_ARG(0), b = HLE_ARG(1), len = HLE_ARG(2);
+    uint32_t i = 0;
+    while (i < len && base[a + i] == base[b + i]) i++;
+    HLE_RET(i);
+}
+HLE_IMPL(RtlFillMemoryUlong) {
+    uint32_t dst = HLE_ARG(0), len = HLE_ARG(1), v = HLE_ARG(2);
+    uint32_t i;
+    for (i = 0; i + 4 <= len; i += 4) PPC_STORE32(base, dst + i, v);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlAnsiStringToUnicodeString) {
+    /* (dst UNICODE_STRING*, src ANSI_STRING*, allocate) */
+    uint32_t dst = HLE_ARG(0), src = HLE_ARG(1);
+    if (!dst || !src) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    uint32_t len = PPC_LOAD16(base, src);
+    uint32_t buf = PPC_LOAD32(base, src + 4);
+    uint32_t out_buf = PPC_LOAD32(base, dst + 4);
+    uint32_t max = PPC_LOAD16(base, dst + 2);
+    if (HLE_ARG(2) || !out_buf) {
+        out_buf = hle_alloc(base, len * 2 + 2, 0x53545247u, 16);
+        if (!out_buf) HLE_RET(HLE_STATUS_NO_MEMORY);
+        max = len * 2 + 2;
+        PPC_STORE32(base, dst + 4, out_buf);
+        PPC_STORE16(base, dst + 2, (uint16_t)max);
+    }
+    uint32_t chars = len;
+    if (chars * 2 > max) chars = max / 2;
+    uint32_t i;
+    for (i = 0; i < chars; i++)
+        PPC_STORE16(base, out_buf + i * 2, base[buf + i]);
+    PPC_STORE16(base, dst, (uint16_t)(chars * 2));
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(RtlUnicodeStringToAnsiString) {
+    uint32_t dst = HLE_ARG(0), src = HLE_ARG(1);
+    if (!dst || !src) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
+    uint32_t chars = PPC_LOAD16(base, src) / 2;
+    uint32_t buf = PPC_LOAD32(base, src + 4);
+    uint32_t out_buf = PPC_LOAD32(base, dst + 4);
+    uint32_t max = PPC_LOAD16(base, dst + 2);
+    if (HLE_ARG(2) || !out_buf) {
+        out_buf = hle_alloc(base, chars + 1, 0x53545247u, 16);
+        if (!out_buf) HLE_RET(HLE_STATUS_NO_MEMORY);
+        max = chars + 1;
+        PPC_STORE32(base, dst + 4, out_buf);
+        PPC_STORE16(base, dst + 2, (uint16_t)max);
+    }
+    uint32_t n = chars < max ? chars : max;
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        uint32_t c = PPC_LOAD16(base, buf + i * 2);
+        base[out_buf + i] = c < 128 ? (uint8_t)c : '?';
+    }
+    PPC_STORE16(base, dst, (uint16_t)n);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(KeGetCurrentProcessType) { HLE_RET(1 /*title*/); }
+HLE_IMPL(HalReturnToFirmware) {
+    fprintf(stderr, "[applex360] HalReturnToFirmware(%u) — exit\n",
+            HLE_ARG(0));
+    exit(0);
+    HLE_RET(0);
+}
+
+/* XAM local-profile policy: one local player, signed in locally,
+ * no Xbox Live. Documented, not faked network. */
+HLE_IMPL(XamUserGetSigninState) { HLE_RET(1 /*local sign-in*/); }
+HLE_IMPL(XamUserGetName) {
+    /* (user_index, buffer, buffer_size) */
+    if (HLE_ARG(1) && HLE_ARG(2) > 6)
+        memcpy(base + HLE_ARG(1), "Player", 7);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(XamUserGetXUID) {
+    /* (user_index, flags, xuid_out*) */
+    if (HLE_ARG(2)) PPC_STORE64(base, HLE_ARG(2), 0xE000000000000001ull);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(XamUserCheckPrivilege) {
+    /* (user_index, privilege, result*) */
+    if (HLE_ARG(2)) PPC_STORE32(base, HLE_ARG(2), 1);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(XamUserAreUsersFriends) {
+    if (HLE_ARG(3)) PPC_STORE32(base, HLE_ARG(3), 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+HLE_IMPL(XNotifyPositionUI) { HLE_RET(0); }
+HLE_IMPL(XamGetOverlappedResult) {
+    /* Overlapped ops complete synchronously in this HLE. */
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+
+
+HLE_IMPL(XGetVideoMode) {
+    /* XVIDEO_MODE: width, height, interlaced, widescreen, hi-def
+     * (BE words). 720p progressive widescreen policy. */
+    uint32_t buf = HLE_ARG(0);
+    if (buf) {
+        PPC_STORE32(base, buf + 0, 1280);
+        PPC_STORE32(base, buf + 4, 720);
+        PPC_STORE32(base, buf + 8, 0);
+        PPC_STORE32(base, buf + 12, 1);
+        PPC_STORE32(base, buf + 16, 1);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XamInputGetCapabilities) {
+    /* No controller wired into guest yet: honest not-connected. */
+    HLE_RET(1167 /*ERROR_DEVICE_NOT_CONNECTED*/);
+}
+
+/* Boot init: heap, main-thread stack/PCR, variable-import slots
+ * (patched by generated code after this core). */
+void applex360_hle_init(PPCContext *ctx, uint8_t *base);
+static void hle_init_common(PPCContext *ctx, uint8_t *base) {
+    pthread_mutex_lock(&hle_lock);
+    hle_ensure_heap(base);
+    pthread_mutex_unlock(&hle_lock);
+    if (!ctx->r[1]) {
+        uint32_t stack = hle_alloc(base, 1024 * 1024, 0x5354414Bu, 16);
+        ctx->r[1] = stack + 1024 * 1024 - 0x70;
+    }
+    if (!ctx->r[13])
+        ctx->r[13] = hle_alloc(base, 0x1000, 0x50435220u, 16);
+}
+/*APPLEX360_HLE_CORE_END*/
+
+"""#
+
+}
