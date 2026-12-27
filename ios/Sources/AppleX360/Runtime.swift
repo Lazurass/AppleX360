@@ -235,7 +235,7 @@ enum GuestRuntime {
             let name = "lifted-\(index).c"
             sources.append(name)
             let lo = index * perChunk
-            let hi = min(lo + perChunk, translated.functions)
+            let hi = min(lo + perChunk, translated.units)
             var size = 0
             if let attrs = try? fm.attributesOfItem(
                 atPath: docs.appendingPathComponent(name).path),
@@ -262,6 +262,10 @@ enum GuestRuntime {
             "topUnimplemented": translated.topUnimplemented.map {
                 ["mnemonic": $0.name, "count": $0.count]
             },
+            "entryPoints": translated.entryPoints,
+            "unresolvedInterior": translated.unresolvedInterior,
+            "unresolvedGap": translated.unresolvedGap,
+            "unresolvedOutside": translated.unresolvedOutside,
             "dispatchEntries": translated.functionAddresses.count,
             "unresolvedStubs": translated.unresolvedTargets.count,
             "unresolvedExamples": translated.unresolvedTargets.prefix(50)

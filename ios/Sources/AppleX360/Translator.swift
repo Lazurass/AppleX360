@@ -5,8 +5,9 @@ import Foundation
 /// Swift mirror of x360/lift.py: literal instruction-by-instruction
 /// translation, one C function per guest function, big-endian
 /// volatile loads/stores, vr[128] VMX128 register file (op4 AltiVec
-/// subset + Xenon op4 load/store, op5/op6 basics). Anything outside
-/// the subset (vpkd3d128, lvlx/lvrx, reservation, ...) emits
+/// subset + Xenon op4 load/store, op5/op6 basics, partial vector
+/// load/store, vcmpbfp128, vupkd3d128 half types). Anything outside
+/// the subset (vpkd3d128, other vupkd3d128 types, ...) emits
 /// PPC_UNIMPLEMENTED, which prints and aborts at runtime — never a
 /// silent miscompile. Output is chunked: lifted.h (preamble +
 /// prototypes) + lifted-N.c, 5,000 functions each. This writes C
@@ -32,6 +33,21 @@ enum Translator {
         let unresolvedTargets: [UInt32]
         /// Most frequent unimplemented mnemonics, descending.
         let topUnimplemented: [NameCount]
+        /// Extra entry points lifted from branch targets with no
+        /// .pdata start (leaf functions / interior fragment labels):
+        /// tail from target to containing-function end (interior) or
+        /// to next defined start / code-section end (gap), capped.
+        /// These get real definitions + dispatch rows, not stubs.
+        let entryPoints: Int
+        /// Remaining unresolved breakdown (after entry points):
+        /// interior/gap targets whose tail exceeded the cap, and
+        /// targets outside code sections (kernel imports / bogus).
+        let unresolvedInterior: Int
+        let unresolvedGap: Int
+        let unresolvedOutside: Int
+        /// Total lifted units (functions + entryPoints); chunks and
+        /// the manifest count these.
+        var units: Int { functions + entryPoints }
         var coveragePercent: Int {
             instructions > 0
                 ? (instructions - unimplemented) * 100 / instructions : 0
@@ -78,6 +94,9 @@ enum Translator {
         uint32_t xer;  /* SO=bit31, OV=bit30, CA=bit29 */
         uint32_t fpscr;
         uint32_t vscr;
+        uint32_t res_addr; /* lwarx/stwcx. reservation (1-thread) */
+        uint64_t res_val;
+        int res_valid;
     } PPCContext;
 
     /* Runtime hook: dispatch an indirect/virtual call by guest address. */
@@ -116,6 +135,34 @@ enum Translator {
     }
     static inline void PPC_STORE64(uint8_t *base, uint32_t ea, uint64_t v) {
         *(volatile uint64_t *)(base + ea) = __builtin_bswap64(v);
+    }
+    /* Byte-reversed (little-endian) accesses: lhbrx/lwbrx/ldbrx. */
+    static inline uint64_t PPC_LOAD64R(uint8_t *base, uint32_t ea) {
+        return *(volatile uint64_t *)(base + ea);
+    }
+    static inline void PPC_STORE64R(uint8_t *base, uint32_t ea, uint64_t v) {
+        *(volatile uint64_t *)(base + ea) = v;
+    }
+    static inline uint32_t PPC_LOAD32R(uint8_t *base, uint32_t ea) {
+        return *(volatile uint32_t *)(base + ea);
+    }
+    static inline void PPC_STORE32R(uint8_t *base, uint32_t ea, uint32_t v) {
+        *(volatile uint32_t *)(base + ea) = v;
+    }
+    static inline uint16_t PPC_LOAD16R(uint8_t *base, uint32_t ea) {
+        return *(volatile uint16_t *)(base + ea);
+    }
+    static inline void PPC_STORE16R(uint8_t *base, uint32_t ea, uint16_t v) {
+        *(volatile uint16_t *)(base + ea) = v;
+    }
+    /* Xenos half float (vupkd3d128 FLOAT16): exponent 31 is a
+     * normal exponent (no inf/NaN); denormals flush to zero. */
+    static inline float PPC_HALF_TO_FLOAT(uint16_t h) {
+        uint32_t mantissa = h & 0x3FFu, exponent = (h >> 10) & 0x1Fu;
+        if (!exponent) { mantissa = 0; exponent = (uint32_t)-112; }
+        uint32_t bits = ((uint32_t)(h & 0x8000u) << 16)
+            | ((exponent + 112u) << 23) | (mantissa << 13);
+        float f; memcpy(&f, &bits, 4); return f;
     }
     static inline double PPC_F64_FROM_BITS(uint64_t v) {
         double d; memcpy(&d, &v, 8); return d;
@@ -245,6 +292,112 @@ enum Translator {
             }
         }
 
+        // Entry points for branch targets with no .pdata start.
+        // .pdata only covers functions with unwind info, so leaf
+        // functions and interior fragment labels show up here in
+        // bulk (84,520 stubs on Deadpool) — they are not kernel
+        // imports. Lift each as a real entry: tail to the containing
+        // function's end (interior) or to the next defined start /
+        // code-section end (gap), capped at 2,048 instructions so a
+        // bogus target cannot duplicate megabytes. Tails can branch
+        // to further undiscovered targets (leaf bodies were never
+        // decoded), so this is a worklist. Only targets outside
+        // code, unaligned, or over the cap stay loud stubs.
+        // instructions/unimplemented above count .pdata functions
+        // only; entry tails are not double-counted.
+        let imageBase = UInt64(UInt32(truncatingIfNeeded: info.imageBase))
+        let codeRanges: [(start: UInt64, end: UInt64, raw: Int)] =
+            info.sections.filter { $0.isCode }.map {
+                let start = imageBase + UInt64($0.virtualAddress)
+                return (start, start + UInt64($0.rawSize),
+                        Int($0.rawPointer))
+            }
+        var entries: [Lifter.Function] = []
+        var entrySet: Set<UInt32> = []
+        var stubSet: Set<UInt32> = []
+        var unresolvedInterior = 0
+        var unresolvedGap = 0
+        var unresolvedOutside = 0
+        var queue = unresolved.sorted()
+        var queued = Set(queue)
+        var queueIndex = 0
+        while queueIndex < queue.count {
+            let target = queue[queueIndex]
+            queueIndex += 1
+            if defined.contains(target) || entrySet.contains(target) {
+                continue
+            }
+            // First function ending after target (functions sorted,
+            // non-overlapping): containing or next defined start.
+            var lo = 0
+            var hi = functions.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if functions[mid].end <= UInt64(target) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            var entry: Lifter.Function? = nil
+            var category = 2 // 0 interior, 1 gap, 2 outside
+            if target % 4 == 0, lo < functions.count,
+               functions[lo].address < target {
+                let containing = functions[lo]
+                category = 0
+                let size = Int(containing.end - UInt64(target))
+                if size <= 8192 {
+                    entry = Lifter.Function(
+                        address: target, size: size,
+                        fileOffset: containing.fileOffset
+                            + Int(target - containing.address))
+                }
+            } else if target % 4 == 0 {
+                for range in codeRanges
+                where UInt64(target) >= range.start
+                    && UInt64(target) < range.end {
+                    category = 1
+                    var tailEnd = range.end
+                    if lo < functions.count {
+                        tailEnd = min(tailEnd,
+                                      UInt64(functions[lo].address))
+                    }
+                    let size = Int(tailEnd - UInt64(target))
+                    let fileOffset = range.raw
+                        + Int(UInt64(target) - range.start)
+                    if size > 0, size <= 8192,
+                       fileOffset + size <= data.count {
+                        entry = Lifter.Function(address: target,
+                                                size: size,
+                                                fileOffset: fileOffset)
+                    }
+                    break
+                }
+            }
+            guard let entry, entries.count < 200_000 else {
+                stubSet.insert(target)
+                if category == 0 { unresolvedInterior += 1 }
+                else if category == 1 { unresolvedGap += 1 }
+                else { unresolvedOutside += 1 }
+                continue
+            }
+            entries.append(entry)
+            entrySet.insert(target)
+            prototypes.insert(target)
+            let entryEnd = entry.address &+ UInt32(entry.size)
+            for ins in decodeFunction(entry) {
+                guard let next = ins.target else { continue }
+                prototypes.insert(next)
+                let inside = next >= entry.address && next < entryEnd
+                if !inside, !defined.contains(next),
+                   !entrySet.contains(next), !queued.contains(next) {
+                    queue.append(next)
+                    queued.insert(next)
+                }
+            }
+        }
+        let units = functions + entries
+
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else { return nil }
         // Chunked output: lifted.h + lifted-N.c (5,000 funcs each) so
@@ -257,7 +410,7 @@ enum Translator {
             }
         }
         let perChunk = 5000
-        let chunks = (functions.count + perChunk - 1) / perChunk
+        let chunks = (units.count + perChunk - 1) / perChunk
         var bytes = 0
         // lifted.h: preamble + all prototypes, included by each chunk.
         let headerURL = docs.appendingPathComponent("lifted.h")
@@ -285,7 +438,7 @@ enum Translator {
 
         for chunkIndex in 0..<chunks {
             let lo = chunkIndex * perChunk
-            let hi = min(lo + perChunk, functions.count)
+            let hi = min(lo + perChunk, units.count)
             let outURL = docs.appendingPathComponent("lifted-\(chunkIndex).c")
             fm.createFile(atPath: outURL.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: outURL) else {
@@ -310,11 +463,11 @@ enum Translator {
                 }
             }
             for index in lo..<hi {
-                let function = functions[index]
+                let function = units[index]
                 append(liftFunction(address: function.address,
                                     list: decodeFunction(function)))
-                if (index + 1) % 5000 == 0 || index + 1 == functions.count {
-                    progress?(index + 1, functions.count,
+                if (index + 1) % 5000 == 0 || index + 1 == units.count {
+                    progress?(index + 1, units.count,
                               "writing lifted-\(chunkIndex).c")
                 }
             }
@@ -334,9 +487,13 @@ enum Translator {
                       unimplemented: unimplemented, bytes: bytes,
                       chunks: chunks,
                       path: docs.appendingPathComponent("lifted-0.c").path,
-                      functionAddresses: functions.map { $0.address },
-                      unresolvedTargets: unresolved.sorted(),
-                      topUnimplemented: topUnimplemented)
+                      functionAddresses: units.map { $0.address }.sorted(),
+                      unresolvedTargets: stubSet.sorted(),
+                      topUnimplemented: topUnimplemented,
+                      entryPoints: entries.count,
+                      unresolvedInterior: unresolvedInterior,
+                      unresolvedGap: unresolvedGap,
+                      unresolvedOutside: unresolvedOutside)
     }
 
     private static func hex(_ value: UInt32) -> String {
@@ -558,7 +715,34 @@ enum Translator {
             if xo == 150 {
                 return Ins(text: "isync", c: "/* isync: host barrier nop */")
             }
-            return unimpl("op19")
+            let crOps = [257: "crand", 129: "crandc", 289: "creqv",
+                         225: "crnand", 33: "crnor", 449: "cror",
+                         417: "crorc", 193: "crxor"]
+            if let name = crOps[xo] {
+                let bt = bo
+                let a = "((ctx->cr >> \(31 - bi)) & 1u)"
+                let b = "((ctx->cr >> \(31 - rb)) & 1u)"
+                let expr = ["crand": "\(a) & \(b)",
+                            "crandc": "\(a) & ~\(b)",
+                            "creqv": "~(\(a) ^ \(b))",
+                            "crnand": "~(\(a) & \(b))",
+                            "crnor": "~(\(a) | \(b))",
+                            "cror": "\(a) | \(b)",
+                            "crorc": "\(a) | ~\(b)",
+                            "crxor": "\(a) ^ \(b)"][name] ?? "0"
+                return Ins(text: "\(name) \(bt), \(bi), \(rb)",
+                           c: "ctx->cr = (ctx->cr & ~(1u << \(31 - bt))) | "
+                               + "((\(expr)) & 1u) << \(31 - bt);")
+            }
+            if xo == 0 { // mcrf
+                let bf = Int((word >> 23) & 7)
+                let bfa = Int((word >> 18) & 7)
+                return Ins(text: "mcrf cr\(bf), cr\(bfa)",
+                           c: "ctx->cr = (ctx->cr & ~(0xFu << \(28 - bf * 4))) | "
+                               + "(((ctx->cr >> \(28 - bfa * 4)) & 0xFu) << "
+                               + "\(28 - bf * 4));")
+            }
+            return unimpl("op19-xo\(xo)")
         case 20, 21, 23: // rlwimi / rlwinm / rlwnm
             let sh = rb
             let mb = Int((word >> 6) & 31)
@@ -604,9 +788,89 @@ enum Translator {
                              rt: rt, ra: ra, rb: rb)
         case 31:
             return decodeOp31(word: word, pc: pc, rt: rt, ra: ra, rb: rb)
+        case 30: // rldicl/rldicr/rldic/rldimi + rldcl/rldcr
+            return decodeRld(word: word, pc: pc, rt: rt, ra: ra, rb: rb)
+        case 17:
+            return unimpl("sc")
+        case 3:
+            return unimpl("twi")
+        case 2:
+            return unimpl("tdi")
+        case 46:
+            return unimpl("lmw")
+        case 47:
+            return unimpl("stmw")
         default:
-            return unimpl()
+            // Never a bare "unimplemented": name by primary opcode
+            // so the top-unimplemented log is actionable.
+            return unimpl("op\(op)")
         }
+    }
+
+    private static func decodeRld(word: UInt32, pc: UInt32,
+                                  rt: Int, ra: Int, rb: Int) -> Ins {
+        let rc = word & 1 != 0
+        let xoMd = Int((word >> 3) & 7)
+        let xoMds = Int((word >> 2) & 0xF)
+        var name: String
+        var text: String
+        var c: String
+        if xoMd <= 3 && xoMds != 8 && xoMds != 9 {
+            let sh = rb | (Int((word >> 1) & 1) << 5)
+            let mb = Int((word >> 6) & 31) | (Int((word >> 2) & 1) << 5)
+            var mask: UInt64
+            switch xoMd {
+            case 0:
+                name = "rldicl"
+                mask = mb == 0 ? ~0 : (UInt64(1) << UInt64(64 - mb)) - 1
+            case 1:
+                name = "rldicr"
+                mask = mb >= 63 ? ~0
+                    : ((UInt64(1) << UInt64(mb + 1)) - 1) << UInt64(63 - mb)
+            case 2:
+                name = "rldic"
+                let me = 63 - sh
+                mask = me < mb ? 0 : me - mb + 1 >= 64 ? ~0
+                    : ((UInt64(1) << UInt64(me - mb + 1)) - 1)
+                        << UInt64(63 - me)
+            default:
+                name = "rldimi"
+                let me = 63 - sh
+                mask = me < mb ? 0 : me - mb + 1 >= 64 ? ~0
+                    : ((UInt64(1) << UInt64(me - mb + 1)) - 1)
+                        << UInt64(63 - me)
+            }
+            let rot = sh == 0 ? "ctx->r[\(rt)]"
+                : "((ctx->r[\(rt)] << \(sh)) | "
+                    + "(ctx->r[\(rt)] >> \(64 - sh)))"
+            let maskHex = String(format: "%016llx", mask)
+            c = name == "rldimi"
+                ? "ctx->r[\(ra)] = (ctx->r[\(ra)] & ~0x\(maskHex)ull) | "
+                    + "(\(rot) & 0x\(maskHex)ull);"
+                : "ctx->r[\(ra)] = \(rot) & 0x\(maskHex)ull;"
+            text = "\(name) r\(ra), r\(rt), \(sh), \(mb)"
+        } else if xoMds == 8 || xoMds == 9 {
+            let mb = Int((word >> 6) & 31) | (Int((word >> 1) & 1) << 5)
+            name = xoMds == 8 ? "rldcl" : "rldcr"
+            let mask: UInt64 = xoMds == 8
+                ? (mb == 0 ? ~0 : (UInt64(1) << UInt64(64 - mb)) - 1)
+                : (mb >= 63 ? ~0
+                    : ((UInt64(1) << UInt64(mb + 1)) - 1) << UInt64(63 - mb))
+            let maskHex = String(format: "%016llx", mask)
+            let rot = "((ctx->r[\(rt)] << (ctx->r[\(rb)] & 63)) | "
+                + "(ctx->r[\(rt)] >> ((64 - (ctx->r[\(rb)] & 63)) & 63)))"
+            c = "ctx->r[\(ra)] = \(rot) & 0x\(maskHex)ull;"
+            text = "\(name) r\(ra), r\(rt), r\(rb), \(mb)"
+        } else {
+            return Ins(text: "rld .word 0x\(hex(word))",
+                       c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, 0x\(hex(word))u);",
+                       implemented: false)
+        }
+        if rc {
+            c += " PPC_CMP_S(ctx, 0, (int64_t)ctx->r[\(ra)], 0);"
+            text = name + "." + text.dropFirst(name.count)
+        }
+        return Ins(text: text, c: c)
     }
 
     private static func decodeLoadStore(op: Int, rt: Int, ra: Int,
@@ -630,7 +894,7 @@ enum Translator {
             45: ("sthu", 2, false, true, false),
         ]
         guard let (name, size, isLoad, update, sext) = table[op] else {
-            return Ins(text: ".word 0x\(hex(word))",
+            return Ins(text: "op\(op) .word 0x\(hex(word))",
                        c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, 0x\(hex(word))u);",
                        implemented: false)
         }
@@ -894,6 +1158,11 @@ enum Translator {
             return Ins(text: "\(name) vr\(rt), r\(ra), r\(rb)", c: c)
         case 339, 467: // mfspr / mtspr (lr/ctr/xer only)
             let spr = (rb << 5) | ra
+            if spr == 256 { // VRSAVE: no hardware effect
+                return Ins(text: "\(xo == 339 ? "mfspr" : "mtspr") r\(rt), vrsave",
+                           c: xo == 339 ? "ctx->r[\(rt)] = 0;"
+                                        : "/* vrsave nop */")
+            }
             let sprNames = [8: "lr", 9: "ctr", 1: "xer"]
             guard let sprName = sprNames[spr] else {
                 return unimpl(xo == 339 ? "mfspr" : "mtspr")
@@ -916,8 +1185,151 @@ enum Translator {
             return Ins(text: "mtcrf \(fxm), r\(rt)",
                        c: "ctx->cr = (ctx->cr & ~0x\(maskHex)u) | "
                            + "((uint32_t)ctx->r[\(rt)] & 0x\(maskHex)u);")
+        case 233, 745, 73, 585, 9, 521, 489, 1001, 457, 969:
+            // mulld / mulhd / mulhdu / divd / divdu (+ OE variants;
+            // XER OV/SO not modelled, same as lift.py)
+            let base = xo >= 512 ? xo - 512 : xo
+            let names = [233: "mulld", 73: "mulhd", 9: "mulhdu",
+                         489: "divd", 457: "divdu"]
+            let exprs = [
+                233: "ctx->r[\(ra)] * ctx->r[\(rb)]",
+                73: "(uint64_t)((( __int128)(int64_t)ctx->r[\(ra)] * "
+                    + "(__int128)(int64_t)ctx->r[\(rb)]) >> 64)",
+                9: "(uint64_t)(((unsigned __int128)ctx->r[\(ra)] * "
+                    + "(unsigned __int128)ctx->r[\(rb)]) >> 64)",
+                489: "ctx->r[\(rb)] == 0 ? 0 : (uint64_t)"
+                    + "((int64_t)ctx->r[\(ra)] / (int64_t)ctx->r[\(rb)])",
+                457: "ctx->r[\(rb)] == 0 ? 0 : "
+                    + "ctx->r[\(ra)] / ctx->r[\(rb)]",
+            ]
+            return Ins(text: "\(names[base] ?? "?") r\(rt), r\(ra), r\(rb)",
+                       c: record("ctx->r[\(rt)] = \(exprs[base] ?? "0");", rt))
+        case 27, 539, 794: // sld / srd / srad
+            let name = xo == 27 ? "sld" : xo == 539 ? "srd" : "srad"
+            let c = xo == 27
+                ? "ctx->r[\(ra)] = (ctx->r[\(rb)] & 127) >= 64 ? 0 : "
+                    + "ctx->r[\(rt)] << (ctx->r[\(rb)] & 63);"
+                : xo == 539
+                    ? "ctx->r[\(ra)] = (ctx->r[\(rb)] & 127) >= 64 ? 0 : "
+                        + "ctx->r[\(rt)] >> (ctx->r[\(rb)] & 63);"
+                    : "ctx->r[\(ra)] = (uint64_t)((int64_t)ctx->r[\(rt)] >> "
+                        + "((ctx->r[\(rb)] & 127) >= 64 ? 63 : "
+                        + "(ctx->r[\(rb)] & 63)));"
+            return Ins(text: "\(name) r\(ra), r\(rt), r\(rb)",
+                       c: record(c, ra))
+        case 826: // sradi (sh bit5 is instruction bit30)
+            let sh = rb | (Int(word & 2) << 4)
+            return Ins(text: "sradi r\(ra), r\(rt), \(sh)",
+                       c: record("ctx->r[\(ra)] = (uint64_t)"
+                           + "((int64_t)ctx->r[\(rt)] >> \(sh));", ra))
+        case 986: // extsw
+            return Ins(text: "extsw r\(ra), r\(rt)",
+                       c: record("ctx->r[\(ra)] = (uint64_t)(int64_t)"
+                           + "(int32_t)ctx->r[\(rt)];", ra))
+        case 58: // cntlzd
+            return Ins(text: "cntlzd r\(ra), r\(rt)",
+                       c: record("ctx->r[\(ra)] = ctx->r[\(rt)] ? "
+                           + "__builtin_clzll(ctx->r[\(rt)]) : 64;", ra))
+        case 55, 119, 183, 247, 311, 439, 375:
+            // indexed update lwzux/lbzux/stwux/stbux/lhzux/sthux/lhaux
+            let names = [55: "lwzux", 119: "lbzux", 183: "stwux",
+                         247: "stbux", 311: "lhzux", 439: "sthux",
+                         375: "lhaux"]
+            let name = names[xo] ?? "?"
+            if ra == 0 { return unimpl(name) }
+            let size = (xo == 55 || xo == 183) ? 4
+                : (xo == 119 || xo == 247) ? 1 : 2
+            var c: String
+            if name.hasPrefix("l") {
+                let load = size == 4 ? "PPC_LOAD32"
+                    : size == 2 ? "PPC_LOAD16" : "PPC_LOAD8"
+                var expr = "\(load)(base, ea)"
+                if xo == 375 {
+                    expr = "(uint64_t)(int64_t)(int16_t)\(expr)"
+                }
+                c = "ctx->r[\(rt)] = \(expr);"
+            } else {
+                let store = size == 4 ? "PPC_STORE32"
+                    : size == 2 ? "PPC_STORE16" : "PPC_STORE8"
+                let cast = size == 4 ? "(uint32_t)"
+                    : size == 2 ? "(uint16_t)" : "(uint8_t)"
+                c = "\(store)(base, ea, \(cast)ctx->r[\(rt)]);"
+            }
+            return Ins(text: "\(name) r\(rt), r\(ra), r\(rb)",
+                       c: "{ uint32_t ea = \(eaIndexed(ra, rb)); \(c) "
+                           + "ctx->r[\(ra)] = ea; }")
+        case 790, 534, 532, 918, 662, 660:
+            // byte-reversed lhbrx/lwbrx/ldbrx/sthbrx/stwbrx/stdbrx
+            let names = [790: "lhbrx", 534: "lwbrx", 532: "ldbrx",
+                         918: "sthbrx", 662: "stwbrx", 660: "stdbrx"]
+            let name = names[xo] ?? "?"
+            let address = eaIndexed(ra, rb)
+            var c: String
+            if name.hasPrefix("l") {
+                let load = xo == 790 ? "PPC_LOAD16R"
+                    : xo == 534 ? "PPC_LOAD32R" : "PPC_LOAD64R"
+                c = "ctx->r[\(rt)] = \(load)(base, \(address));"
+            } else {
+                let store = xo == 918 ? "PPC_STORE16R"
+                    : xo == 662 ? "PPC_STORE32R" : "PPC_STORE64R"
+                let cast = xo == 918 ? "(uint16_t)"
+                    : xo == 662 ? "(uint32_t)" : ""
+                c = "\(store)(base, \(address), \(cast)ctx->r[\(rt)]);"
+            }
+            return Ins(text: "\(name) r\(rt), r\(ra), r\(rb)", c: c)
+        case 20, 84, 52, 116: // lwarx/ldarx/lbarx/lharx
+            let names = [20: "lwarx", 84: "ldarx", 52: "lbarx",
+                         116: "lharx"]
+            let load = xo == 20 ? "PPC_LOAD32" : xo == 84 ? "PPC_LOAD64"
+                : xo == 52 ? "PPC_LOAD8" : "PPC_LOAD16"
+            return Ins(text: "\(names[xo] ?? "?") r\(rt), r\(ra), r\(rb)",
+                       c: "{ uint32_t ea = \(eaIndexed(ra, rb)); "
+                           + "ctx->r[\(rt)] = \(load)(base, ea); "
+                           + "ctx->res_addr = ea; "
+                           + "ctx->res_val = ctx->r[\(rt)]; "
+                           + "ctx->res_valid = 1; }")
+        case 150, 182, 228, 364: // stwcx./stdcx./stbcx./sthcx.
+            let names = [150: "stwcx.", 182: "stdcx.", 228: "stbcx.",
+                         364: "sthcx."]
+            let store = xo == 150 ? "PPC_STORE32"
+                : xo == 182 ? "PPC_STORE64"
+                : xo == 228 ? "PPC_STORE8" : "PPC_STORE16"
+            let cast = xo == 150 ? "(uint32_t)" : xo == 182 ? ""
+                : xo == 228 ? "(uint8_t)" : "(uint16_t)"
+            return Ins(text: "\(names[xo] ?? "?") r\(rt), r\(ra), r\(rb)",
+                       c: "{ uint32_t ea = \(eaIndexed(ra, rb)); "
+                           + "int ok = ctx->res_valid && "
+                           + "ctx->res_addr == ea; "
+                           + "if (ok) \(store)(base, ea, "
+                           + "\(cast)ctx->r[\(rt)]); "
+                           + "ctx->res_valid = 0; "
+                           + "PPC_SET_CR(ctx, 0, 0, 0); "
+                           + "ctx->cr = (ctx->cr & ~(2u << 28)) | "
+                           + "(ok ? (2u << 28) : 0); }")
+        case 598, 854, 86, 54, 278, 246, 1014, 982, 470:
+            // sync/eieio/cache ops: host-coherent nops, dcbz zeroes
+            let names = [598: "sync", 854: "eieio", 86: "dcbf",
+                         54: "dcbst", 278: "dcbt", 246: "dcbtst",
+                         1014: "dcbz", 982: "icbi", 470: "dcbi"]
+            let name = names[xo] ?? "?"
+            if xo == 1014 {
+                return Ins(text: "dcbz r\(ra), r\(rb)",
+                           c: "memset(base + ((\(eaIndexed(ra, rb))) "
+                               + "& ~31u), 0, 32);")
+            }
+            return Ins(text: "\(name) r\(ra), r\(rb)",
+                       c: "/* \(name): host-coherent nop */")
+        case 83, 4, 533, 661, 597, 725:
+            let names = [83: "mfmsr", 4: "tw", 533: "lswx",
+                         661: "stswx", 597: "lswi", 725: "stswi"]
+            return unimpl(names[xo] ?? "op31-xo\(xo)")
         default:
-            return unimpl()
+            // Name by extended opcode, never bare "unimplemented".
+            let known = [50: "rfi", 146: "mtmsr", 306: "tlbie",
+                         370: "tlbia", 434: "slbie", 512: "mcrxr",
+                         310: "eciwx", 438: "ecowx", 210: "mtsrin",
+                         242: "mfsrin", 178: "mtsr", 114: "mfsr"]
+            return unimpl(known[xo] ?? "op31-xo\(xo)")
         }
     }
 
@@ -1074,7 +1486,7 @@ enum Translator {
         let aForm = [18: "fdiv", 20: "fsub", 21: "fadd", 22: "fsqrt",
                      23: "fsel", 24: "fre", 25: "fmul", 26: "frsqrte",
                      28: "fmsub", 29: "fmadd", 30: "fnmsub", 31: "fnmadd"]
-        guard let base = aForm[xoA] else { return unimpl("fp") }
+        guard let base = aForm[xoA] else { return unimpl("fp\(op)-xo\(xoA)") }
         let name = op == 59 ? base + "s" : base
         var expr: String
         var text: String
@@ -1188,7 +1600,12 @@ enum Translator {
                          0x38: "stvxl128", 0x30: "stvewx128",
                          0x50: "stvlx128", 0x54: "stvrx128",
                          0x70: "stvlxl128", 0x74: "stvrxl128"]
-            guard let name = names[xo] else { return unimpl("vmx128-ldst") }
+            // Unknown xo here is usually a standard AltiVec VA form
+            // whose low bits are 11 (vperm=43, vnmsubfp=47, ...):
+            // fall through to the AltiVec decoder below instead of
+            // misnaming it vmx128-ldst (3,147 on Deadpool). Genuine
+            // unknown ldst forms land in the AltiVec fallback name.
+            if let name = names[xo] {
             let address = eaIndexed(ra, rb)
             let text = "\(name) vr\(vd128), r\(ra), r\(rb)"
             switch name {
@@ -1215,8 +1632,41 @@ enum Translator {
                            c: "{ uint32_t ea = \(address); "
                                + "PPC_STORE32(base, ea & ~3u, "
                                + "ctx->vr[\(vd128)].w[(ea >> 2) & 3]); }")
-            default: // lvlx/lvrx partial: not modelled
-                return unimpl(name)
+            default:
+                // Partial vector load/store (lvlx/lvrx/stvlx/stvrx
+                // + LRU forms). sh = EA & 15. Left: bytes EA..block
+                // end <-> leftmost register bytes, rest zero on
+                // load. Right: bytes block start..EA-1 <-> rightmost
+                // register bytes, rest zero on load. Stores touch
+                // only those bytes (unaligned head/tail memcpy).
+                let left = name.hasPrefix("lvlx")
+                    || name.hasPrefix("stvlx")
+                let isLoad = name.hasPrefix("lv")
+                var c: String
+                if isLoad && left {
+                    c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                        + "int i; for (i = 0; i < 16; i++) "
+                        + "ctx->vr[\(vd128)].b[i] = i < 16 - sh "
+                        + "? PPC_LOAD8(base, ea + i) : 0; }"
+                } else if isLoad {
+                    c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                        + "int i; for (i = 0; i < 16; i++) "
+                        + "ctx->vr[\(vd128)].b[i] = i >= 16 - sh "
+                        + "? PPC_LOAD8(base, (ea & ~15u) + i - (16 - sh)) "
+                        + ": 0; }"
+                } else if left {
+                    c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                        + "int i; for (i = 0; i < 16 - sh; i++) "
+                        + "PPC_STORE8(base, ea + i, "
+                        + "ctx->vr[\(vd128)].b[i]); }"
+                } else {
+                    c = "{ uint32_t ea = \(address); int sh = ea & 15; "
+                        + "int i; for (i = 16 - sh; i < 16; i++) "
+                        + "PPC_STORE8(base, (ea & ~15u) + i - (16 - sh), "
+                        + "ctx->vr[\(vd128)].b[i]); }"
+                }
+                return Ins(text: text, c: c)
+            }
             }
         }
         if op == 5 || op == 6 {
@@ -1365,6 +1815,25 @@ enum Translator {
         }
         // VC compares (Rc bit 10 masked).
         let vcXo = xo & ~0x400
+        if vcXo == 966 { // vcmpbfp: bounds compare vs +/-VB
+            var name = "vcmpbfp"
+            let lane = "float a = ctx->vr[\(va)].f[i]; "
+                + "float b = ctx->vr[\(vb)].f[i]; "
+                + "uint32_t m = (a != a || b != b) ? 0xC0000000u "
+                + ": (a < -b ? 0x80000000u : 0u) "
+                + "| (a > b ? 0x40000000u : 0u); "
+                + "ctx->vr[\(vd)].w[i] = m;"
+            var c = "{ int i; for (i = 0; i < 4; i++) { " + lane + " } }"
+            if xo & 0x400 != 0 {
+                name += "."
+                c = "{ int i, allin = 1; "
+                    + "for (i = 0; i < 4; i++) { " + lane
+                    + " if (m) allin = 0; } "
+                    + "ctx->cr = (ctx->cr & ~(0xFu << 4)) | "
+                    + "(allin ? (2u << 4) : 0u); }"
+            }
+            return Ins(text: text3(name), c: c)
+        }
         let cmpNames = [198: "vcmpeqfp", 454: "vcmpgefp",
                         710: "vcmpgtfp", 134: "vcmpequw",
                         646: "vcmpgtuw", 902: "vcmpgtsw"]
@@ -1446,7 +1915,7 @@ enum Translator {
                      206: "vpkuwus", 270: "vpkshus", 334: "vpkswus",
                      398: "vpkshss", 462: "vpkswss", 524: "vspltb",
                      588: "vsplth", 1540: "mfvscr", 1604: "mtvscr"]
-        return unimpl(known[xo] ?? "vmx")
+        return unimpl(known[xo] ?? "vmx-xo\(xo)")
     }
 
     private static func decodeVmx128(word: UInt32, pc: UInt32, op: Int,
@@ -1469,7 +1938,7 @@ enum Translator {
                          14: "vslo128"]
             // vrlw128 shares code1 in public docs; prefer vsubfp128
             // (same choice as lift.py).
-            guard var name = names[code4] else { return unimpl("vmx128") }
+            guard var name = names[code4] else { return unimpl("vmx128-op5-code\(code4)") }
             let text = "\(name) vr\(vd), vr\(va), vr\(vb)"
             let fa = "ctx->vr[\(va)].f[i]"
             let fb = "ctx->vr[\(vb)].f[i]"
@@ -1543,7 +2012,7 @@ enum Translator {
                         10: "vpkswss128", 11: "vpkswus128",
                         12: "vpkuhum128", 13: "vpkuhus128",
                         14: "vpkuwum128", 15: "vpkuwus128"]
-            guard let name = pack[code4] else { return unimpl("vmx128") }
+            guard let name = pack[code4] else { return unimpl("vmx128-op5-pack\(code4)") }
             return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
                        c: packC(name, vd, va, vb))
         }
@@ -1588,7 +2057,32 @@ enum Translator {
                     0x77: "vspltisw128", 0x73: "vspltw128",
                     0x7F: "vupkd3d128"]
         if let name = conv[code7] {
-            if name == "vupkd3d128" { return unimpl(name) }
+            if name == "vupkd3d128" {
+                // Type is the UIMM field. Half types implemented
+                // (Xenos halves via PPC_HALF_TO_FLOAT): 3 =
+                // FLOAT16_2 (halfwords 6,7 -> words 0,1; z=0, w=1),
+                // 5 = FLOAT16_4 (halfwords 4..7 -> words 0..3).
+                // Other types stay loud, named by type so the log
+                // says which format Deadpool actually uses.
+                if imm5 == 3 {
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 3",
+                               c: "{ PPCVec t = ctx->vr[\(vb)]; "
+                                   + "ctx->vr[\(vd)].f[0] = "
+                                   + "PPC_HALF_TO_FLOAT(t.h[6]); "
+                                   + "ctx->vr[\(vd)].f[1] = "
+                                   + "PPC_HALF_TO_FLOAT(t.h[7]); "
+                                   + "ctx->vr[\(vd)].f[2] = 0.0f; "
+                                   + "ctx->vr[\(vd)].f[3] = 1.0f; }")
+                }
+                if imm5 == 5 {
+                    return Ins(text: "vupkd3d128 vr\(vd), vr\(vb), 5",
+                               c: "{ PPCVec t = ctx->vr[\(vb)]; int i; "
+                                   + "for (i = 0; i < 4; i++) "
+                                   + "ctx->vr[\(vd)].f[i] = "
+                                   + "PPC_HALF_TO_FLOAT(t.h[4 + i]); }")
+                }
+                return unimpl("vupkd3d128-type\(imm5)")
+            }
             if name == "vspltisw128" {
                 let simm = sign(UInt32(imm5), 5)
                 return Ins(text: "\(name) vr\(vd), \(simm)",
@@ -1624,7 +2118,29 @@ enum Translator {
                             2: "vcmpgtfp128", 3: "vcmpbfp128",
                             4: "vcmpequw128"]
             if var name = cmpNames[cmpCode] {
-                if name == "vcmpbfp128" { return unimpl(name) }
+                if name == "vcmpbfp128" {
+                    // Bounds compare vs +/-VB: below = 0x80000000,
+                    // above = 0x40000000, NaN = both, in = 0.
+                    let lane = "float a = ctx->vr[\(va)].f[i]; "
+                        + "float b = ctx->vr[\(vb)].f[i]; "
+                        + "uint32_t m = (a != a || b != b) "
+                        + "? 0xC0000000u "
+                        + ": (a < -b ? 0x80000000u : 0u) "
+                        + "| (a > b ? 0x40000000u : 0u); "
+                        + "ctx->vr[\(vd)].w[i] = m;"
+                    var c = "{ int i; for (i = 0; i < 4; i++) { "
+                        + lane + " } }"
+                    if (word >> 6) & 1 != 0 {
+                        name += "."
+                        c = "{ int i, allin = 1; "
+                            + "for (i = 0; i < 4; i++) { " + lane
+                            + " if (m) allin = 0; } "
+                            + "ctx->cr = (ctx->cr & ~(0xFu << 4)) | "
+                            + "(allin ? (2u << 4) : 0u); }"
+                    }
+                    return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
+                               c: c)
+                }
                 var cond: String
                 if name == "vcmpequw128" {
                     cond = "ctx->vr[\(va)].w[i] == ctx->vr[\(vb)].w[i]"
@@ -1669,7 +2185,7 @@ enum Translator {
                                + "ctx->vr[\(vb)].w[\(off)+i]; } "
                                + "ctx->vr[\(vd)] = t; }")
             }
-            return unimpl("vmx128")
+            return unimpl("vmx128-op6-code\(code7)")
         }
         // op6 marker=1: vpermwi128 / shifts / vsro128
         if (word >> 10) & 1 == 0 && (word >> 9) & 1 != 0
@@ -1698,6 +2214,6 @@ enum Translator {
             return Ins(text: "\(name) vr\(vd), vr\(va), vr\(vb)",
                        c: vecLoop("ctx->vr[\(vd)].w[i] = \(expr);"))
         }
-        return unimpl("vmx128")
+        return unimpl("vmx128-op6-shift\(code4)")
     }
 }
