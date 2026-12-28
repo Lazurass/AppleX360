@@ -8,10 +8,13 @@ turns coverage into evidence.
 
 ## 1. Export
 
-From the app Documents (Files → AppleX360): `lifted.h`,
-`lifted-*.c` (500 emission units/chunk, ~122 files / ~3 MB each at
-Deadpool scale), `runtime.c`, `hle.c`, `compile-manifest.json`.
-Never commit these: lifted C is the user's game code.
+BUILD writes one bundle: Files → AppleX360 →
+`<Title>-<Region>-compile-export/` with `lifted.h`, `lifted-*.c`
+(500 units/chunk, ~122 × ~3 MB at Deadpool scale), `runtime.c`,
+`hle.c`, `basefile.pe`, `default.xex`, both manifests (SHA-256
+per file), `Guest.entitlements`, `BUILD-README.md`. Copy the whole
+folder to Mac/CI. Never commit it: lifted C is the user's game
+code. Package with `tools/package_guest_ipa.sh` (docs/PACKAGE.md).
 
 ## 2. Compile
 

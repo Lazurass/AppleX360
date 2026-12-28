@@ -25,9 +25,13 @@ xcodebuild -project Guest.xcodeproj -scheme Guest \
   -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO build
 ```
 
-Package stage will copy this shell, drop in the compiled
-lifted/runtime/hle objects + game data, and zip `Payload/Guest.app`
-into an unsigned IPA. Signing stays external.
+Package stage (`tools/package_guest_ipa.sh`, docs/PACKAGE.md)
+copies this shell, links the compiled lifted/runtime/hle objects
+(`-all_load`), injects `GameData/basefile.pe` + BUILD-MANIFEST +
+entitlements, and zips `Payload/Guest.app` into an unsigned IPA.
+Signing stays external. "Boot guest" resolves `applex360_boot`
+via dlsym — absent in the bare template (honest STOP), present
+once packaged with objects; loud stubs abort by design.
 
 ## Entitlements (load-bearing)
 

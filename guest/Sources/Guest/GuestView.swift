@@ -9,6 +9,7 @@ struct GuestView: View {
     @State private var settings: GameSettings
     @State private var pad = PadState()
     @State private var showSettings = false
+    @State private var bootStatus = GuestBoot.status
     @State private var editingLayout = false
 
     init(titleID: String, gameTitle: String) {
@@ -24,8 +25,14 @@ struct GuestView: View {
                     .ignoresSafeArea()
                 VStack(spacing: 8) {
                     Text(gameTitle).font(.title2.bold()).foregroundStyle(.white)
-                    Text("Metal view clear-only — guest framebuffer not linked yet")
+                    Text(bootStatus)
                         .font(.footnote).foregroundStyle(.gray)
+                        .multilineTextAlignment(.center)
+                    Button("Boot guest") { bootStatus = GuestBoot.start() }
+                        .font(.footnote.bold())
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(Color.green.opacity(0.35), in: Capsule())
+                        .foregroundStyle(.white)
                     if let name = ControllerInput.connectedName {
                         Text("Controller: \(name)")
                             .font(.footnote).foregroundStyle(.green)

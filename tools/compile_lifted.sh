@@ -12,6 +12,9 @@
 # Usage:
 #   tools/compile_lifted.sh --dir EXPORT_DIR [--jobs N] [--opt 0|1|2]
 #                           [--link OUTPUT] [--weak-stubs] [--clean]
+#                           [--ios]  cross-compile arm64 iOS 17 objects
+#                           for the guest IPA (Mac only; --link then
+#                           archives libguest.a instead of linking)
 # Env: CC (default clang, else cc), ARCH (default: arm64 on Darwin,
 #      native elsewhere), CFLAGS_EXTRA.
 # Exit: 0 all compiled (and linked if asked), 1 compile/link failures,
@@ -24,6 +27,7 @@ OPT=1
 LINK=""
 WEAK=0
 CLEAN=0
+IOS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR=$2; shift 2 ;;
@@ -32,6 +36,7 @@ while [ $# -gt 0 ]; do
     --link) LINK=$2; shift 2 ;;
     --weak-stubs) WEAK=1; shift ;;
     --clean) CLEAN=1; shift ;;
+    --ios) IOS=1; shift ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -48,6 +53,11 @@ ARCH=${ARCH:-}
 if [ -z "$ARCH" ] && [ "$(uname -s)" = "Darwin" ]; then ARCH=arm64; fi
 ARCHFLAG=""
 [ -n "$ARCH" ] && ARCHFLAG="-arch $ARCH"
+if [ "$IOS" = 1 ]; then
+  [ "$(uname -s)" = "Darwin" ] || { echo "--ios needs a Mac (iphoneos SDK)" >&2; exit 2; }
+  SDK=$(xcrun --sdk iphoneos --show-sdk-path) || exit 2
+  ARCHFLAG="-target arm64-apple-ios17.0 -isysroot $SDK"
+fi
 if [ -z "$JOBS" ]; then
   JOBS=$( (command -v nproc >/dev/null && nproc) || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   # Cap default parallelism: each clang on a 3 MB chunk can take
@@ -67,6 +77,12 @@ echo "compile_lifted: $TOTAL sources, cc=$CC -O$OPT $ARCHFLAG jobs=$JOBS weak=$W
 
 mkdir -p obj logs
 [ "$CLEAN" = 1 ] && rm -f obj/*.o logs/*.log
+FLAGS_STAMP="cc=$CC arch=$ARCHFLAG opt=$OPT weak=$WEAK extra=${CFLAGS_EXTRA:-}"
+if [ -f obj/.flags ] && [ "$(cat obj/.flags)" != "$FLAGS_STAMP" ]; then
+  echo "compile flags changed — discarding stale objects"
+  rm -f obj/*.o
+fi
+printf '%s' "$FLAGS_STAMP" > obj/.flags
 
 DEFS=""
 [ "$WEAK" = 1 ] && DEFS="-DAPPLEX360_WEAK_STUBS=1"
@@ -113,6 +129,14 @@ if [ "$FAIL" -gt 0 ]; then
 fi
 [ "$XARGS_RC" -ne 0 ] && { echo "xargs rc=$XARGS_RC" >&2; exit 1; }
 
+if [ -n "$LINK" ] && [ "$IOS" = 1 ]; then
+  echo "archiving $LINK (iOS objects; guest app links the archive)"
+  rm -f "$LINK"
+  # shellcheck disable=SC2086
+  ar rcs "$LINK" obj/*.o || exit 1
+  echo "archived $LINK"
+  exit 0
+fi
 if [ -n "$LINK" ]; then
   echo "linking $LINK"
   # shellcheck disable=SC2086

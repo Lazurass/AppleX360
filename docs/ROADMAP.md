@@ -55,8 +55,17 @@ the real thing — no fake stages, no "games run" claims before they do.
    (`tests/test_instruction_reference.py`: rlwinm/addic./carry/
    cmp/VMX/bctr vs PPC values, compile-and-run). First real
    Deadpool compile/boot still pending export to Mac/CI —
-   coverage ≠ correctness until then. Unsigned guest IPA +
-   data folder out, sign externally, iOS 17+.
+   coverage ≠ correctness until then. Package stage 🚧: BUILD
+   writes a compile-export bundle (hardlinked chunks, SHA-256
+   per file, BUILD-README) to Files; `tools/package_guest_ipa.sh`
+   validates it, compiles `--ios`, builds the guest shell with
+   objects `-all_load`, injects GameData/basefile.pe +
+   BUILD-MANIFEST (playable:false) + entitlements, strips any
+   signature, zips + verifies the unsigned IPA (refuses in-repo
+   output). Guest shell resolves `applex360_boot` via dlsym
+   (absent = honest STOP). Python pipeline compile/package
+   complete only on object/.app evidence. Sign externally,
+   keep entitlements, iOS 17+. See docs/PACKAGE.md.
 
 First target profile gets picked only after stages 2–3 work on a real dump.
 

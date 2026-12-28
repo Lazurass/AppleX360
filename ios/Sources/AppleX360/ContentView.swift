@@ -651,8 +651,10 @@ struct ContentView: View {
                 await uiStage(2, "done")
                 await uiLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
                 await uiLog("[profile] furthest-stage=\(profile.furthestStage) hints=\(profile.hintsFile ?? "none")")
+                var titleIDHex = "00000000"
                 do {
                     let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
+                    titleIDHex = String(format: "%08X", info.titleID)
                     await uiLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
                     await uiLog("[decrypt] entry=0x\(String(info.entryPoint, radix: 16)) base=0x\(String(info.imageBase, radix: 16)) title=\(String(format: "%08X", info.titleID))")
                     await uiLog("[decrypt] encryption=\(info.encryption) compression=\(info.compression) image=\(info.imageSize) load=0x\(String(info.loadAddress, radix: 16)) pages=\(info.pageDescriptors)")
@@ -743,14 +745,26 @@ struct ContentView: View {
                                     await uiLog("[hle] hle.c generation failed")
                                 }
                             }
+                            var runtimeOK = false
                             if let runtime = GuestRuntime.generate(info: pe, translated: translated, hle: hle, weakStubs: weak) {
+                                runtimeOK = true
                                 await uiLog("[compile] runtime.c \(runtime.runtimeBytes) bytes: guest memory + crash diag + \(runtime.dispatchEntries) dispatch entries + \(runtime.unresolvedStubs) \(weak ? "weak" : "loud") kernel/missing stubs")
                                 await uiLog("[compile] manifest ready -> compile-manifest.json (\(runtime.manifestBytes) bytes, \(translated.chunks) chunks + runtime.c + hle.c)")
                             } else {
                                 await uiLog("[compile] runtime/manifest generation failed")
                             }
                             await uiStage(5, "stop")
-                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE + Xenos CP/Vd + shader capture/MSL skeleton real, raster/Metal framebuffer not built yet, no fake build.")
+                            if runtimeOK {
+                                await uiLog("[export] bundling compile export (hashing chunks)…")
+                                if let bundle = ExportBundle.generate(profile: profile, titleID: titleIDHex, translated: translated, hle: hle) {
+                                    await uiLog("[export] bundle ready -> Files/AppleX360/\(bundle.folderName) (\(bundle.files) files, \(bundle.bytes) bytes, SHA-256 per file)")
+                                    await uiLog("[export] Mac/CI: tools/package_guest_ipa.sh --export \(bundle.folderName) --out Guest-unsigned.ipa")
+                                } else {
+                                    await uiLog("[export] bundle failed: a source file is missing — no partial bundle")
+                                }
+                            }
+                            await uiStage(6, "stop")
+                            await uiLog("[package] STOP: no clang on iOS — guest IPA packaging runs on Mac/CI from the export bundle. HLE + Xenos CP/Vd + shader capture/MSL skeleton real, raster/Metal framebuffer not built yet, no fake build.")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                             await uiStage(4, "stop")

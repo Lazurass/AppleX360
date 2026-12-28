@@ -502,8 +502,8 @@ enum GuestRuntime {
                 "# bring-up only: add -DAPPLEX360_WEAK_STUBS=1 for "
                     + "log+return-0 stubs (never a release claim)",
                 "# parallel, resumable, failure-reporting (tools/compile_lifted.sh):",
-                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1",
-                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1 --link guest",
+                "tools/compile_lifted.sh --dir . --ios --jobs 8 --opt 1",
+                "tools/package_guest_ipa.sh --export . --out Guest-unsigned.ipa",
             ],
         ]
         guard let manifestData = try? JSONSerialization.data(

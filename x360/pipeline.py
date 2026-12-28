@@ -14,6 +14,7 @@ import sys
 from .extract import Xdvdfs
 from .inspect import inspect, sha256
 from .lift import C_PREAMBLE, decode, lift_function
+from .package import PackageError, package_ipa, validate_export
 from .pe import PeError, load_pe
 
 STAGES = ("inspect", "extract", "verify", "decrypt", "lift", "compile", "package")
@@ -307,10 +308,78 @@ class Pipeline:
         self.log(f"  wrote {c_path} + {report_path}")
 
     def stage_compile(self) -> None:
-        raise StageNotBuilt("guest compile is roadmap stage 6, not built yet")
+        """Compile is Mac/CI work (no clang on iOS / here may lack
+        the iphoneos SDK). Stage completes only with evidence:
+        an export bundle in the workdir whose obj/ holds one object
+        per lifted chunk + runtime/hle. Otherwise stop with the
+        exact command — never claim compiled."""
+        export = self._find_export()
+        if export is None:
+            raise StageNotBuilt(
+                "no compile-export bundle in workdir (lifted.h + "
+                "lifted-*.c + runtime.c + hle.c + basefile.pe + "
+                "compile-manifest.json); run BUILD in the app, copy "
+                "the *-compile-export folder here, then: "
+                "tools/compile_lifted.sh --dir <export> --ios")
+        try:
+            facts = validate_export(export)
+        except PackageError as exc:
+            raise StageNotBuilt(str(exc))
+        objects = [n for n in os.listdir(os.path.join(export, "obj"))
+                   if n.endswith(".o")] \
+            if os.path.isdir(os.path.join(export, "obj")) else []
+        expected = len(facts["chunks"]) + 2  # + runtime.c, hle.c
+        if len(objects) < expected:
+            raise StageNotBuilt(
+                f"export valid ({len(facts['chunks'])} chunks) but "
+                f"{len(objects)}/{expected} objects compiled; run on "
+                f"Mac/CI: tools/compile_lifted.sh --dir {export} "
+                "--ios --jobs 8 --opt 1")
+        self.state["facts"]["compile"] = {
+            "export": export, "objects": len(objects),
+            "chunks": len(facts["chunks"])}
+        self.log(f"  compiled evidence: {len(objects)} objects for "
+                 f"{len(facts['chunks'])} chunks + runtime/hle")
+
+    def _find_export(self) -> str | None:
+        candidates = [self.workdir] + [
+            os.path.join(self.workdir, name)
+            for name in sorted(os.listdir(self.workdir))
+            if name.endswith("-compile-export")]
+        for candidate in candidates:
+            if os.path.isfile(os.path.join(
+                    candidate, "compile-manifest.json")):
+                return candidate
+        return None
 
     def stage_package(self) -> None:
-        raise StageNotBuilt("packaging is roadmap stage 7, not built yet")
+        """Package a prebuilt guest .app + export into an unsigned
+        IPA. Building the .app itself is Mac/CI work
+        (tools/package_guest_ipa.sh); with no .app present this
+        stops with that command instead of faking an IPA."""
+        app = next((os.path.join(self.workdir, name)
+                    for name in ("Guest.app", "guest.app")
+                    if os.path.isdir(os.path.join(self.workdir, name))),
+                   None)
+        if app is None:
+            raise StageNotBuilt(
+                "no guest .app in workdir; on Mac/CI run: "
+                "tools/package_guest_ipa.sh --export <export> "
+                "--out Guest-unsigned.ipa (compiles + builds shell "
+                "+ packages). No fake IPA.")
+        out = os.path.join(self.workdir, "Guest-unsigned.ipa")
+        try:
+            result = package_ipa(app, out,
+                                 export_dir=self._find_export(),
+                                 compiled=True, force=True)
+        except PackageError as exc:
+            raise StageNotBuilt(str(exc))
+        self.state["facts"]["package"] = {
+            "ipa": out, "bytes": result["bytes"],
+            "sha256": result["sha256"]}
+        self.log(f"  unsigned guest IPA {out} ({result['bytes']} "
+                 f"bytes, sha256={result['sha256']}); sign externally, "
+                 "keep entitlements. Packaged != playable.")
 
 
 def main(argv: list[str] | None = None) -> int:
