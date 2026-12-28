@@ -64,7 +64,12 @@ the real thing — no fake stages, no "games run" claims before they do.
    signature, zips + verifies the unsigned IPA (refuses in-repo
    output). Guest shell resolves `applex360_boot` via dlsym
    (absent = honest STOP). Python pipeline compile/package
-   complete only on object/.app evidence. Sign externally,
+   complete only on object/.app evidence. On-device package 🚧
+   (iBuilder strategies, docs/IBUILDER-NOTES.md): exported-player
+   IPA from embedded GuestTemplate.app + GameData + manifest,
+   atomic staging + verify, adhoc-export stamp, playable:false;
+   stops loudly until CI embeds the template. Direct ARM64
+   backend (no clang) is the Compile unlock, not built. Sign externally,
    keep entitlements, iOS 17+. See docs/PACKAGE.md.
 
 First target profile gets picked only after stages 2–3 work on a real dump.

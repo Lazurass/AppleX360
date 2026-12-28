@@ -766,8 +766,28 @@ struct ContentView: View {
                                     await uiLog("[export] bundle failed: a source file is missing — no partial bundle")
                                 }
                             }
-                            await uiStage(6, "stop")
-                            await uiLog("[package] STOP: no clang on iOS — guest IPA packaging runs on Mac/CI from the export bundle. HLE + Xenos CP/Vd + shader capture/MSL skeleton real, raster/Metal framebuffer not built yet, no fake build.")
+                            // On-device packaging (iBuilder
+                            // exported-player strategy): prebuilt
+                            // guest template + GameData + manifest
+                            // -> unsigned IPA, atomic + verified.
+                            // Compile stays orange (no clang, no
+                            // ARM64 backend yet); IPA is stamped
+                            // playable:false, adhoc-export.
+                            switch OnDevicePackage.package(
+                                profile: profile, titleID: titleIDHex,
+                                translated: translated, hle: hle) {
+                            case .packaged(let fileName, let bytes,
+                                           let digest):
+                                await uiStage(6, "done")
+                                await uiLog("[package] on-device unsigned IPA ready -> Files/AppleX360/\(fileName) (\(bytes) bytes, sha256 \(digest.prefix(16))…)")
+                                await uiLog("[package] export-only (adhoc-export, playable:false): sign externally, keep both entitlements. Compiled guest code still needs Mac/CI.")
+                            case .noTemplate:
+                                await uiStage(6, "stop")
+                                await uiLog("[package] STOP: no guest template embedded in this build — on-device packaging needs GuestTemplate.app from CI; Mac/CI route: tools/package_guest_ipa.sh. No fake build.")
+                            case .failed(let reason):
+                                await uiStage(6, "stop")
+                                await uiLog("[package] STOP: on-device packaging failed (\(reason)); previous IPA untouched. No fake build.")
+                            }
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                             await uiStage(4, "stop")

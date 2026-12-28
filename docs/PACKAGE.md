@@ -1,10 +1,18 @@
 # Guest IPA packaging
 
-BUILD on-device now ends with a **compile-export bundle** in
+BUILD on-device ends with a **compile-export bundle** in
 Files → AppleX360 → `<Title>-<Region>-compile-export/` (hardlinked
 chunks, SHA-256 per file in `export-manifest.json`, `BUILD-README.md`
-with exact commands). iOS has no clang, so compile + package run
-on Mac/CI. **Packaged ≠ playable** — raster/fetch and remaining HLE
+with exact commands), and — when CI has embedded the guest shell
+as `GuestTemplate.app` — an **on-device unsigned guest IPA**
+(`<Title>-unsigned.ipa` in Files → AppleX360) packaged by
+`OnDevicePackage.swift` using iBuilder's exported-player layout
+(prebuilt shell + GameData + ExportedGame manifest/seed, atomic
+staging, verify-before-ready, `signature=adhoc-export` stamp;
+see docs/IBUILDER-NOTES.md). Without the template, Package stops
+loudly and the Mac/CI route below is the way. iOS has no clang,
+so **compile** still runs on Mac/CI (or a future direct ARM64
+backend). **Packaged ≠ playable** — raster/fetch and remaining HLE
 are not built; loud stubs abort at boot by design.
 
 ## One command (Mac/CI)
