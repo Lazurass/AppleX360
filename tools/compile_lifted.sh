@@ -15,6 +15,11 @@
 #                           [--ios]  cross-compile arm64 iOS 17 objects
 #                           for the guest IPA (Mac only; --link then
 #                           archives libguest.a instead of linking)
+# Host --link also compiles tools/headless_main.c (next to this
+# script) so the result actually boots headless:
+#   ./guest-headless /path/to/export/basefile.pe
+# --no-main links objects only (you supply main). Prep first:
+#   python3 -m x360.compile_prep --export EXPORT_DIR --sample 3
 # Env: CC (default clang, else cc), ARCH (default: arm64 on Darwin,
 #      native elsewhere), CFLAGS_EXTRA.
 # Exit: 0 all compiled (and linked if asked), 1 compile/link failures,
@@ -28,6 +33,8 @@ LINK=""
 WEAK=0
 CLEAN=0
 IOS=0
+NO_MAIN=0
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR=$2; shift 2 ;;
@@ -37,7 +44,8 @@ while [ $# -gt 0 ]; do
     --weak-stubs) WEAK=1; shift ;;
     --clean) CLEAN=1; shift ;;
     --ios) IOS=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --no-main) NO_MAIN=1; shift ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -139,8 +147,24 @@ if [ -n "$LINK" ] && [ "$IOS" = 1 ]; then
 fi
 if [ -n "$LINK" ]; then
   echo "linking $LINK"
+  MAIN_OBJ=""
+  if [ "$NO_MAIN" != 1 ]; then
+    [ -f "$ROOT/tools/headless_main.c" ] || {
+      echo "STOP: tools/headless_main.c missing (or pass --no-main)" >&2
+      exit 1; }
+    # shellcheck disable=SC2086
+    $CC -std=c11 -O$OPT $ARCHFLAG -c "$ROOT/tools/headless_main.c" \
+      -o obj/.headless_main.o >logs/headless_main.log 2>&1 || {
+        echo "FAIL headless_main.c; log:" >&2
+        cat logs/headless_main.log >&2; exit 1; }
+    MAIN_OBJ="obj/.headless_main.o"  # dotfile: never in obj/*.o archive
+  fi
   # shellcheck disable=SC2086
-  $CC $ARCHFLAG obj/*.o -lm -lpthread -o "$LINK" || exit 1
-  echo "linked $LINK (headless boot needs a main/guest shell; see docs/COMPILE-TEST.md)"
+  $CC $ARCHFLAG obj/*.o $MAIN_OBJ -lm -lpthread -o "$LINK" || exit 1
+  if [ "$NO_MAIN" = 1 ]; then
+    echo "linked $LINK (objects only, --no-main: you supply main)"
+  else
+    echo "linked $LINK (headless: $LINK basefile.pe; bring-up only)"
+  fi
 fi
 exit 0

@@ -145,7 +145,15 @@ the real thing — no fake stages, no "games run" claims before they do.
    (iBuilder strategies, docs/IBUILDER-NOTES.md): exported-player
    IPA from embedded GuestTemplate.app + GameData + manifest,
    atomic staging + verify, adhoc-export stamp, playable:false;
-   stops loudly until CI embeds the template. Direct ARM64
+   stops loudly until CI embeds the template — embed now
+   scripted (`tools/embed_guest_template.sh`, taint-guarded,
+   provenance-stamped; exact workflow snippet in
+   docs/PACKAGE.md, workflow edit still owed). Compile-test
+   prep scripted: `x360/compile_prep.py` (hash/chunk/MZ/boot-
+   symbol gate + sample syntax compile) and host `--link`
+   gains `tools/headless_main.c` so link+headless-boot can
+   actually run (synthetic-tested; Deadpool compile still
+   pending export to Mac/CI). Direct ARM64
    backend (no clang) is the Compile unlock, not built. Sign externally,
    keep entitlements, iOS 17+. See docs/PACKAGE.md.
 

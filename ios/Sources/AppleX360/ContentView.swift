@@ -784,7 +784,7 @@ struct ContentView: View {
                                 await uiLog("[package] export-only (adhoc-export, playable:false): sign externally, keep both entitlements. Compiled guest code still needs Mac/CI.")
                             case .noTemplate:
                                 await uiStage(6, "stop")
-                                await uiLog("[package] STOP: no guest template embedded in this build — on-device packaging needs GuestTemplate.app from CI; Mac/CI route: tools/package_guest_ipa.sh. No fake build.")
+                                await uiLog("[package] STOP: no guest template embedded in this build — CI must run tools/embed_guest_template.sh (docs/PACKAGE.md); Mac/CI route: tools/package_guest_ipa.sh. No fake build.")
                             case .failed(let reason):
                                 await uiStage(6, "stop")
                                 await uiLog("[package] STOP: on-device packaging failed (\(reason)); previous IPA untouched. No fake build.")

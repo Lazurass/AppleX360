@@ -150,6 +150,11 @@ enum ExportBundle {
                     + "on Mac/CI after compile",
             ],
             "commands": [
+                "python3 -m x360.compile_prep --export <export> "
+                    + "--sample 3",
+                "tools/compile_lifted.sh --dir <export> "
+                    + "--jobs 8 --opt 1 --link <export>/guest-headless",
+                "<export>/guest-headless <export>/basefile.pe",
                 "tools/compile_lifted.sh --dir <export> --ios "
                     + "--jobs 8 --opt 1",
                 "tools/package_guest_ipa.sh --export <export> "
@@ -184,10 +189,18 @@ enum ExportBundle {
         ## Compile + package (Mac/CI, from an AppleX360 checkout)
 
         ```sh
+        python3 -m x360.compile_prep --export /path/to/\(folderName) --sample 3
+        tools/compile_lifted.sh --dir /path/to/\(folderName) --jobs 8 --opt 1 \
+            --link /path/to/\(folderName)/guest-headless
+        /path/to/\(folderName)/guest-headless /path/to/\(folderName)/basefile.pe
         tools/compile_lifted.sh --dir /path/to/\(folderName) --ios --jobs 8 --opt 1
         tools/package_guest_ipa.sh --export /path/to/\(folderName) \\
             --out Guest-unsigned.ipa
         ```
+
+        Prep passing = ready to attempt the compile test, not
+        compiled/booted/playable. Headless boot loud-stub abort
+        is expected first evidence (docs/COMPILE-TEST.md).
 
         Add `--weak-stubs` only for bring-up (log + return 0);
         a weak-stub boot is not proof the game runs.

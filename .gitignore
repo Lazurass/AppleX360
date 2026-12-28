@@ -7,3 +7,7 @@ __pycache__/
 *.xex
 *.god
 *.ipa
+*-compile-export/
+GuestTemplate.app/
+guest-headless
+libguest.a

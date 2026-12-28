@@ -10,7 +10,43 @@ as `GuestTemplate.app` — an **on-device unsigned guest IPA**
 (prebuilt shell + GameData + ExportedGame manifest/seed, atomic
 staging, verify-before-ready, `signature=adhoc-export` stamp;
 see docs/IBUILDER-NOTES.md). Without the template, Package stops
-loudly and the Mac/CI route below is the way. iOS has no clang,
+loudly and the Mac/CI route below is the way.
+
+## Embedding the template in CI (the missing step)
+
+`tools/embed_guest_template.sh` does everything except the
+workflow edit (workflow files need the signed-in browser
+route): builds `guest/` unsigned, verifies the shell (plist,
+executable + exec bit, guest bundle id, **no game code/data
+inside** — it ships in every builder IPA), strips signature /
+provisioning, stamps `AX360Template.json` (commit,
+`playable:false`, `compiled_guest_code:false`), copies
+atomically to `AppleX360.app/GuestTemplate.app`, and verifies
+the embedded copy. `--verify-only` checks an existing embed;
+`--guest-app PREBUILT.app` skips xcodebuild (Linux-testable);
+`--dry-run` prints the plan.
+
+Exact workflow change (`.github/workflows/build-ipa.yml`):
+add `guest/**` and `tools/embed_guest_template.sh` to the push
+paths (else guest-shell changes never rebuild the template),
+and insert before **Package IPA**:
+
+```yaml
+      - name: Embed guest template
+        run: |
+          APP=$(find ios/DerivedData -name "AppleX360.app" -type d | head -1)
+          test -n "$APP"
+          tools/embed_guest_template.sh --builder-app "$APP"
+          tools/embed_guest_template.sh --builder-app "$APP" --verify-only
+```
+
+Risks to verify on the first embedded build, honestly: the
+external signer must preserve the nested `GuestTemplate.app`
+(some signers strip/resign nested bundles — if it vanishes,
+Package falls back to the loud STOP / Documents drop-in), and
+the builder IPA grows by the guest shell size. The template is
+the bare shell: no `applex360_boot`, packaged IPAs stay
+`playable:false` until Compile lands. iOS has no clang,
 so **compile** still runs on Mac/CI (or a future direct ARM64
 backend). **Packaged ≠ playable** — raster/fetch and remaining HLE
 are not built; loud stubs abort at boot by design.

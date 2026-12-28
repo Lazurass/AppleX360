@@ -501,9 +501,14 @@ enum GuestRuntime {
                  }] as [String: Any]
             } ?? ["file": "hle.c", "bytes": 0, "libraries": []],
             "suggestedCommands": [
-                "# bring-up only: add -DAPPLEX360_WEAK_STUBS=1 for "
-                    + "log+return-0 stubs (never a release claim)",
-                "# parallel, resumable, failure-reporting (tools/compile_lifted.sh):",
+                "# prep first (hash/chunk gate + sample syntax compile):",
+                "python3 -m x360.compile_prep --export . --sample 3",
+                "# host compile + link + headless boot (bring-up evidence):",
+                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1 --link ./guest-headless",
+                "./guest-headless ./basefile.pe",
+                "# bring-up only: add --weak-stubs for log+return-0 "
+                    + "stubs (never a release claim)",
+                "# iOS objects + package (Mac only):",
                 "tools/compile_lifted.sh --dir . --ios --jobs 8 --opt 1",
                 "tools/package_guest_ipa.sh --export . --out Guest-unsigned.ipa",
             ],

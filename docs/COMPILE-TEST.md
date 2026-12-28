@@ -16,7 +16,23 @@ per file), `Guest.entitlements`, `BUILD-README.md`. Copy the whole
 folder to Mac/CI. Never commit it: lifted C is the user's game
 code. Package with `tools/package_guest_ipa.sh` (docs/PACKAGE.md).
 
-## 2. Compile
+## 2. Prep (seconds, before the burn)
+
+```sh
+python3 -m x360.compile_prep --export /path/to/export --sample 3
+```
+
+Verifies export-manifest SHA-256 per file (partial/corrupt copy
+out of Files caught here), compile-manifest chunk list == disk
+(contiguous `lifted-0.c..lifted-(N-1).c`, byte counts match),
+`basefile.pe` is MZ, `runtime.c` defines `applex360_boot`, host
+facts (cc / xcodegen / iOS-compile possible), then syntax-only
+compiles a spread of chunks + `runtime.c` + `hle.c`. Prints the
+exact next commands. Passing = ready to *attempt* the compile
+test — not compiled, booted, or playable. `--skip-hashes` is
+faster and weaker; `--json-out FILE` saves the report.
+
+## 3. Compile
 
 ```sh
 tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1
@@ -33,19 +49,28 @@ the repo): checkout → download export → `compile_lifted.sh` →
 upload `logs/` on failure. Expect tens of minutes for Deadpool;
 the resume skip makes re-runs cheap.
 
-## 3. Link + headless boot
+## 4. Link + headless boot
 
 ```sh
-tools/compile_lifted.sh --dir /path/to/export --link guest
+tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1 \
+  --link /path/to/export/guest-headless
+/path/to/export/guest-headless /path/to/export/basefile.pe
 ```
 
-Link errors name the missing `sub_XXXXXXXX` / HLE symbols — that
-list is the next work queue, in order. Boot headless with crash
-diag on (default): first fault prints guest VA, nearest `sub_`,
-and the indirect-call trace. Fix the first divergence, re-run;
-harvest unresolved targets into `profiles/*.hints.json`.
+Host `--link` also compiles `tools/headless_main.c` (the objects
+alone have no `main`; `--no-main` opts out, iOS `--link` archives
+objects only and never includes it). The harness loads
+`basefile.pe`, sets `$APPLEX360_GAME_DIR` to the export folder
+(or argv[2]), and calls `applex360_boot`. Link errors name the
+missing `sub_XXXXXXXX` / HLE symbols — that list is the next
+work queue, in order. Boot headless with crash diag on
+(default): first fault prints guest VA, nearest `sub_`, and the
+indirect-call trace. Fix the first divergence, re-run; harvest
+unresolved targets into `profiles/*.hints.json`. A loud-stub
+abort is expected first evidence, not a failure of the test —
+and a weak-stub boot is never a playable claim.
 
-## 4. Instruction correctness
+## 5. Instruction correctness
 
 `tests/test_instruction_reference.py` lifts tiny guest functions,
 compiles and runs the C, and checks registers/CR/XER against PPC
@@ -62,7 +87,7 @@ Known approximations to watch when a boot diverges: FP estimates
 OV/SO, VMX denormal flush, `vpkd3d128`/`vrlimi128` mask semantics,
 stack-arg offset `r1+0x50`, physical address = guest VA.
 
-## 5. iOS memory
+## 6. iOS memory
 
 Guest shell needs Extended Virtual Addressing + Increased Memory
 Limit entitlements (`guest/Guest.entitlements`); the external

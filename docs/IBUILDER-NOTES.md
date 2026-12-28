@@ -61,11 +61,12 @@ does not depend on it is applied now.
   ~3 MiB RSS). Refuses >4 GiB entries loudly (no ZIP64 yet).
 
 If no guest template is embedded, Package stops loudly with the
-exact reason and the Mac/CI route — no fake IPA. CI must build
-`guest/` and embed the resulting `.app` as `GuestTemplate.app`
-in the builder bundle for the on-device path to light up; that
-workflow change is the next step (workflow files need the
-signed-in browser route).
+exact reason and the Mac/CI route — no fake IPA. The embed is
+now scripted (`tools/embed_guest_template.sh`: build guest/,
+verify + taint-guard, strip signature, provenance stamp,
+atomic copy to `AppleX360.app/GuestTemplate.app`, verify);
+only the workflow edit remains (exact snippet in
+docs/PACKAGE.md, signed-in browser route).
 
 ## Steal next (not yet applied)
 
