@@ -743,7 +743,7 @@ struct ContentView: View {
                                 hle = Hle.generate(libraries: libraries,
                                                    weakStubs: weak)
                                 if let hle {
-                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file/GPU-CP) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
+                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file/GPU-CP+draw/fetch) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
                                 } else {
                                     await uiLog("[hle] hle.c generation failed")
                                 }

@@ -1,0 +1,511 @@
+"""Xenos fetch constants, vertex/texture decode, PM4 draw parsing.
+
+Raster/fetch stage (honest scope): decodes the real fetch-constant
+layouts (field layouts per Xenia's xenos.h xe_gpu_vertex_fetch_t /
+xe_gpu_texture_fetch_t), guest endian modes, common vertex formats,
+linear (non-tiled) textures in common formats incl. DXT1/3/5 block
+decompression, index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
+packet payloads. Tiled textures, packed mips, cube/3D/stacked arrays,
+EDRAM resolve and actual rasterization are NOT done here — tiled
+input raises FetchUnsupported instead of returning wrong pixels.
+Nothing in this module claims a frame was rendered.
+
+Guest memory arguments are bytes-like physical memory images; fetch
+constant addresses are GPU physical addresses (identity model, same
+as generated hle.c: 0xA/0xC aliases stripped by caller).
+"""
+
+import struct
+from dataclasses import dataclass
+
+
+class FetchUnsupported(Exception):
+    """Format/layout this stage does not decode yet (loud, counted)."""
+
+
+# Endian modes (fetch constant): 0 none, 1 8in16, 2 8in32, 3 16in32.
+def swap_dword(v, endian):
+    v &= 0xFFFFFFFF
+    if endian == 1:
+        return ((v >> 8) & 0x00FF00FF) | ((v << 8) & 0xFF00FF00)
+    if endian == 2:
+        return int.from_bytes(v.to_bytes(4, "little"), "big")
+    if endian == 3:
+        return ((v >> 16) | (v << 16)) & 0xFFFFFFFF
+    return v
+
+
+def swap_bytes(data, endian):
+    """Apply a guest endian mode to a byte string (dword granularity;
+    trailing partial dword passed through)."""
+    out = bytearray(data)
+    for i in range(0, len(out) - 3, 4):
+        v = int.from_bytes(out[i:i + 4], "little")
+        out[i:i + 4] = swap_dword(v, endian).to_bytes(4, "little")
+    return bytes(out)
+
+
+# ---- fetch constants -------------------------------------------------
+# Register window 0x4800: 32 groups of 6 dwords. A group is either one
+# texture fetch constant (type 2) or three vertex fetch constants
+# (type 3, 2 dwords each, slots 3*group..3*group+2).
+FETCH_REG_BASE = 0x4800
+ALU_REG_BASE = 0x4000
+BOOL_REG_BASE = 0x4900
+LOOP_REG_BASE = 0x4908
+
+
+@dataclass
+class VertexFetch:
+    slot: int
+    type: int          # 3 = vertex
+    address: int       # physical byte address
+    size_dwords: int
+    endian: int
+
+    @property
+    def valid(self):
+        return self.type == 3 and self.size_dwords > 0
+
+
+def decode_vertex_fetch(d0, d1, slot=0):
+    return VertexFetch(slot=slot, type=d0 & 3,
+                       address=d0 & 0xFFFFFFFC,
+                       size_dwords=(d1 >> 2) & 0xFFFFFF,
+                       endian=d1 & 3)
+
+
+@dataclass
+class TextureFetch:
+    slot: int
+    type: int          # 2 = texture
+    sign: tuple        # per-component sign mode 0..3
+    clamp: tuple       # clamp X/Y/Z, 3 bits each
+    pitch_texels: int
+    tiled: bool
+    format: int
+    endian: int
+    stacked: bool
+    base_address: int  # physical
+    width: int
+    height: int
+    depth: int         # stack depth / 3D depth
+    swizzle: int       # 12 bits, 3 per component
+    exp_adjust: int    # signed
+    mag_filter: int
+    min_filter: int
+    mip_filter: int
+    aniso: int
+    mip_min: int
+    mip_max: int
+    lod_bias: int      # signed, 32nds
+    border_color: int
+    dimension: int     # 0 1D, 1 2D/stacked, 2 3D, 3 cube
+    packed_mips: bool
+    mip_address: int   # physical
+
+    @property
+    def valid(self):
+        return self.type == 2 and self.width > 0 and self.height > 0
+
+
+def _signed(v, bits):
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
+def decode_texture_fetch(dwords, slot=0):
+    if len(dwords) < 6:
+        raise FetchUnsupported("texture fetch constant needs 6 dwords")
+    d0, d1, d2, d3, d4, d5 = (x & 0xFFFFFFFF for x in dwords[:6])
+    dimension = (d5 >> 9) & 3
+    if dimension == 0:
+        width, height, depth = (d2 & 0xFFFFFF) + 1, 1, 1
+    elif dimension == 1:
+        width = (d2 & 0x1FFF) + 1
+        height = ((d2 >> 13) & 0x1FFF) + 1
+        depth = ((d2 >> 26) & 0x3F) + 1
+    elif dimension == 2:
+        width = (d2 & 0x7FF) + 1
+        height = ((d2 >> 11) & 0x7FF) + 1
+        depth = ((d2 >> 22) & 0x3FF) + 1
+    else:  # cube: 2D size fields
+        width = (d2 & 0x1FFF) + 1
+        height = ((d2 >> 13) & 0x1FFF) + 1
+        depth = 6
+    return TextureFetch(
+        slot=slot, type=d0 & 3,
+        sign=tuple((d0 >> (2 + 2 * i)) & 3 for i in range(4)),
+        clamp=tuple((d0 >> (10 + 3 * i)) & 7 for i in range(3)),
+        pitch_texels=((d0 >> 22) & 0x1FF) << 5,
+        tiled=bool(d0 >> 31),
+        format=d1 & 0x3F, endian=(d1 >> 6) & 3,
+        stacked=bool((d1 >> 10) & 1),
+        base_address=(d1 & 0xFFFFF000),
+        width=width, height=height, depth=depth,
+        swizzle=(d3 >> 1) & 0xFFF,
+        exp_adjust=_signed((d3 >> 13) & 0x3F, 6),
+        mag_filter=(d3 >> 19) & 3, min_filter=(d3 >> 21) & 3,
+        mip_filter=(d3 >> 23) & 3, aniso=(d3 >> 25) & 7,
+        mip_min=(d4 >> 2) & 0xF, mip_max=(d4 >> 6) & 0xF,
+        lod_bias=_signed((d4 >> 12) & 0x3FF, 10),
+        border_color=d5 & 3, dimension=dimension,
+        packed_mips=bool((d5 >> 11) & 1),
+        mip_address=(d5 & 0xFFFFF000))
+
+
+# ---- vertex formats --------------------------------------------------
+# Format ids share the Xenos format enum (Xenia VertexFormat /
+# TextureFormat values). Only formats decoded exactly are listed;
+# anything else raises FetchUnsupported.
+# name -> (components, kind) kind: f32/f16/u8/u16/u32/packed565/...
+VERTEX_FORMATS = {
+    2: ("8", 1, "u8"), 10: ("8_8", 2, "u8"), 6: ("8_8_8_8", 4, "u8"),
+    24: ("16", 1, "u16"), 25: ("16_16", 2, "u16"),
+    26: ("16_16_16_16", 4, "u16"),
+    30: ("16_FLOAT", 1, "f16"), 31: ("16_16_FLOAT", 2, "f16"),
+    32: ("16_16_16_16_FLOAT", 4, "f16"),
+    33: ("32", 1, "u32"), 34: ("32_32", 2, "u32"),
+    35: ("32_32_32_32", 4, "u32"),
+    36: ("32_FLOAT", 1, "f32"), 37: ("32_32_FLOAT", 2, "f32"),
+    38: ("32_32_32_32_FLOAT", 4, "f32"),
+    57: ("32_32_32_FLOAT", 3, "f32"),
+    4: ("5_6_5", 3, "565"), 15: ("4_4_4_4", 4, "4444"),
+    3: ("1_5_5_5", 4, "1555"), 7: ("2_10_10_10", 4, "2101010"),
+}
+FLOAT_VERTEX_FORMATS = {30, 31, 32, 36, 37, 38, 57}
+_KIND_SIZE = {"u8": 1, "u16": 2, "f16": 2, "u32": 4, "f32": 4,
+              "565": 2, "4444": 2, "1555": 2, "2101010": 4}
+
+
+def vertex_format_size(fmt):
+    if fmt not in VERTEX_FORMATS:
+        raise FetchUnsupported(f"vertex format {fmt}")
+    _, comps, kind = VERTEX_FORMATS[fmt]
+    return comps * _KIND_SIZE[kind] if kind in ("u8", "u16", "f16",
+                                                "u32", "f32") \
+        else _KIND_SIZE[kind]
+
+
+def _half_to_float(h):
+    return struct.unpack("<e", struct.pack("<H", h & 0xFFFF))[0]
+
+
+def _comp(v, bits, signed, normalized):
+    if normalized:
+        if signed:
+            s = v - (1 << bits) if v & (1 << (bits - 1)) else v
+            return max(s / ((1 << (bits - 1)) - 1), -1.0)
+        return v / ((1 << bits) - 1)
+    if signed:
+        return float(v - (1 << bits) if v & (1 << (bits - 1)) else v)
+    return float(v)
+
+
+def decode_vertex(data, fmt, signed=False, normalized=True):
+    """Decode one vertex attribute to float4 (missing comps 0,0,0,1
+    fill for w only when format has <4 comps, matching fetch dest
+    defaults before swizzle). data: raw guest bytes for the format,
+    already endian-swapped by caller."""
+    if fmt not in VERTEX_FORMATS:
+        raise FetchUnsupported(f"vertex format {fmt}")
+    _, comps, kind = VERTEX_FORMATS[fmt]
+    need = vertex_format_size(fmt)
+    if len(data) < need:
+        raise FetchUnsupported("vertex data short")
+    out = [0.0, 0.0, 0.0, 1.0]
+    if kind == "f32":
+        vals = struct.unpack_from("<%df" % comps, data)
+        out[:comps] = vals
+    elif kind == "f16":
+        for i in range(comps):
+            out[i] = _half_to_float(
+                struct.unpack_from("<H", data, i * 2)[0])
+    elif kind in ("u8", "u16", "u32"):
+        bits = _KIND_SIZE[kind] * 8
+        code = {"u8": "B", "u16": "H", "u32": "I"}[kind]
+        for i in range(comps):
+            v = struct.unpack_from("<" + code, data,
+                                   i * _KIND_SIZE[kind])[0]
+            out[i] = _comp(v, bits, signed, normalized)
+    elif kind == "565":
+        v = struct.unpack_from("<H", data)[0]
+        out[0] = _comp((v >> 11) & 31, 5, False, True)
+        out[1] = _comp((v >> 5) & 63, 6, False, True)
+        out[2] = _comp(v & 31, 5, False, True)
+    elif kind == "4444":
+        v = struct.unpack_from("<H", data)[0]
+        for i in range(4):
+            out[i] = _comp((v >> (12 - 4 * i)) & 15, 4, False, True)
+    elif kind == "1555":
+        v = struct.unpack_from("<H", data)[0]
+        out[0] = _comp((v >> 10) & 31, 5, False, True)
+        out[1] = _comp((v >> 5) & 31, 5, False, True)
+        out[2] = _comp(v & 31, 5, False, True)
+        out[3] = float((v >> 15) & 1)
+    elif kind == "2101010":
+        v = struct.unpack_from("<I", data)[0]
+        out[0] = _comp(v & 0x3FF, 10, signed, normalized)
+        out[1] = _comp((v >> 10) & 0x3FF, 10, signed, normalized)
+        out[2] = _comp((v >> 20) & 0x3FF, 10, signed, normalized)
+        out[3] = _comp((v >> 30) & 3, 2, False, True)
+    return tuple(out)
+
+
+def fetch_vertex(memory, fetch, index, fmt, stride_dwords,
+                 offset_dwords=0, signed=False, normalized=True):
+    """vfetch against a physical memory image. Address arithmetic in
+    dwords: base + index*stride + offset (mini-fetch: stride 0 and
+    caller passes the full-fetch index). Bounds-checked against the
+    fetch constant size; out-of-range raises FetchUnsupported."""
+    if not fetch.valid:
+        raise FetchUnsupported(f"vertex fetch slot {fetch.slot} "
+                               f"type={fetch.type}")
+    dword = index * stride_dwords + offset_dwords
+    size = vertex_format_size(fmt)
+    if dword < 0 or dword * 4 + size > fetch.size_dwords * 4:
+        raise FetchUnsupported("vfetch out of fetch-constant range")
+    addr = fetch.address + dword * 4
+    raw = bytes(memory[addr:addr + ((size + 3) & ~3)])
+    if len(raw) < size:
+        raise FetchUnsupported("vfetch past memory image")
+    return decode_vertex(swap_bytes(raw, fetch.endian)[:size], fmt,
+                         signed, normalized)
+
+
+# ---- textures --------------------------------------------------------
+# format -> (name, block_w, block_h, block_bytes)
+TEXTURE_FORMATS = {
+    2: ("8", 1, 1, 1), 8: ("8_A", 1, 1, 1), 9: ("8_B", 1, 1, 1),
+    3: ("1_5_5_5", 1, 1, 2), 4: ("5_6_5", 1, 1, 2),
+    15: ("4_4_4_4", 1, 1, 2), 10: ("8_8", 1, 1, 2),
+    6: ("8_8_8_8", 1, 1, 4), 14: ("8_8_8_8_A", 1, 1, 4),
+    50: ("8_8_8_8_AS_16_16_16_16", 1, 1, 4),
+    7: ("2_10_10_10", 1, 1, 4),
+    24: ("16", 1, 1, 2), 25: ("16_16", 1, 1, 4),
+    26: ("16_16_16_16", 1, 1, 8),
+    30: ("16_FLOAT", 1, 1, 2), 31: ("16_16_FLOAT", 1, 1, 4),
+    32: ("16_16_16_16_FLOAT", 1, 1, 8),
+    36: ("32_FLOAT", 1, 1, 4), 37: ("32_32_FLOAT", 1, 1, 8),
+    38: ("32_32_32_32_FLOAT", 1, 1, 16),
+    57: ("32_32_32_FLOAT", 1, 1, 12),
+    18: ("DXT1", 4, 4, 8), 51: ("DXT1_AS_16_16_16_16", 4, 4, 8),
+    19: ("DXT2_3", 4, 4, 16), 52: ("DXT2_3_AS_16_16_16_16", 4, 4, 16),
+    20: ("DXT4_5", 4, 4, 16), 53: ("DXT4_5_AS_16_16_16_16", 4, 4, 16),
+    49: ("DXN", 4, 4, 16), 59: ("DXT5A", 4, 4, 8),
+}
+
+
+def _expand(v, bits):
+    return (v * 255) // ((1 << bits) - 1)
+
+
+def _dxt_color_block(block, alpha_mode):
+    """DXT1/3/5 color block -> 16 RGBA tuples. alpha_mode: 1 (DXT1
+    punch-through), 3/5 handled by caller alpha block."""
+    c0, c1 = struct.unpack_from("<HH", block)
+    bits = struct.unpack_from("<I", block, 4)[0]
+
+    def rgb565(c):
+        return (_expand((c >> 11) & 31, 5), _expand((c >> 5) & 63, 6),
+                _expand(c & 31, 5))
+    a, b = rgb565(c0), rgb565(c1)
+    if c0 > c1 or alpha_mode != 1:
+        cols = [a, b,
+                tuple((2 * a[i] + b[i]) // 3 for i in range(3)),
+                tuple((a[i] + 2 * b[i]) // 3 for i in range(3))]
+        alphas = [255] * 4
+    else:
+        cols = [a, b, tuple((a[i] + b[i]) // 2 for i in range(3)),
+                (0, 0, 0)]
+        alphas = [255, 255, 255, 0]
+    return [cols[(bits >> (2 * i)) & 3] + (alphas[(bits >> (2 * i)) & 3],)
+            for i in range(16)]
+
+
+def _dxt5_alpha(block):
+    a0, a1 = block[0], block[1]
+    bits = int.from_bytes(block[2:8], "little")
+    if a0 > a1:
+        table = [a0, a1] + [((7 - i) * a0 + i * a1) // 7
+                             for i in range(1, 7)]
+    else:
+        table = [a0, a1] + [((5 - i) * a0 + i * a1) // 5
+                             for i in range(1, 5)] + [0, 255]
+    return [table[(bits >> (3 * i)) & 7] for i in range(16)]
+
+
+def decode_texture_rgba8(memory, fetch):
+    """Linear 2D texture -> (width, height, RGBA8 bytes), swizzle and
+    exp_adjust NOT applied (caller/Metal view swizzle owns that;
+    documented). Tiled/packed-mips/cube/3D/stacked raise
+    FetchUnsupported — no wrong pixels."""
+    if not fetch.valid:
+        raise FetchUnsupported(f"texture fetch slot {fetch.slot} "
+                               f"type={fetch.type}")
+    if fetch.tiled:
+        raise FetchUnsupported("tiled texture (untile not built)")
+    if fetch.dimension != 1 or fetch.stacked or fetch.packed_mips:
+        raise FetchUnsupported(
+            f"texture dimension={fetch.dimension} stacked="
+            f"{fetch.stacked} packed_mips={fetch.packed_mips}")
+    if fetch.format not in TEXTURE_FORMATS:
+        raise FetchUnsupported(f"texture format {fetch.format}")
+    name, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
+    w, h = fetch.width, fetch.height
+    pitch = fetch.pitch_texels or w
+    blocks_x = (pitch + bw - 1) // bw
+    rows = (h + bh - 1) // bh
+    need = blocks_x * rows * bb
+    raw = bytes(memory[fetch.base_address:fetch.base_address + need])
+    if len(raw) < need:
+        raise FetchUnsupported("texture past memory image")
+    raw = swap_bytes(raw, fetch.endian)
+    out = bytearray(w * h * 4)
+    for by in range(rows):
+        for bx in range(blocks_x):
+            block = raw[(by * blocks_x + bx) * bb:
+                        (by * blocks_x + bx + 1) * bb]
+            if bw == 4:  # DXT family
+                if fetch.format in (18, 51):
+                    px = _dxt_color_block(block, 1)
+                elif fetch.format in (19, 52):
+                    px = _dxt_color_block(block[8:16], 3)
+                    px = [p[:3] + (_expand(
+                        (block[i // 2] >> (4 * (i % 2))) & 15, 4),)
+                        for i, p in enumerate(px)]
+                elif fetch.format in (20, 53):
+                    px = _dxt_color_block(block[8:16], 5)
+                    al = _dxt5_alpha(block[:8])
+                    px = [p[:3] + (al[i],) for i, p in enumerate(px)]
+                elif fetch.format == 59:  # DXT5A: alpha block as R
+                    al = _dxt5_alpha(block)
+                    px = [(a, a, a, 255) for a in al]
+                elif fetch.format == 49:  # DXN: two alpha blocks RG
+                    r = _dxt5_alpha(block[:8])
+                    g = _dxt5_alpha(block[8:16])
+                    px = [(r[i], g[i], 0, 255) for i in range(16)]
+                else:
+                    raise FetchUnsupported(name)
+                for i, p in enumerate(px):
+                    x, y = bx * 4 + i % 4, by * 4 + i // 4
+                    if x < w and y < h:
+                        out[(y * w + x) * 4:(y * w + x) * 4 + 4] = \
+                            bytes(p)
+            else:
+                x, y = bx, by
+                if x >= w:
+                    continue
+                alias = {8: 2, 9: 2, 14: 6, 50: 6}.get(
+                    fetch.format, fetch.format)
+                v = decode_vertex(block, alias) \
+                    if alias in VERTEX_FORMATS else None
+                if v is None:
+                    raise FetchUnsupported(name)
+                rgba = bytes(max(0, min(255, round(c * 255)))
+                             for c in v)
+                out[(y * w + x) * 4:(y * w + x) * 4 + 4] = rgba
+    return w, h, bytes(out)
+
+
+# ---- PM4 draw / constants --------------------------------------------
+PRIMITIVE_NAMES = {
+    0: "none", 1: "point_list", 2: "line_list", 3: "line_strip",
+    4: "triangle_list", 5: "triangle_fan", 6: "triangle_strip",
+    7: "triangle_with_w_flags", 8: "rectangle_list", 12: "line_loop",
+    13: "quad_list", 14: "quad_strip", 15: "polygon",
+}
+
+
+@dataclass
+class Draw:
+    prim_type: int
+    index_count: int
+    src_sel: int        # 0 indexed, 2 auto
+    index_base: int = 0     # physical, indexed only
+    index_size: int = 0     # bytes, indexed only
+    index_32bit: bool = False
+    endian: int = 0
+    inline_indices: tuple = ()  # DRAW_INDX_2 payload indices
+
+    @property
+    def prim_name(self):
+        return PRIMITIVE_NAMES.get(self.prim_type,
+                                   f"prim{self.prim_type}")
+
+
+def parse_draw(opcode, payload):
+    """PM4 DRAW_INDX (0x22) / DRAW_INDX_2 (0x36) / _BIN (0x34/0x35)
+    payload dwords (host order). Layout per Xenia command processor:
+    DRAW_INDX: viz, prim|src_sel<<6|index32<<11|count<<16,
+    [index_base, index_size|endian<<30]. DRAW_INDX_2: same prim word
+    first, then inline indices. _BIN variants carry bin ids after the
+    draw words; parsed for the draw part, bins counted by caller."""
+    if opcode in (0x22, 0x34):
+        if len(payload) < 2:
+            raise FetchUnsupported("DRAW_INDX short")
+        word = payload[1]
+        draw = Draw(prim_type=word & 0x3F, index_count=word >> 16,
+                    src_sel=(word >> 6) & 3,
+                    index_32bit=bool((word >> 11) & 1))
+        if draw.src_sel == 0:
+            if len(payload) < 4:
+                raise FetchUnsupported("DRAW_INDX indexed short")
+            draw.index_base = payload[2] & 0xFFFFFFFC
+            size_word = payload[3]
+            draw.endian = size_word >> 30
+            draw.index_size = (size_word & 0xFFFFFF) * \
+                (4 if draw.index_32bit else 2)
+        return draw
+    if opcode in (0x36, 0x35):
+        if len(payload) < 1:
+            raise FetchUnsupported("DRAW_INDX_2 short")
+        word = payload[0]
+        draw = Draw(prim_type=word & 0x3F, index_count=word >> 16,
+                    src_sel=(word >> 6) & 3,
+                    index_32bit=bool((word >> 11) & 1))
+        inline = payload[1:]
+        if draw.index_32bit:
+            draw.inline_indices = tuple(inline[:draw.index_count])
+        else:
+            vals = []
+            for d in inline:
+                vals.extend((d & 0xFFFF, d >> 16))
+            draw.inline_indices = tuple(vals[:draw.index_count])
+        return draw
+    raise FetchUnsupported(f"draw opcode 0x{opcode:02x}")
+
+
+def decode_indices(memory, draw):
+    """Index buffer -> tuple of vertex indices (bounds-checked)."""
+    if draw.src_sel == 2:
+        return tuple(range(draw.index_count))
+    if draw.inline_indices:
+        return draw.inline_indices
+    if draw.src_sel != 0:
+        raise FetchUnsupported(f"draw src_sel {draw.src_sel}")
+    elem = 4 if draw.index_32bit else 2
+    need = draw.index_count * elem
+    if need > draw.index_size and draw.index_size:
+        raise FetchUnsupported("index count exceeds index_size")
+    raw = bytes(memory[draw.index_base:draw.index_base + need])
+    if len(raw) < need:
+        raise FetchUnsupported("index buffer past memory image")
+    raw = swap_bytes(raw + b"\0" * (-len(raw) % 4), draw.endian)[:need]
+    code = "<%dI" % draw.index_count if draw.index_32bit \
+        else "<%dH" % draw.index_count
+    return struct.unpack(code, raw) if draw.index_count else ()
+
+
+def parse_set_constant(payload):
+    """PM4_SET_CONSTANT (0x2D): payload[0] index|type<<16, then values.
+    Returns (register_base, values) with bases ALU 0x4000 / FETCH
+    0x4800 / BOOL 0x4900 / LOOP 0x4908 (Xenia command processor)."""
+    if not payload:
+        raise FetchUnsupported("SET_CONSTANT empty")
+    index = payload[0] & 0x7FF
+    ctype = (payload[0] >> 16) & 0xFF
+    bases = {0: ALU_REG_BASE, 1: FETCH_REG_BASE,
+             2: BOOL_REG_BASE, 3: LOOP_REG_BASE}
+    if ctype not in bases:
+        raise FetchUnsupported(f"SET_CONSTANT type {ctype}")
+    return bases[ctype] + index, tuple(payload[1:])

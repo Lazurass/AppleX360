@@ -86,26 +86,38 @@ class ShaderTest(unittest.TestCase):
         self.assertIn("1.0 /", msl)
         self.assertIn("r[2].w = st4.w", msl)
 
-    def test_vfetch_unsupported_host(self):
+    def test_vfetch_float_format_supported(self):
         # vfetch r1, r0.x, vf0: opcode0 src0 dest1 must_be_one const0
         w0 = (0 | (0 << 5) | (1 << 12) | (1 << 19))
-        w1 = 0x688  # dst swizzle xyzw (3-bit fields 0,1,2,3)
         w1 = 0 | (1 << 3) | (2 << 6) | (3 << 9) | (36 << 16)
         w2 = 4  # stride 4
         f = decode_fetch(w0, w1, w2)
         self.assertEqual((f.name, f.dest, f.format, f.stride),
                          ("vfetch", 1, 36, 4))
         msl, stats = translate(program([[w0, w1, w2]], 1), pixel=False)
-        self.assertFalse(stats.ok)
-        self.assertIn("vfetch-host", stats.unsupported)
-        self.assertIn("xenos_vfetch(0", msl)
+        self.assertTrue(stats.ok, stats.unsupported)
+        self.assertIn("xenos_vfetch(guest_mem, u, vfetch_addr, 0", msl)
+        self.assertIn("static float4 xenos_vfetch", msl)
+        self.assertIn("uint4 fetch[48]", msl)
 
-    def test_tfetch_unsupported_host(self):
+    def test_vfetch_packed_approx_counted(self):
+        w0 = (0 | (0 << 5) | (1 << 12) | (1 << 19))
+        w1 = 0 | (1 << 3) | (2 << 6) | (3 << 9) | (6 << 16)  # 8_8_8_8
+        msl, stats = translate(program([[w0, w1, 4]], 1), pixel=False)
+        self.assertIn("vfetch-packed-approx6", stats.unsupported)
+        self.assertIn("case 6:", msl)  # helper still decodes it
+
+    def test_tfetch_2d_supported_cube_counted(self):
         w0 = 1 | (0 << 5) | (2 << 12) | (3 << 20)
         w1 = 0 | (1 << 3) | (2 << 6) | (3 << 9)
-        msl, stats = translate(program([[w0, w1, 0]], 1), pixel=True)
-        self.assertIn("tfetch-host", stats.unsupported)
-        self.assertIn("xenos_tfetch(3", msl)
+        msl, stats = translate(program([[w0, w1, 1 << 16]], 1),
+                               pixel=True)  # dimension 1 = 2D
+        self.assertTrue(stats.ok, stats.unsupported)
+        self.assertIn("tex[3].sample(samp, r[0].xy)", msl)
+        self.assertIn("xenos_tex_result", msl)
+        msl, stats = translate(program([[w0, w1, 3 << 16]], 1),
+                               pixel=True)  # cube: not built
+        self.assertIn("tfetch-dim3", stats.unsupported)
 
     def test_swizzle_relative(self):
         # .wzyx fields: 3,1,3,1 -> 0x77

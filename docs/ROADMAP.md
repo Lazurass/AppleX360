@@ -29,25 +29,37 @@ the real thing — no fake stages, no "games run" claims before they do.
    vcmpgtub/vupkhsh/vupklsh implemented; invalid rld/op31-xo827/
    vmx-xo1030/op6-shift10/11 data words padding-counted, loud if
    executed) — expect 0 unimplemented next on-device run.
-6. **GPU** 🚧 Xenos command-processor skeleton in generated
-   `hle.c`: Vd* HLE (engines/ring/rptr-writeback/irq callback/
-   system command buffer/swap/video mode, ordinals per Xenia
-   table), PM4 ring walk (type0/1/2 regs, indirect buffers,
-   MEM_WRITE/EVENT fences, REG_RMW, COND_WRITE, WAIT_REG_MEM
-   check-once, INTERRUPT, XE_SWAP present hook), CP + 60 Hz
-   vblank threads, draw packets counted/logged NOT rendered,
-   unknown opcodes stop the stream loudly. Guest shell has a
-   real MTKView (clear-only, resolution/FPS settings applied;
-   MSAA recorded). Shader stage 🚧: PM4 IM_LOAD (0x27) /
-   IM_LOAD_IMMEDIATE (0x2B, size-checked) capture in generated
-   `hle.c` (FNV hash, reachable-CF walk counting exec/ALU/fetch,
-   weak `applex360_shader_loaded` hook, stats), Xenos microcode
-   decoder + MSL translator skeleton (`x360/shader.py` tested
-   with synthetic ucode; guest `ShaderTranslator.swift` mirror):
-   48-bit CF pairs, 96-bit ALU vector+scalar + fetch, common ALU
-   ops, export masks (const 0/1), predication, pc-switch control
-   flow. Fetch helpers (`xenos_vfetch`/`xenos_tfetch`), raster/
-   EDRAM, texture upload to Metal next — no fake frames.
+6. **GPU** 🚧 Xenos command processor in generated `hle.c`: Vd*
+   HLE (engines/ring/rptr-writeback/irq callback/system command
+   buffer/swap/video mode, ordinals per Xenia table), PM4 ring
+   walk (type0/1/2 regs, indirect buffers, MEM_WRITE/EVENT
+   fences, REG_RMW, COND_WRITE, WAIT_REG_MEM check-once,
+   INTERRUPT, XE_SWAP present hook), CP + 60 Hz vblank threads,
+   unknown opcodes stop the stream loudly. Shader stage 🚧: PM4
+   IM_LOAD (0x27) / IM_LOAD_IMMEDIATE (0x2B, size-checked) capture
+   (FNV hash, reachable-CF walk, weak `applex360_shader_loaded`
+   hook, stats), Xenos microcode decoder + MSL translator
+   (`x360/shader.py` tested; guest `ShaderTranslator.swift`
+   mirror, identical MSL header): 48-bit CF pairs, 96-bit ALU +
+   fetch, export masks, predication, pc-switch control flow,
+   VS/PS varying interface. Raster/fetch stage 🚧: SET_CONSTANT
+   (0x2D) into ALU/fetch/bool/loop windows, DRAW_INDX/_2/_BIN
+   parsing (prim/count/src_sel/index base+size+endian, index
+   bounds scan, malformed counted) + weak `applex360_gpu_draw`
+   hook + stats, vertex/texture fetch-constant decode exports;
+   MSL vfetch reads guest memory via fetch constants (float/half
+   exact, packed unsigned-normalized approx counted — signed/
+   normalized flags not decoded), tfetch 2D samples bound texture
+   array + swizzle/exp-adjust (1D/3D/cube counted); `x360/fetch.py`
+   tested mirror (fetch constants, vertex formats, linear texture
+   decode incl. DXT1/3/5, index decode, draw/SET_CONSTANT parse;
+   tiled raises loud). Guest shell: GuestRaster hooks cache MSL
+   by hash, queue draws, Metal view compiles pipelines, encodes
+   draws when pipeline + guest-memory buffer succeed (skips
+   counted), linear BGRA8 frontbuffer blit (tiled frontbuffer
+   will look wrong). Next: EDRAM resolve, tiled untile, texture
+   upload from fetch constants, render-target/blend/depth state,
+   uniforms upload from register windows — no fake frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
    Mac/CI compile + failure report, `docs/COMPILE-TEST.md`

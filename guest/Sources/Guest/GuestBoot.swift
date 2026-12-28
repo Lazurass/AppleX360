@@ -19,7 +19,7 @@ enum GuestBoot {
     static var status: String {
         isLinked
             ? "Compiled guest linked — boot is bring-up, loud stubs abort"
-            : "Metal view clear-only — compiled guest not linked yet"
+            : "Metal raster/fetch shell — compiled guest not linked yet"
     }
 
     private static func bootSymbol() -> BootFn? {

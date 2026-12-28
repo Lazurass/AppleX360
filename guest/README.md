@@ -1,10 +1,16 @@
 # AppleX360 guest app shell (template)
 
 Template for the unsigned guest IPA AppleX360 will package per game.
-**Not a runnable game yet**: no compiled lifted code or guest framebuffer is linked in;
-the Metal view clears only (CP/Vd + shader-capture skeleton lives in generated hle.c;
-`ShaderTranslator.swift` decodes Xenos microcode to MSL, fetch helpers/raster not built).
-The shell is honest about that on screen.
+**Not a runnable game yet**: no compiled lifted code is linked in
+the bare template. Raster/fetch shell is real: `GuestRaster.swift`
+overrides the weak hle.c hooks (shader MSL cache by hash, draw
+queue, present descriptor), `MetalGuestView` compiles VS/PS
+pipelines from cached MSL, encodes queued draws when pipeline +
+guest-memory buffer succeed (skips counted), and blits the
+frontbuffer as linear BGRA8. EDRAM resolve, tiled untile and
+texture upload from fetch constants are not built — a tiled
+frontbuffer will look wrong, and placeholder textures bind until
+upload lands. The shell is honest about that on screen.
 
 Ships in the template:
 
