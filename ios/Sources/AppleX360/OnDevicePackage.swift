@@ -217,7 +217,11 @@ enum OnDevicePackage {
                 "Payload/\(appName).app/ExportedGame/manifest.json",
             ]
             for name in required where !entries.contains(name) {
-                return .failed("IPA missing \(name)")
+                let sample = entries.prefix(5)
+                    .joined(separator: ", ")
+                return .failed(
+                    "IPA missing \(name) "
+                    + "(\(entries.count) entries: \(sample))")
             }
             let fileName = "\(appName)-unsigned.ipa"
             let destination = docs.appendingPathComponent(fileName)
@@ -262,22 +266,53 @@ enum ZipWriter {
     }
 
     /// Zip `directory/rootName` recursively. Returns entry names.
+    ///
+    /// Manual contentsOfDirectory walk, NOT FileManager.enumerator:
+    /// the enumerator treats `<Name>.app` as a package and does not
+    /// descend into it on iOS, so the first on-device package
+    /// produced an IPA with no Payload/<Name>.app/Info.plist (or
+    /// anything else from inside the app). Relative names are
+    /// carried through the recursion, so /var vs /private/var
+    /// symlink prefixes can never corrupt entry names either.
     static func zip(directory: URL, rootName: String,
                     to output: URL) throws -> [String] {
         let fm = FileManager.default
         let root = directory.appendingPathComponent(rootName)
-        guard let enumerator = fm.enumerator(
-            at: root, includingPropertiesForKeys: [.isRegularFileKey])
-        else { throw ZipError.tooLarge(rootName) }
-        var files: [(name: String, url: URL)] = []
-        for case let url as URL in enumerator {
-            let values = try? url.resourceValues(
-                forKeys: [.isRegularFileKey])
-            guard values?.isRegularFile == true else { continue }
-            let relative = url.path.dropFirst(
-                directory.path.count + 1)
-            files.append((String(relative), url))
+        var files: [(name: String, url: URL, isDir: Bool)] = []
+        func collect(_ dir: URL, prefix: String) throws {
+            let children = try fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .isDirectoryKey,
+                    .isSymbolicLinkKey,
+                ],
+                options: [])
+                .sorted { $0.lastPathComponent
+                    < $1.lastPathComponent }
+            for child in children {
+                let name = prefix + child.lastPathComponent
+                let values = try? child.resourceValues(
+                    forKeys: [.isRegularFileKey, .isDirectoryKey,
+                              .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    // Store the target's bytes as a regular file;
+                    // a dangling link fails loudly on read below.
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: child.path,
+                                     isDirectory: &isDir),
+                       !isDir.boolValue {
+                        files.append((name, child, false))
+                    }
+                } else if values?.isDirectory == true {
+                    files.append((name + "/", child, true))
+                    try collect(child, prefix: name + "/")
+                } else if values?.isRegularFile == true {
+                    files.append((name, child, false))
+                }
+            }
         }
+        files.append((rootName + "/", root, true))
+        try collect(root, prefix: rootName + "/")
         files.sort { $0.name < $1.name }
 
         fm.createFile(atPath: output.path, contents: nil)
@@ -298,21 +333,33 @@ enum ZipWriter {
             return Data(bytes: &v, count: 4)
         }
         for file in files {
-            let size = ((try? fm.attributesOfItem(
-                atPath: file.url.path))?[.size] as? NSNumber)?
-                .uint64Value ?? 0
+            let attrs = try? fm.attributesOfItem(
+                atPath: file.url.path)
+            let size: UInt64 = file.isDir ? 0
+                : ((attrs?[.size] as? NSNumber)?
+                    .uint64Value ?? 0)
             guard size < 0xFFFF_FFFF else {
                 throw ZipError.tooLarge(file.name)
             }
+            // Preserve the executable bit (guest binary); a flat
+            // 0644 IPA can install with a non-executable main binary.
+            let perms = (attrs?[.posixPermissions] as? NSNumber)?
+                .intValue ?? 0o644
+            let mode: UInt32 = file.isDir ? 0o040755
+                : (perms & 0o111) != 0 ? 0o100755 : 0o100644
             // CRC pass (streamed), then copy pass.
-            var crc: UInt32 = 0xFFFF_FFFF
-            let reader = try FileHandle(forReadingFrom: file.url)
-            while let chunk = try? reader.read(
-                upToCount: 1024 * 1024), !chunk.isEmpty {
-                crc = crc32(chunk, seed: crc)
+            var crc: UInt32 = 0
+            if !file.isDir {
+                crc = 0xFFFF_FFFF
+                let reader = try FileHandle(
+                    forReadingFrom: file.url)
+                while let chunk = try? reader.read(
+                    upToCount: 1024 * 1024), !chunk.isEmpty {
+                    crc = crc32(chunk, seed: crc)
+                }
+                try? reader.close()
+                crc ^= 0xFFFF_FFFF
             }
-            try? reader.close()
-            crc ^= 0xFFFF_FFFF
             let nameData = Data(file.name.utf8)
             let localOffset = offset
             var header = Data()
@@ -328,12 +375,15 @@ enum ZipWriter {
             header += u16(0)                   // extra length
             header += nameData
             try write(header)
-            let copier = try FileHandle(forReadingFrom: file.url)
-            while let chunk = try? copier.read(
-                upToCount: 1024 * 1024), !chunk.isEmpty {
-                try write(chunk)
+            if !file.isDir {
+                let copier = try FileHandle(
+                    forReadingFrom: file.url)
+                while let chunk = try? copier.read(
+                    upToCount: 1024 * 1024), !chunk.isEmpty {
+                    try write(chunk)
+                }
+                try? copier.close()
             }
-            try? copier.close()
 
             var entry = Data()
             entry += u32(0x02014b50)           // central directory
@@ -348,7 +398,7 @@ enum ZipWriter {
             entry += u16(UInt16(nameData.count))
             entry += u16(0) + u16(0) + u16(0)  // extra/comment/disk
             entry += u16(0)                    // internal attrs
-            entry += u32(0o100644 << 16)       // external attrs
+            entry += u32(mode << 16)           // external attrs
             entry += u32(UInt32(localOffset))
             entry += nameData
             central += entry
