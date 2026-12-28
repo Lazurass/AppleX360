@@ -126,3 +126,5 @@ Guest app (the IPA AppleX360 produces) must ship with:
 - Graphics settings (resolution scale, FPS cap, MSAA, texture filtering)
 - Controller support (MFi/Xbox/PlayStation pads)
 - Per-game settings saved in the guest app
+
+<!-- rebuild -->
