@@ -16,10 +16,12 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: curl -fsSLo /tmp/x.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip && unzip -qo /tmp/x.zip -d /tmp/x && echo /tmp/x/xcodegen/bin >> $GITHUB_PATH
+        
       - name: Decode app icon
         run: python3 -c "import base64,pathlib;pathlib.Path('ios/Sources/AppleX360/Assets.xcassets/AppIcon.appiconset/icon-1024.png').write_bytes(base64.b64decode(pathlib.Path('assets/logo.png.b64').read_bytes()))"
       - name: Generate project
