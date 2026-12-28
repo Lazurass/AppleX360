@@ -127,6 +127,27 @@ enum Hle {
         322: "RtlUnicodeStringToAnsiString", 329: "RtlVirtualUnwind",
         338: "KeTlsAlloc", 339: "KeTlsFree", 340: "KeTlsGetValue",
         341: "KeTlsSetValue",
+        432: "VdBlockUntilGUIIdle",
+        433: "VdCallGraphicsNotificationRoutines",
+        436: "VdEnableDisableClockGating",
+        438: "VdEnableRingBufferRPtrWriteBack",
+        441: "VdGetCurrentDisplayGamma",
+        442: "VdGetCurrentDisplayInformation",
+        444: "VdGetGraphicsAsicID", 445: "VdGetSystemCommandBuffer",
+        446: "VdGlobalDevice", 447: "VdGlobalXamDevice",
+        450: "VdInitializeEngines", 451: "VdInitializeRingBuffer",
+        452: "VdInitializeScaler",
+        453: "VdInitializeScalerCommandBuffer",
+        454: "VdIsHSIOTrainingSucceeded", 455: "VdPersistDisplay",
+        456: "VdQuerySystemCommandBuffer", 457: "VdQueryVideoFlags",
+        458: "VdQueryVideoMode", 467: "VdSetDisplayMode",
+        469: "VdSetGraphicsInterruptCallback",
+        472: "VdSetSystemCommandBuffer",
+        473: "VdSetSystemCommandBufferGpuIdentifierAddress",
+        476: "VdShutdownEngines", 477: "VdTurnDisplayOff",
+        478: "VdTurnDisplayOn", 603: "VdSwap",
+        616: "VdInitializeEDRAM", 617: "VdRetrainEDRAM",
+        618: "VdRetrainEDRAMWorker",
     ]
     static let xamNames: [UInt32: String] = [
         400: "XamInputGetCapabilities", 401: "XamInputGetState",
@@ -246,6 +267,21 @@ enum Hle {
         "XamGetOverlappedResult",
         "XGetVideoMode",
         "XamInputGetCapabilities",
+        "VdInitializeEngines", "VdShutdownEngines",
+        "VdInitializeRingBuffer", "VdEnableRingBufferRPtrWriteBack",
+        "VdSetGraphicsInterruptCallback",
+        "VdSetSystemCommandBufferGpuIdentifierAddress",
+        "VdGetSystemCommandBuffer", "VdSetSystemCommandBuffer",
+        "VdQuerySystemCommandBuffer", "VdSwap", "VdQueryVideoMode",
+        "VdQueryVideoFlags", "VdGetCurrentDisplayInformation",
+        "VdGetCurrentDisplayGamma", "VdGetGraphicsAsicID",
+        "VdSetDisplayMode", "VdPersistDisplay",
+        "VdInitializeScalerCommandBuffer", "VdInitializeScaler",
+        "VdInitializeEDRAM", "VdRetrainEDRAM", "VdRetrainEDRAMWorker",
+        "VdIsHSIOTrainingSucceeded", "VdBlockUntilGUIIdle",
+        "VdCallGraphicsNotificationRoutines",
+        "VdEnableDisableClockGating", "VdTurnDisplayOn",
+        "VdTurnDisplayOff",
     ]
 
     static func sanitize(_ name: String) -> String {
@@ -1781,6 +1817,410 @@ HLE_IMPL(XamInputGetCapabilities) {
     /* No controller wired into guest yet: honest not-connected. */
     HLE_RET(1167 /*ERROR_DEVICE_NOT_CONNECTED*/);
 }
+
+
+/* ---- Xenos GPU skeleton: PM4 command processor + Vd* HLE -------
+ * HONEST SCOPE: ring buffer walk, register file, memory/fence/
+ * interrupt packets, swap present hook, vblank callback, draw
+ * packet COUNTING. No shader translation, no rasterization, no
+ * EDRAM resolve — draws are counted and logged once, never faked
+ * as rendered. Metal present hook is weak: guest shell overrides
+ * applex360_gpu_present to show the frontbuffer once texture
+ * upload lands; default just logs.
+ * Physical addresses use this HLE's identity model (MmAllocate
+ * PhysicalMemory returns guest VA), consistent with MmGetPhysical
+ * Address. 0xA0000000/0xC0000000 aliases are stripped to physical
+ * then used as-is (documented approximation).
+ * PM4: type=h>>30; type0 base=h&0x7FFF count=((h>>16)&0x3FFF)+1
+ * one-reg bit15; type1 two regs; type2 nop; type3 opcode=
+ * (h>>8)&0x7F count=((h>>16)&0x3FFF)+1 payload dwords. */
+#define GPU_REG_COUNT 0x10000
+#define GPU_REG_PAGE 0x7FC80000u
+#define GPU_CP_RB_WPTR 0x01C5
+static uint32_t gpu_regs[GPU_REG_COUNT];
+static struct {
+    uint8_t *base;
+    int engines_on;
+    uint32_t ring_base, ring_dwords, ring_rptr;
+    uint32_t rptr_writeback, sys_cmd_buf, sys_cmd_id_addr;
+    uint32_t irq_callback, irq_context;
+    uint32_t width, height;
+    uint64_t packets, draws, swaps, unknown, fences, vblanks;
+    int draw_warned, unknown_warned;
+    pthread_t cp_thread, vblank_thread;
+    volatile int threads_on;
+} gpu = { .width = 1280, .height = 720 };
+
+typedef struct {
+    uint64_t packets, draws, swaps, unknown, fences, vblanks;
+    uint32_t width, height, ring_dwords, ring_rptr;
+    int engines_on;
+} AppleX360GpuStats;
+void applex360_gpu_stats(AppleX360GpuStats *out) {
+    if (!out) return;
+    out->packets = gpu.packets; out->draws = gpu.draws;
+    out->swaps = gpu.swaps; out->unknown = gpu.unknown;
+    out->fences = gpu.fences; out->vblanks = gpu.vblanks;
+    out->width = gpu.width; out->height = gpu.height;
+    out->ring_dwords = gpu.ring_dwords; out->ring_rptr = gpu.ring_rptr;
+    out->engines_on = gpu.engines_on;
+}
+/* Weak present hook: Metal guest shell overrides. */
+__attribute__((weak)) void applex360_gpu_present(
+        uint32_t frontbuffer, uint32_t width, uint32_t height,
+        uint64_t swap_count) {
+    fprintf(stderr, "[applex360] gpu present #%llu fb=0x%08x %ux%u "
+            "(no Metal framebuffer upload yet)\n",
+            (unsigned long long)swap_count, frontbuffer, width, height);
+}
+static uint32_t gpu_phys(uint32_t addr) {
+    if ((addr & 0xE0000000u) == 0xA0000000u
+        || (addr & 0xE0000000u) == 0xC0000000u)
+        return addr & 0x1FFFFFFFu;
+    return addr;
+}
+static void gpu_commit_reg_page(uint8_t *base) {
+    static uint8_t *done = NULL;
+    if (done == base) return;
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)(base + GPU_REG_PAGE)
+                      & ~((uintptr_t)page - 1);
+    if (mprotect((void *)start, 0x10000, PROT_READ | PROT_WRITE) == 0)
+        done = base;
+    else
+        fprintf(stderr, "[applex360] gpu reg page commit failed\n");
+}
+static void gpu_irq(uint32_t source) {
+    if (!gpu.irq_callback || !gpu.base) return;
+    PPCContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    uint32_t stack = hle_alloc(gpu.base, 256 * 1024, 0x47505520u, 16);
+    ctx.r[1] = stack + 256 * 1024 - 0x70;
+    ctx.r[3] = source;
+    ctx.r[4] = gpu.irq_context;
+    ppc_call_indirect(&ctx, gpu.base, gpu.irq_callback);
+}
+static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
+                       int depth);
+/* Execute one PM4 stream. Returns dwords consumed, or -1 on an
+ * unknown/short packet (logged, counted — stream stops honestly). */
+static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
+                       int depth) {
+    uint32_t i = 0;
+    if (depth > 8) {
+        fprintf(stderr, "[applex360] gpu indirect buffer depth>8\n");
+        return -1;
+    }
+    while (i < dwords) {
+        uint32_t h = PPC_LOAD32(base, addr + i * 4);
+        uint32_t type = h >> 30;
+        gpu.packets++;
+        if (type == 2) { i++; continue; }
+        if (type == 0 || type == 1) {
+            uint32_t count = type == 1 ? 2
+                             : (((h >> 16) & 0x3FFF) + 1);
+            if (i + 1 + count > dwords) return -1;
+            if (type == 0) {
+                uint32_t reg = h & 0x7FFF;
+                int one = (h >> 15) & 1;
+                uint32_t k;
+                for (k = 0; k < count; k++)
+                    gpu_regs[(reg + (one ? 0 : k)) & 0xFFFF] =
+                        PPC_LOAD32(base, addr + (i + 1 + k) * 4);
+            } else {
+                gpu_regs[h & 0x7FFF] = PPC_LOAD32(base, addr + (i + 1) * 4);
+                gpu_regs[(h >> 11) & 0x7FFF] =
+                    PPC_LOAD32(base, addr + (i + 2) * 4);
+            }
+            i += 1 + count;
+            continue;
+        }
+        uint32_t opcode = (h >> 8) & 0x7F;
+        uint32_t count = ((h >> 16) & 0x3FFF) + 1;
+        if (i + 1 + count > dwords) return -1;
+        uint32_t p = addr + (i + 1) * 4; /* payload guest addr */
+        switch (opcode) {
+        case 0x10: /* NOP */
+        case 0x48: /* ME_INIT */
+        case 0x2C: /* INVALIDATE_STATE (approx) */
+        case 0x26: /* WAIT_FOR_IDLE: CP is synchronous here */
+            break;
+        case 0x3F: /* INDIRECT_BUFFER */
+        case 0x37: { /* INDIRECT_BUFFER_PFD */
+            if (count < 2) return -1;
+            uint32_t ib = gpu_phys(PPC_LOAD32(base, p) & ~3u);
+            uint32_t ib_dwords = PPC_LOAD32(base, p + 4) & 0xFFFFF;
+            if (gpu_execute(base, ib, ib_dwords, depth + 1) < 0)
+                return -1;
+            break;
+        }
+        case 0x3D: { /* MEM_WRITE: addr, values... */
+            if (count < 2) return -1;
+            uint32_t dst = gpu_phys(PPC_LOAD32(base, p) & ~3u);
+            uint32_t k;
+            for (k = 1; k < count; k++)
+                PPC_STORE32(base, dst + (k - 1) * 4,
+                            PPC_LOAD32(base, p + k * 4));
+            gpu.fences++;
+            break;
+        }
+        case 0x58: /* EVENT_WRITE_SHD */
+        case 0x59: { /* EVENT_WRITE_EXT/CFL */
+            if (count >= 3) {
+                uint32_t dst = gpu_phys(PPC_LOAD32(base, p + 4) & ~3u);
+                if (dst) PPC_STORE32(base, dst, PPC_LOAD32(base, p + 8));
+            }
+            gpu.fences++;
+            break;
+        }
+        case 0x46: /* EVENT_WRITE */
+            gpu.fences++;
+            break;
+        case 0x54: /* INTERRUPT */
+            gpu_irq(1);
+            break;
+        case 0x3C: { /* WAIT_REG_MEM: check once, never hang */
+            if (count >= 4) {
+                uint32_t reg = PPC_LOAD32(base, p + 4) & 0xFFFF;
+                uint32_t ref = PPC_LOAD32(base, p + 8);
+                uint32_t mask = PPC_LOAD32(base, p + 12);
+                if ((gpu_regs[reg] & mask) != (ref & mask))
+                    fprintf(stderr, "[applex360] gpu WAIT_REG_MEM "
+                            "unsatisfied reg=0x%x val=0x%x ref=0x%x "
+                            "(continuing, skeleton)\n",
+                            reg, gpu_regs[reg], ref);
+            }
+            break;
+        }
+        case 0x21: { /* REG_RMW */
+            if (count >= 3) {
+                uint32_t reg = PPC_LOAD32(base, p) & 0xFFFF;
+                uint32_t and_mask = PPC_LOAD32(base, p + 4);
+                uint32_t or_mask = PPC_LOAD32(base, p + 8);
+                gpu_regs[reg] = (gpu_regs[reg] & and_mask) | or_mask;
+            }
+            break;
+        }
+        case 0x45: { /* COND_WRITE */
+            if (count >= 4) {
+                uint32_t reg = PPC_LOAD32(base, p) & 0xFFFF;
+                if ((gpu_regs[reg] & PPC_LOAD32(base, p + 8))
+                    == PPC_LOAD32(base, p + 4)) {
+                    uint32_t dst = gpu_phys(PPC_LOAD32(base, p + 12) & ~3u);
+                    if (dst && count >= 5)
+                        PPC_STORE32(base, dst, PPC_LOAD32(base, p + 16));
+                }
+            }
+            break;
+        }
+        case 0x22: /* DRAW_INDX */
+        case 0x36: /* DRAW_INDX_2 */
+        case 0x2D: /* IM_LOAD_IMMEDIATE */
+            gpu.draws++;
+            if (!gpu.draw_warned) {
+                gpu.draw_warned = 1;
+                fprintf(stderr, "[applex360] gpu draw packet counted, "
+                        "NOT rendered (shader/raster stage not built)\n");
+            }
+            break;
+        case 0x64: { /* XE_SWAP (written by VdSwap) */
+            uint32_t fb = count >= 2 ? PPC_LOAD32(base, p + 4) : 0;
+            uint32_t w = count >= 3 ? PPC_LOAD32(base, p + 8) : gpu.width;
+            uint32_t hh = count >= 4 ? PPC_LOAD32(base, p + 12) : gpu.height;
+            gpu.swaps++;
+            applex360_gpu_present(fb, w ? w : gpu.width,
+                                  hh ? hh : gpu.height, gpu.swaps);
+            gpu_irq(1);
+            break;
+        }
+        default:
+            gpu.unknown++;
+            if (!gpu.unknown_warned) {
+                gpu.unknown_warned = 1;
+                fprintf(stderr, "[applex360] gpu unknown PM4 opcode "
+                        "0x%02x header=0x%08x at 0x%08x — stream stops\n",
+                        opcode, h, addr + i * 4);
+            }
+            return -1;
+        }
+        i += 1 + count;
+    }
+    return (int)i;
+}
+/* Drain ring up to CP_RB_WPTR (guest reg page), publish rptr. */
+int applex360_gpu_pump(uint8_t *base) {
+    if (!gpu.ring_base || !gpu.ring_dwords) return 0;
+    gpu.base = base;
+    uint32_t wptr = PPC_LOAD32(base, GPU_REG_PAGE + GPU_CP_RB_WPTR * 4)
+                    % gpu.ring_dwords;
+    int total = 0;
+    while (gpu.ring_rptr != wptr) {
+        uint32_t chunk = wptr > gpu.ring_rptr
+            ? wptr - gpu.ring_rptr
+            : gpu.ring_dwords - gpu.ring_rptr;
+        int used = gpu_execute(base,
+                               gpu.ring_base + gpu.ring_rptr * 4,
+                               chunk, 0);
+        if (used < 0) { /* honest stop: skip to wptr, logged above */
+            gpu.ring_rptr = wptr;
+            break;
+        }
+        if (used == 0) break;
+        gpu.ring_rptr = (gpu.ring_rptr + (uint32_t)used)
+                        % gpu.ring_dwords;
+        total += used;
+    }
+    if (gpu.rptr_writeback)
+        PPC_STORE32(base, gpu.rptr_writeback, gpu.ring_rptr);
+    return total;
+}
+static void *gpu_cp_main(void *arg) {
+    (void)arg;
+    while (gpu.threads_on) {
+        if (gpu.base) applex360_gpu_pump(gpu.base);
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+static void *gpu_vblank_main(void *arg) {
+    (void)arg;
+    while (gpu.threads_on) {
+        struct timespec ts = { 0, 16666667 };
+        nanosleep(&ts, NULL);
+        if (!gpu.threads_on) break;
+        gpu.vblanks++;
+        gpu_irq(0); /* source 0 = vblank */
+    }
+    return NULL;
+}
+static void gpu_start_threads(uint8_t *base) {
+    gpu.base = base;
+    gpu_commit_reg_page(base);
+    if (gpu.threads_on) return;
+    gpu.threads_on = 1;
+    pthread_create(&gpu.cp_thread, NULL, gpu_cp_main, NULL);
+    pthread_create(&gpu.vblank_thread, NULL, gpu_vblank_main, NULL);
+}
+
+/* Vd* exports (ordinals per Xenia xboxkrnl_table.inc). */
+HLE_IMPL(VdInitializeEngines) {
+    gpu.engines_on = 1;
+    gpu_start_threads(base);
+    fprintf(stderr, "[applex360] VdInitializeEngines: CP skeleton on "
+            "(ring/PM4/swap/vblank; no shaders/raster yet)\n");
+    HLE_RET(1);
+}
+HLE_IMPL(VdShutdownEngines) {
+    gpu.engines_on = 0;
+    gpu.threads_on = 0;
+    HLE_RET(0);
+}
+HLE_IMPL(VdInitializeRingBuffer) {
+    /* (physical addr, size_log2): ring dwords = 1 << (log2 + 1) */
+    gpu.ring_base = gpu_phys(HLE_ARG(0));
+    uint32_t log2 = HLE_ARG(1);
+    gpu.ring_dwords = log2 < 24 ? (1u << (log2 + 1)) : 0;
+    gpu.ring_rptr = 0;
+    gpu.base = base;
+    fprintf(stderr, "[applex360] VdInitializeRingBuffer base=0x%08x "
+            "dwords=%u\n", gpu.ring_base, gpu.ring_dwords);
+    HLE_RET(0);
+}
+HLE_IMPL(VdEnableRingBufferRPtrWriteBack) {
+    gpu.rptr_writeback = gpu_phys(HLE_ARG(0));
+    if (gpu.rptr_writeback)
+        PPC_STORE32(base, gpu.rptr_writeback, gpu.ring_rptr);
+    HLE_RET(0);
+}
+HLE_IMPL(VdSetGraphicsInterruptCallback) {
+    gpu.irq_callback = HLE_ARG(0);
+    gpu.irq_context = HLE_ARG(1);
+    gpu.base = base;
+    HLE_RET(0);
+}
+HLE_IMPL(VdSetSystemCommandBufferGpuIdentifierAddress) {
+    if (HLE_ARG(0)) gpu.sys_cmd_id_addr = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(VdGetSystemCommandBuffer) {
+    /* (buffer*, value*) */
+    if (!gpu.sys_cmd_buf)
+        gpu.sys_cmd_buf = hle_alloc(base, 0x1000, 0x47505520u, 4096);
+    if (HLE_ARG(0)) PPC_STORE32(base, HLE_ARG(0), gpu.sys_cmd_buf);
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), 1);
+    HLE_RET(0);
+}
+HLE_IMPL(VdSetSystemCommandBuffer) { gpu.sys_cmd_buf = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(VdQuerySystemCommandBuffer) { HLE_RET(gpu.sys_cmd_buf); }
+HLE_IMPL(VdSwap) {
+    /* Guest reserved 64 ring dwords at arg0; write XE_SWAP packet.
+     * arg1 -> frontbuffer fetch constant (base addr at +4). */
+    uint32_t buf = HLE_ARG(0);
+    uint32_t fb = HLE_ARG(1)
+        ? (PPC_LOAD32(base, HLE_ARG(1) + 4) & 0xFFFFF000u) : 0;
+    if (buf) {
+        PPC_STORE32(base, buf + 0, 0xC0006400u | (3u << 16));
+        PPC_STORE32(base, buf + 4, 0x53574150u); /* 'SWAP' */
+        PPC_STORE32(base, buf + 8, fb);
+        PPC_STORE32(base, buf + 12, gpu.width);
+        PPC_STORE32(base, buf + 16, gpu.height);
+        uint32_t k;
+        for (k = 5; k < 64; k++)
+            PPC_STORE32(base, buf + k * 4, 0x80000000u); /* type2 nop */
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(VdQueryVideoMode) {
+    uint32_t buf = HLE_ARG(0);
+    if (buf) {
+        PPC_STORE32(base, buf + 0, gpu.width);
+        PPC_STORE32(base, buf + 4, gpu.height);
+        PPC_STORE32(base, buf + 8, 0);  /* progressive */
+        PPC_STORE32(base, buf + 12, 1); /* widescreen */
+        PPC_STORE32(base, buf + 16, 1); /* hi-def */
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(VdQueryVideoFlags) { HLE_RET(0x1 /*widescreen|HD approx*/); }
+HLE_IMPL(VdGetCurrentDisplayInformation) {
+    uint32_t buf = HLE_ARG(0);
+    if (buf) {
+        uint32_t k;
+        for (k = 0; k < 0x58; k += 4) PPC_STORE32(base, buf + k, 0);
+        PPC_STORE32(base, buf + 0, gpu.width);
+        PPC_STORE32(base, buf + 4, gpu.height);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(VdGetCurrentDisplayGamma) { HLE_RET(0x3F800000u /*1.0f bits*/); }
+HLE_IMPL(VdGetGraphicsAsicID) { HLE_RET(0x11); }
+HLE_IMPL(VdSetDisplayMode) {
+    /* Record only; display stays 720p policy until Metal sizing. */
+    fprintf(stderr, "[applex360] VdSetDisplayMode(%u,%u) recorded\n",
+            HLE_ARG(0), HLE_ARG(1));
+    HLE_RET(0);
+}
+HLE_IMPL(VdPersistDisplay) {
+    if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(VdInitializeScalerCommandBuffer) {
+    fprintf(stderr, "[applex360] VdInitializeScalerCommandBuffer "
+            "recorded (scaler not modelled)\n");
+    HLE_RET(0);
+}
+HLE_IMPL(VdInitializeScaler) { HLE_RET(0); }
+HLE_IMPL(VdInitializeEDRAM) { HLE_RET(0); }
+HLE_IMPL(VdRetrainEDRAM) { HLE_RET(1); }
+HLE_IMPL(VdRetrainEDRAMWorker) { HLE_RET(1); }
+HLE_IMPL(VdIsHSIOTrainingSucceeded) { HLE_RET(1); }
+HLE_IMPL(VdBlockUntilGUIIdle) { applex360_gpu_pump(base); HLE_RET(0); }
+HLE_IMPL(VdCallGraphicsNotificationRoutines) { HLE_RET(0); }
+HLE_IMPL(VdEnableDisableClockGating) { HLE_RET(0); }
+HLE_IMPL(VdTurnDisplayOn) { HLE_RET(0); }
+HLE_IMPL(VdTurnDisplayOff) { HLE_RET(0); }
+
 
 /* Boot init: heap, main-thread stack/PCR, variable-import slots
  * (patched by generated code after this core). */

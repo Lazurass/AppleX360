@@ -24,12 +24,22 @@ the real thing — no fake stages, no "games run" claims before they do.
    `$APPLEX360_GAME_DIR`, time/TLS/strings/DbgPrint, local-profile
    XAM user/video; variable-import slots patched at boot, main
    stack/PCR set by `applex360_hle_init`) done — remaining imports
-   stay loud stubs; XMA audio, D3D/GPU, content/input next.
+   stay loud stubs; XMA audio, D3D/shaders, content/input next.
    Translator: Deadpool's last 25 unimplemented closed (vslb/vslw/
    vcmpgtub/vupkhsh/vupklsh implemented; invalid rld/op31-xo827/
    vmx-xo1030/op6-shift10/11 data words padding-counted, loud if
    executed) — expect 0 unimplemented next on-device run.
-6. **GPU** — Xenos shader/command translation to Metal.
+6. **GPU** 🚧 Xenos command-processor skeleton in generated
+   `hle.c`: Vd* HLE (engines/ring/rptr-writeback/irq callback/
+   system command buffer/swap/video mode, ordinals per Xenia
+   table), PM4 ring walk (type0/1/2 regs, indirect buffers,
+   MEM_WRITE/EVENT fences, REG_RMW, COND_WRITE, WAIT_REG_MEM
+   check-once, INTERRUPT, XE_SWAP present hook), CP + 60 Hz
+   vblank threads, draw packets counted/logged NOT rendered,
+   unknown opcodes stop the stream loudly. Guest shell has a
+   real MTKView (clear-only, resolution/FPS settings applied;
+   MSAA recorded). Shader translation, raster/EDRAM, texture
+   upload to Metal next — no fake frames.
 7. **Compile + package** — unsigned guest IPA + data folder out, sign
    externally, iOS 17+.
 

@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// Guest shell: honest placeholder framebuffer area + Xbox 360 touch
-/// overlay (customizable opacity/layout) + graphics settings sheet.
-/// The Metal framebuffer and recompiled game link in later; this
-/// template never pretends a game is running.
+/// Guest shell: Metal clear view (no guest framebuffer yet) +
+/// Xbox 360 touch overlay + graphics settings sheet. Never
+/// pretends a game is running.
 struct GuestView: View {
     let titleID: String
     let gameTitle: String
@@ -21,10 +20,11 @@ struct GuestView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.black.ignoresSafeArea()
+                MetalGuestView(settings: settings)
+                    .ignoresSafeArea()
                 VStack(spacing: 8) {
                     Text(gameTitle).font(.title2.bold()).foregroundStyle(.white)
-                    Text("Guest shell — recompiled code / HLE / GPU not linked yet")
+                    Text("Metal view clear-only — guest framebuffer / shaders not linked yet")
                         .font(.footnote).foregroundStyle(.gray)
                     if let name = ControllerInput.connectedName {
                         Text("Controller: \(name)")

@@ -738,7 +738,7 @@ struct ContentView: View {
                                 hle = Hle.generate(libraries: libraries,
                                                    weakStubs: weak)
                                 if let hle {
-                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
+                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file/GPU-CP) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
                                 } else {
                                     await uiLog("[hle] hle.c generation failed")
                                 }
@@ -750,7 +750,7 @@ struct ContentView: View {
                                 await uiLog("[compile] runtime/manifest generation failed")
                             }
                             await uiStage(5, "stop")
-                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE memory/threads/file real, GPU not built yet, no fake build.")
+                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE + Xenos CP/Vd skeleton real, shaders/raster/Metal framebuffer not built yet, no fake build.")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                             await uiStage(4, "stop")
