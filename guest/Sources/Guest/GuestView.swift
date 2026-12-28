@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Guest shell: Metal raster/fetch view (frontbuffer blit +
-/// queued draws when pipelines compile; EDRAM not built) +
+/// queued draws/resolves; no EDRAM RT yet) +
 /// Xbox 360 touch overlay + graphics settings sheet. Never
 /// pretends a game is running.
 struct GuestView: View {
@@ -241,7 +241,7 @@ struct GuestView: View {
                 Section("About") {
                     Text("Per-game settings for title \(titleID). "
                          + "Graphics options apply to the Metal "
-                         + "raster/fetch layer (EDRAM resolve pending).")
+                         + "raster/fetch layer (texture upload + resolve exec; no EDRAM RT yet).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

@@ -3,10 +3,13 @@
 Raster/fetch stage (honest scope): decodes the real fetch-constant
 layouts (field layouts per Xenia's xenos.h xe_gpu_vertex_fetch_t /
 xe_gpu_texture_fetch_t), guest endian modes, common vertex formats,
-linear (non-tiled) textures in common formats incl. DXT1/3/5 block
-decompression, index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
-packet payloads. Tiled textures, packed mips, cube/3D/stacked arrays,
-EDRAM resolve and actual rasterization are NOT done here — tiled
+linear and tiled (XGAddress2DTiledOffset untile) textures in common
+formats incl. DXT1/3/5 block decompression, texture-upload planning
++ source-hash cache, EDRAM resolve register decode + software
+resolve (clear / copy / MSAA box downsample into a tiled guest
+destination), index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
+packet payloads. Packed mips, cube/3D/stacked arrays, mip-chain
+upload and actual rasterization are NOT done here — unsupported
 input raises FetchUnsupported instead of returning wrong pixels.
 Nothing in this module claims a frame was rendered.
 
@@ -335,15 +338,13 @@ def _dxt5_alpha(block):
 
 
 def decode_texture_rgba8(memory, fetch):
-    """Linear 2D texture -> (width, height, RGBA8 bytes), swizzle and
-    exp_adjust NOT applied (caller/Metal view swizzle owns that;
-    documented). Tiled/packed-mips/cube/3D/stacked raise
+    """2D texture (linear or tiled) -> (width, height, RGBA8 bytes),
+    swizzle and exp_adjust NOT applied (caller/Metal view swizzle
+    owns that; documented). Packed-mips/cube/3D/stacked raise
     FetchUnsupported — no wrong pixels."""
     if not fetch.valid:
         raise FetchUnsupported(f"texture fetch slot {fetch.slot} "
                                f"type={fetch.type}")
-    if fetch.tiled:
-        raise FetchUnsupported("tiled texture (untile not built)")
     if fetch.dimension != 1 or fetch.stacked or fetch.packed_mips:
         raise FetchUnsupported(
             f"texture dimension={fetch.dimension} stacked="
@@ -355,7 +356,20 @@ def decode_texture_rgba8(memory, fetch):
     pitch = fetch.pitch_texels or w
     blocks_x = (pitch + bw - 1) // bw
     rows = (h + bh - 1) // bh
-    need = blocks_x * rows * bb
+    if fetch.tiled:
+        if bb not in (1, 2, 4, 8, 16):
+            raise FetchUnsupported(f"tiled texture format {name} "
+                                   f"element {bb}B not power of two")
+        log_bpp = bb.bit_length() - 1
+        # Element pitch: texel pitch converted to blocks, aligned
+        # to the 32-element macro tile.
+        elem_pitch = max(32, (blocks_x + 31) & ~31)
+        offsets = [tiled_offset_2d(bx, by, elem_pitch, log_bpp)
+                   for by in range(rows) for bx in range(blocks_x)]
+        need = (max(offsets) + 1) * bb if offsets else 0
+    else:
+        offsets = None
+        need = blocks_x * rows * bb
     raw = bytes(memory[fetch.base_address:fetch.base_address + need])
     if len(raw) < need:
         raise FetchUnsupported("texture past memory image")
@@ -363,8 +377,9 @@ def decode_texture_rgba8(memory, fetch):
     out = bytearray(w * h * 4)
     for by in range(rows):
         for bx in range(blocks_x):
-            block = raw[(by * blocks_x + bx) * bb:
-                        (by * blocks_x + bx + 1) * bb]
+            elem = offsets[by * blocks_x + bx] if offsets is not None \
+                else by * blocks_x + bx
+            block = raw[elem * bb:(elem + 1) * bb]
             if bw == 4:  # DXT family
                 if fetch.format in (18, 51):
                     px = _dxt_color_block(block, 1)
@@ -509,3 +524,267 @@ def parse_set_constant(payload):
     if ctype not in bases:
         raise FetchUnsupported(f"SET_CONSTANT type {ctype}")
     return bases[ctype] + index, tuple(payload[1:])
+
+
+# ---- tiled addressing -------------------------------------------------
+def tiled_offset_2d(x, y, pitch, log_bpp):
+    """XGAddress2DTiledOffset: element index of (x, y) in a tiled 2D
+    surface. pitch is in elements (texels, or blocks for compressed
+    formats) and must be a multiple of 32; log_bpp = log2(element
+    bytes). Formula is the standard Xenos macro/micro-tile swizzle
+    (32x32 macro tiles, 8x8 micro tiles)."""
+    if pitch <= 0 or pitch % 32:
+        raise FetchUnsupported(f"tiled pitch {pitch} not multiple of 32")
+    if not 0 <= log_bpp <= 4:
+        raise FetchUnsupported(f"tiled log_bpp {log_bpp}")
+    macro = ((x >> 5) + (y >> 5) * (pitch >> 5)) << (log_bpp + 7)
+    micro = ((x & 7) + ((y & 6) << 2)) << log_bpp
+    offset = (macro + ((micro & ~15) << 1) + (micro & 15)
+              + ((y & 8) << (3 + log_bpp)) + ((y & 1) << 4))
+    return (((offset & ~511) << 3) + ((offset & 448) << 2)
+            + (offset & 63) + ((y & 16) << 7)
+            + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >> log_bpp
+
+
+def texture_source_size(fetch):
+    """Guest bytes the base level occupies (linear or tiled), or
+    raise FetchUnsupported for formats/layouts not decoded."""
+    if not fetch.valid:
+        raise FetchUnsupported(f"texture fetch slot {fetch.slot}")
+    if fetch.dimension != 1 or fetch.stacked or fetch.packed_mips:
+        raise FetchUnsupported("texture dimension/stacked/packed_mips")
+    if fetch.format not in TEXTURE_FORMATS:
+        raise FetchUnsupported(f"texture format {fetch.format}")
+    _, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
+    pitch = fetch.pitch_texels or fetch.width
+    blocks_x = (pitch + bw - 1) // bw
+    rows = (fetch.height + bh - 1) // bh
+    if not fetch.tiled:
+        return blocks_x * rows * bb
+    if bb not in (1, 2, 4, 8, 16):
+        raise FetchUnsupported("tiled element not power of two")
+    elem_pitch = max(32, (blocks_x + 31) & ~31)
+    log_bpp = bb.bit_length() - 1
+    last = max(tiled_offset_2d(bx, by, elem_pitch, log_bpp)
+               for by in range(rows) for bx in range(blocks_x))
+    return (last + 1) * bb
+
+
+def texture_source_hash(memory, fetch):
+    """FNV-1a over the base-level source bytes: upload-cache key
+    part that catches in-place guest writes (resolve destinations
+    reused as textures)."""
+    size = texture_source_size(fetch)
+    raw = bytes(memory[fetch.base_address:fetch.base_address + size])
+    if len(raw) < size:
+        raise FetchUnsupported("texture past memory image")
+    h = 2166136261
+    for b in raw:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+@dataclass
+class TextureUploadPlan:
+    slot: int
+    key: tuple          # identity without content hash
+    width: int
+    height: int
+    format: int
+    tiled: bool
+    source_bytes: int
+    unsupported: tuple  # e.g. ("mip-chain",) — counted, not faked
+
+
+def texture_upload_plan(fetch):
+    """Base-level upload plan. Mip chains are NOT uploaded yet:
+    when mip_max > mip_min the plan says so in unsupported instead
+    of pretending the chain exists."""
+    size = texture_source_size(fetch)
+    unsupported = []
+    if fetch.mip_max > fetch.mip_min:
+        unsupported.append("mip-chain")
+    if fetch.exp_adjust:
+        unsupported.append("exp-adjust-in-decode")  # MSL applies it
+    key = (fetch.base_address, fetch.width, fetch.height,
+           fetch.format, fetch.tiled, fetch.endian,
+           fetch.pitch_texels, fetch.swizzle)
+    return TextureUploadPlan(fetch.slot, key, fetch.width,
+                             fetch.height, fetch.format, fetch.tiled,
+                             size, tuple(unsupported))
+
+
+class TextureUploadCache:
+    """Content-keyed upload cache: same fetch constant + same source
+    hash = hit (no re-upload); guest writes (resolve) change the
+    hash and force re-upload. Unsupported fetches raise and are
+    counted, never cached as placeholder success."""
+
+    def __init__(self):
+        self._entries = {}
+        self.uploads = 0
+        self.hits = 0
+        self.unsupported = 0
+
+    def get_or_upload(self, memory, fetch, uploader):
+        """uploader(plan, w, h, rgba8) -> host texture handle."""
+        try:
+            plan = texture_upload_plan(fetch)
+            digest = texture_source_hash(memory, fetch)
+        except FetchUnsupported:
+            self.unsupported += 1
+            raise
+        key = plan.key + (digest,)
+        if key in self._entries:
+            self.hits += 1
+            return self._entries[key], True
+        w, h, rgba = decode_texture_rgba8(memory, fetch)
+        handle = uploader(plan, w, h, rgba)
+        self._entries[key] = handle
+        self.uploads += 1
+        return handle, False
+
+
+# ---- EDRAM resolve -----------------------------------------------------
+# Register indices (Xenia numbering). A draw issued with
+# RB_MODECONTROL edram_mode == 6 (copy) is a resolve, not a draw:
+# RB_COPY_* describe the destination in guest memory (tiled texture),
+# RB_SURFACE_INFO/RB_COLOR_INFO/RB_DEPTH_INFO the EDRAM source.
+REG_RB_SURFACE_INFO = 0x2000
+REG_RB_COLOR_INFO = 0x2001   # +0..3 per color target
+REG_RB_DEPTH_INFO = 0x2002
+REG_RB_MODE_CONTROL = 0x2208
+REG_RB_COPY_CONTROL = 0x2318
+REG_RB_COPY_DEST_BASE = 0x2319
+REG_RB_COPY_DEST_PITCH = 0x231A
+REG_RB_COPY_DEST_INFO = 0x231B
+REG_RB_DEPTH_CLEAR = 0x231D
+REG_RB_COLOR_CLEAR = 0x231E
+EDRAM_MODE_COPY = 6
+
+
+@dataclass
+class Resolve:
+    copy_control: int
+    dest_base: int       # guest physical, page aligned
+    dest_width: int      # RB_COPY_DEST_PITCH bits 0-13 (texels)
+    dest_height: int     # bits 16-29
+    dest_info: int
+    dest_format: int     # RB_COPY_DEST_INFO bits 7-12
+    surface_info: int
+    surface_pitch: int   # RB_SURFACE_INFO bits 0-13 (pixels)
+    msaa: int            # bits 16-17: 0 1x, 1 2x, 2 4x
+    color_info: int
+    depth_info: int
+    color_clear: int     # packed in dest format, red low
+    depth_clear: int     # bits 8-31 depth, 0-7 stencil
+
+    @property
+    def copies(self):
+        # copy_command bits 20-21; 3 = clear only.
+        return ((self.copy_control >> 20) & 3) != 3
+
+    @property
+    def clears_color(self):
+        return bool((self.copy_control >> 8) & 1)
+
+    @property
+    def clears_depth(self):
+        return bool((self.copy_control >> 9) & 1)
+
+    @property
+    def src_select(self):
+        return self.copy_control & 7
+
+    @property
+    def from_depth(self):
+        return self.src_select == 4
+
+    @property
+    def samples(self):
+        return (1, 2, 4, 4)[self.msaa]
+
+
+def is_resolve_draw(regs):
+    """regs: mapping or sequence indexed by register number."""
+    return (regs[REG_RB_MODE_CONTROL] & 7) == EDRAM_MODE_COPY
+
+
+def decode_resolve(regs):
+    def r(i):
+        return regs[i] & 0xFFFFFFFF
+    surface = r(REG_RB_SURFACE_INFO)
+    pitch = r(REG_RB_COPY_DEST_PITCH)
+    dest_info = r(REG_RB_COPY_DEST_INFO)
+    src = r(REG_RB_COPY_CONTROL) & 7
+    return Resolve(
+        copy_control=r(REG_RB_COPY_CONTROL),
+        dest_base=r(REG_RB_COPY_DEST_BASE) & 0x1FFFF000,
+        dest_width=pitch & 0x3FFF,
+        dest_height=(pitch >> 16) & 0x3FFF,
+        dest_info=dest_info,
+        dest_format=(dest_info >> 7) & 0x3F,
+        surface_info=surface,
+        surface_pitch=surface & 0x3FFF,
+        msaa=(surface >> 16) & 3,
+        color_info=r(REG_RB_COLOR_INFO + min(src, 3)),
+        depth_info=r(REG_RB_DEPTH_INFO),
+        color_clear=r(REG_RB_COLOR_CLEAR),
+        depth_clear=r(REG_RB_DEPTH_CLEAR))
+
+
+def software_resolve(memory, resolve, src_rgba8=None, src_w=0,
+                     src_h=0, endian=0):
+    """Execute a resolve into guest memory (bytearray, modified).
+
+    Honest model: destination is a tiled 8_8_8_8 texture (dest
+    format 6; other dest formats raise FetchUnsupported). Clear-only
+    fills color_clear (red low). Copy takes an RGBA8 EDRAM surface
+    model: src_rgba8 holds resolve.samples RGBA quads per pixel,
+    contiguous per pixel; MSAA is box-averaged. Depth-source and
+    format conversion are not modelled and raise. endian is the
+    guest endian mode applied to destination dwords (dest-info
+    endian bits are not decoded yet, caller passes it).
+    Returns pixels written."""
+    if resolve.dest_format != 6:
+        raise FetchUnsupported(
+            f"resolve dest format {resolve.dest_format} (only 6)")
+    if resolve.from_depth:
+        raise FetchUnsupported("resolve from depth not modelled")
+    w, h = resolve.dest_width, resolve.dest_height
+    if w <= 0 or h <= 0:
+        raise FetchUnsupported("resolve dest size 0")
+    pitch = max(32, (w + 31) & ~31)
+    need = (max(tiled_offset_2d(x, y, pitch, 2)
+                for y in range(h) for x in range(w)) + 1) * 4
+    if resolve.dest_base + need > len(memory):
+        raise FetchUnsupported("resolve dest past memory image")
+    if not resolve.copies:
+        if not resolve.clears_color:
+            raise FetchUnsupported("resolve clear-only, no color clear")
+        pixel = resolve.color_clear.to_bytes(4, "little")
+        pixels = [pixel] * (w * h)
+    else:
+        if src_rgba8 is None or src_w < w or src_h < h:
+            raise FetchUnsupported("resolve copy without EDRAM surface")
+        samples = resolve.samples
+        if len(src_rgba8) < src_w * src_h * samples * 4:
+            raise FetchUnsupported("resolve source surface short")
+        pixels = []
+        for y in range(h):
+            for x in range(w):
+                acc = [0, 0, 0, 0]
+                base = (y * src_w + x) * samples * 4
+                for sidx in range(samples):
+                    for c in range(4):
+                        acc[c] += src_rgba8[base + sidx * 4 + c]
+                pixels.append(bytes((a + samples // 2) // samples
+                                    for a in acc))
+    for y in range(h):
+        for x in range(w):
+            off = resolve.dest_base + \
+                tiled_offset_2d(x, y, pitch, 2) * 4
+            dword = int.from_bytes(pixels[y * w + x], "little")
+            memory[off:off + 4] = swap_dword(dword, endian) \
+                .to_bytes(4, "little")
+    return w * h

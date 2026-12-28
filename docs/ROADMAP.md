@@ -51,15 +51,25 @@ the real thing — no fake stages, no "games run" claims before they do.
    exact, packed unsigned-normalized approx counted — signed/
    normalized flags not decoded), tfetch 2D samples bound texture
    array + swizzle/exp-adjust (1D/3D/cube counted); `x360/fetch.py`
-   tested mirror (fetch constants, vertex formats, linear texture
-   decode incl. DXT1/3/5, index decode, draw/SET_CONSTANT parse;
-   tiled raises loud). Guest shell: GuestRaster hooks cache MSL
-   by hash, queue draws, Metal view compiles pipelines, encodes
+   tested mirror (fetch constants, vertex formats, linear+tiled
+   texture decode incl. DXT1/3/5/DXN/DXT5A, index decode,
+   draw/SET_CONSTANT parse). Texture/EDRAM stage 🚧: tiled untile
+   (XGAddress2DTiledOffset, bijection-tested), texture upload
+   from draw fetch-constant snapshot (GuestTexture.swift mirror,
+   content-hash cache, base level only — mip chain counted),
+   EDRAM resolve detection in hle.c (draw with RB_MODECONTROL
+   copy mode; RB_COPY_* decode, stats, weak resolve hook, never
+   queued as draw) + software resolve model in fetch.py (clear /
+   copy / MSAA box downsample into tiled 8_8_8_8 dest, depth +
+   other dest formats loud) + guest execution (clear fills tiled
+   dest, copy reads frontbuffer texture — no EDRAM render target
+   yet, unsupported counted skipped), tiled frontbuffer untile
+   present. Guest shell: GuestRaster hooks cache MSL by hash,
+   queue draws/resolves, Metal view compiles pipelines, encodes
    draws when pipeline + guest-memory buffer succeed (skips
-   counted), linear BGRA8 frontbuffer blit (tiled frontbuffer
-   will look wrong). Next: EDRAM resolve, tiled untile, texture
-   upload from fetch constants, render-target/blend/depth state,
-   uniforms upload from register windows — no fake frames.
+   counted). Next: EDRAM render target/blend/depth state,
+   uniforms upload from register windows, mip-chain upload —
+   no fake frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
    Mac/CI compile + failure report, `docs/COMPILE-TEST.md`

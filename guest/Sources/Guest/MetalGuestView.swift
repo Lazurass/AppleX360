@@ -1,15 +1,23 @@
 import MetalKit
 import SwiftUI
 
-/// Metal guest view: clear + frontbuffer blit + queued draw encode.
+/// Metal guest view: clear + frontbuffer blit + queued draw encode
+/// + texture upload + EDRAM resolve execution.
 ///
-/// Honest scope (raster/fetch stage): present uploads the guest
-/// frontbuffer as LINEAR BGRA8 (tiled/EDRAM resolve not built, so a
-/// tiled frontbuffer will look wrong, not fake-correct). Queued
-/// draws encode only when the VS+PS MSL pipelines compile and a
-/// guest-memory MTLBuffer can be wrapped; otherwise they are
-/// counted skipped in GuestRasterState. Textures bind a 1x1
-/// placeholder until texture upload from fetch constants lands.
+/// Honest scope: present untiles a tiled frontbuffer (resolve
+/// destination, 8_8_8_8 red-low -> BGRA) or uploads linear BGRA8
+/// as-is (documented assumption). Queued draws encode only when
+/// the VS+PS MSL pipelines compile and a guest-memory MTLBuffer
+/// can be wrapped; otherwise counted skipped. Textures upload
+/// from the draw's fetch-constant snapshot via GuestTexture
+/// (untile + DXT decode, content-hash cache); unsupported slots
+/// bind a 1x1 placeholder and are counted. Resolves execute
+/// before draws each frame (separate queues, ordering approx):
+/// clear-only fills the tiled guest dest, copy reads back the
+/// current frontbuffer texture into the tiled dest; depth-source
+/// / non-8_8_8_8 dest / no frontbuffer yet = counted skipped.
+/// No EDRAM render target exists yet, so copy source is the
+/// presented frontbuffer, not true EDRAM — no fake frames.
 /// Settings: resolution scale (drawable size), FPS cap; MSAA
 /// recorded (needs multisample target).
 struct MetalGuestView: UIViewRepresentable {
@@ -55,6 +63,7 @@ struct MetalGuestView: UIViewRepresentable {
         private var guestBufferTried = false
         private var placeholder: MTLTexture?
         private var sampler: MTLSamplerState?
+        private var textureCache: [String: MTLTexture] = [:]
         private(set) var framesPresented = 0
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -119,6 +128,141 @@ struct MetalGuestView: UIViewRepresentable {
             return guestBuffer
         }
 
+        /// Upload (or reuse) textures for one draw's fetch-constant
+        /// snapshot. Returns 32 textures; unsupported slots get the
+        /// placeholder and are counted.
+        private func textures(device: MTLDevice,
+                              base: UnsafeMutablePointer<UInt8>,
+                              fetchRegs: [UInt32]) -> [MTLTexture] {
+            let state = GuestRasterState.shared
+            var out: [MTLTexture] = []
+            for slot in 0..<32 {
+                let d = Array(fetchRegs[(slot * 6)..<(slot * 6 + 6)])
+                guard let fetch = GuestTexture.decodeFetch(d),
+                      fetch.valid else {
+                    if let placeholder { out.append(placeholder) }
+                    continue
+                }
+                guard let hash = GuestTexture.sourceHash(
+                        base: base, fetch: fetch) else {
+                    state.textureUnsupported += 1
+                    if let placeholder { out.append(placeholder) }
+                    continue
+                }
+                let key = "\(fetch.baseAddress)-\(fetch.width)x"
+                    + "\(fetch.height)-\(fetch.format)-"
+                    + "\(fetch.tiled)-\(fetch.endian)-\(hash)"
+                if let cached = textureCache[key] {
+                    state.textureCacheHits += 1
+                    out.append(cached)
+                    continue
+                }
+                guard let decoded = GuestTexture.decodeRGBA8(
+                        base: base, fetch: fetch) else {
+                    state.textureUnsupported += 1
+                    if let placeholder { out.append(placeholder) }
+                    continue
+                }
+                let td = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm, width: decoded.width,
+                    height: decoded.height, mipmapped: false)
+                td.usage = [.shaderRead]
+                guard let tex = device.makeTexture(descriptor: td)
+                else {
+                    state.textureUnsupported += 1
+                    if let placeholder { out.append(placeholder) }
+                    continue
+                }
+                decoded.rgba.withUnsafeBytes { buf in
+                    if let ptr = buf.baseAddress {
+                        tex.replace(
+                            region: MTLRegionMake2D(
+                                0, 0, decoded.width, decoded.height),
+                            mipmapLevel: 0, withBytes: ptr,
+                            bytesPerRow: decoded.width * 4)
+                    }
+                }
+                if textureCache.count > 512 {
+                    textureCache.removeAll()  // bounded, re-upload
+                }
+                textureCache[key] = tex
+                state.textureUploads += 1
+                out.append(tex)
+            }
+            return out
+        }
+
+        /// Execute queued EDRAM resolves into guest memory.
+        private func executeResolves(
+            base: UnsafeMutablePointer<UInt8>?) {
+            let state = GuestRasterState.shared
+            let resolves = state.drainResolves()
+            if resolves.isEmpty { return }
+            guard let base else {
+                state.resolvesSkipped += resolves.count
+                return
+            }
+            for resolve in resolves {
+                let w = resolve.width
+                let h = resolve.height
+                guard resolve.destFormat == 6, !resolve.fromDepth,
+                      w > 0, h > 0, w * h <= 64 * 1024 * 1024 else {
+                    state.resolvesSkipped += 1
+                    continue
+                }
+                if !resolve.copies {
+                    guard resolve.clearsColor else {
+                        state.resolvesSkipped += 1
+                        continue
+                    }
+                    let c = resolve.colorClear
+                    var rgba = [UInt8](repeating: 0, count: w * h * 4)
+                    for i in 0..<(w * h) {
+                        rgba[i * 4] = UInt8(c & 0xFF)
+                        rgba[i * 4 + 1] = UInt8((c >> 8) & 0xFF)
+                        rgba[i * 4 + 2] = UInt8((c >> 16) & 0xFF)
+                        rgba[i * 4 + 3] = UInt8((c >> 24) & 0xFF)
+                    }
+                    if GuestTexture.tile8888(
+                        base: base, address: resolve.destBase,
+                        width: w, height: h, rgba: rgba) {
+                        state.resolvesExecuted += 1
+                    } else {
+                        state.resolvesSkipped += 1
+                    }
+                    continue
+                }
+                // Copy: source is the presented frontbuffer texture
+                // (no EDRAM render target yet — documented).
+                guard let frontbuffer,
+                      frontbuffer.width >= w,
+                      frontbuffer.height >= h else {
+                    state.resolvesSkipped += 1
+                    continue
+                }
+                var bgra = [UInt8](repeating: 0, count: w * h * 4)
+                bgra.withUnsafeMutableBytes { buf in
+                    if let ptr = buf.baseAddress {
+                        frontbuffer.getBytes(
+                            ptr, bytesPerRow: w * 4,
+                            from: MTLRegionMake2D(0, 0, w, h),
+                            mipmapLevel: 0)
+                    }
+                }
+                // BGRA -> RGBA (guest 8_8_8_8 is red-low).
+                for i in 0..<(w * h) {
+                    bgra.swapAt(i * 4, i * 4 + 2)
+                }
+                if GuestTexture.tile8888(
+                    base: base, address: resolve.destBase,
+                    width: w, height: h, rgba: bgra) {
+                    state.resolvesExecuted += 1
+                } else {
+                    state.resolvesSkipped += 1
+                }
+            }
+        }
+
         private func encodeDraws(view: MTKView,
                                  descriptor: MTLRenderPassDescriptor,
                                  buffer: MTLCommandBuffer) -> Int {
@@ -163,7 +307,12 @@ struct MetalGuestView: UIViewRepresentable {
                 encoder.setVertexBuffer(mem, offset: 0, index: 1)
                 encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
                 encoder.setFragmentBuffer(mem, offset: 0, index: 1)
-                if let placeholder {
+                let texs = textures(device: device, base: base,
+                                    fetchRegs: draw.fetchRegs)
+                if texs.count == 32 {
+                    encoder.setFragmentTextures(texs, range: 0..<32)
+                    encoder.setVertexTextures(texs, range: 0..<32)
+                } else if let placeholder {
                     encoder.setFragmentTextures(
                         Array(repeating: placeholder, count: 32),
                         range: 0..<32)
@@ -212,7 +361,11 @@ struct MetalGuestView: UIViewRepresentable {
             let state = GuestRasterState.shared
             let present = state.present()
 
-            // Frontbuffer upload (linear BGRA8 assumption).
+            // Resolves first (separate queues; ordering approx).
+            executeResolves(base: present.base)
+
+            // Frontbuffer upload: tiled resolve destinations are
+            // untiled (RGBA red-low -> BGRA); linear assumed BGRA8.
             if present.count != lastPresentCount, present.fb != 0,
                let base = present.base, present.width > 0,
                present.height > 0 {
@@ -226,10 +379,28 @@ struct MetalGuestView: UIViewRepresentable {
                     frontbuffer = device.makeTexture(descriptor: td)
                     frontbufferSize = (w, h)
                 }
-                frontbuffer?.replace(
-                    region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
-                    withBytes: base.advanced(by: Int(present.fb)),
-                    bytesPerRow: w * 4)
+                if present.tiled,
+                   var rgba = GuestTexture.untile8888(
+                       base: base, address: present.fb,
+                       width: w, height: h) {
+                    for i in 0..<(w * h) {
+                        rgba.swapAt(i * 4, i * 4 + 2)
+                    }
+                    rgba.withUnsafeBytes { buf in
+                        if let ptr = buf.baseAddress {
+                            frontbuffer?.replace(
+                                region: MTLRegionMake2D(0, 0, w, h),
+                                mipmapLevel: 0, withBytes: ptr,
+                                bytesPerRow: w * 4)
+                        }
+                    }
+                } else {
+                    frontbuffer?.replace(
+                        region: MTLRegionMake2D(0, 0, w, h),
+                        mipmapLevel: 0,
+                        withBytes: base.advanced(by: Int(present.fb)),
+                        bytesPerRow: w * 4)
+                }
                 state.presentedFrames += 1
             }
 

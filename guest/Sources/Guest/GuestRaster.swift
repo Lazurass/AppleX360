@@ -2,15 +2,20 @@ import Foundation
 
 /// Raster/fetch guest hooks: strong definitions of the weak hooks in
 /// generated hle.c (applex360_shader_loaded / applex360_gpu_draw /
-/// applex360_gpu_present). In the bare template nothing calls them;
-/// packaged with lifted+runtime+hle objects (-all_load) they win at
-/// link time over the weak log-only defaults.
+/// applex360_gpu_present / applex360_gpu_resolve). In the bare
+/// template nothing calls them; packaged with lifted+runtime+hle
+/// objects (-all_load) they win at link time over the weak log-only
+/// defaults.
 ///
 /// Honest scope: shaders are translated to MSL and cached by hash,
-/// draws are queued for MetalGuestView to encode only when both
-/// pipelines compile, present stores the frontbuffer descriptor for
-/// a linear BGRA8 upload (tiled frontbuffer/EDRAM resolve not
-/// built). Skips are counted, never faked as rendered.
+/// draws are queued (with a fetch-constant snapshot for texture
+/// upload) for MetalGuestView to encode only when both pipelines
+/// compile, resolves are queued for execution into tiled guest
+/// destinations, present stores the frontbuffer descriptor (tiled
+/// frontbuffers are untiled; linear assumed BGRA8). Draw/resolve
+/// queues are separate, so intra-frame ordering between them is
+/// approximated (resolves first) — documented, skips counted,
+/// never faked as rendered.
 final class GuestRasterState {
     static let shared = GuestRasterState()
 
@@ -24,6 +29,25 @@ final class GuestRasterState {
         var endian: UInt32
         var vsHash: UInt32
         var psHash: UInt32
+        var fetchRegs: [UInt32]  // 192 dwords, window 0x4800
+    }
+
+    struct Resolve {
+        var copyControl: UInt32
+        var destBase: UInt32
+        var destPitch: UInt32
+        var destInfo: UInt32
+        var surfaceInfo: UInt32
+        var colorInfo: UInt32
+        var depthInfo: UInt32
+        var colorClear: UInt32
+        var depthClear: UInt32
+        var width: Int { Int(destPitch & 0x3FFF) }
+        var height: Int { Int((destPitch >> 16) & 0x3FFF) }
+        var destFormat: UInt32 { (destInfo >> 7) & 0x3F }
+        var copies: Bool { ((copyControl >> 20) & 3) != 3 }
+        var clearsColor: Bool { (copyControl >> 8) & 1 != 0 }
+        var fromDepth: Bool { (copyControl & 7) == 4 }
     }
 
     struct Shader {
@@ -40,9 +64,16 @@ final class GuestRasterState {
     private(set) var presentWidth: UInt32 = 0
     private(set) var presentHeight: UInt32 = 0
     private(set) var presentCount: UInt64 = 0
+    private(set) var presentTiled = false
+    private(set) var resolves: [Resolve] = []
     var encodedDraws = 0
     var skippedDraws = 0
     var presentedFrames = 0
+    var textureUploads = 0
+    var textureCacheHits = 0
+    var textureUnsupported = 0
+    var resolvesExecuted = 0
+    var resolvesSkipped = 0
 
     func setBase(_ base: UnsafeMutablePointer<UInt8>) {
         lock.lock(); guestBase = base; lock.unlock()
@@ -72,24 +103,42 @@ final class GuestRasterState {
     }
 
     func storePresent(fb: UInt32, width: UInt32, height: UInt32,
-                      count: UInt64) {
+                      count: UInt64, tiled: Bool) {
         lock.lock()
         presentFB = fb; presentWidth = width
         presentHeight = height; presentCount = count
+        presentTiled = tiled
         lock.unlock()
     }
 
     func present() -> (fb: UInt32, width: UInt32, height: UInt32,
-                       count: UInt64, base: UnsafeMutablePointer<UInt8>?) {
+                       count: UInt64, tiled: Bool,
+                       base: UnsafeMutablePointer<UInt8>?) {
         lock.lock(); defer { lock.unlock() }
         return (presentFB, presentWidth, presentHeight,
-                presentCount, guestBase)
+                presentCount, presentTiled, guestBase)
+    }
+
+    func queueResolve(_ resolve: Resolve) {
+        lock.lock()
+        if resolves.count < 1024 { resolves.append(resolve) }
+        lock.unlock()
+    }
+
+    func drainResolves() -> [Resolve] {
+        lock.lock(); defer { lock.unlock() }
+        let out = resolves
+        resolves = []
+        return out
     }
 
     var status: String {
         lock.lock(); defer { lock.unlock() }
         return "shaders \(shaders.count) encoded \(encodedDraws) "
-            + "skipped \(skippedDraws) presented \(presentedFrames)"
+            + "skipped \(skippedDraws) presented \(presentedFrames) "
+            + "tex up \(textureUploads) hit \(textureCacheHits) "
+            + "unsup \(textureUnsupported) resolve "
+            + "\(resolvesExecuted)/\(resolvesSkipped)"
     }
 }
 
@@ -125,20 +174,47 @@ func applex360GpuDraw(_ base: UnsafeMutablePointer<UInt8>,
                       _ srcSel: UInt32, _ indexBase: UInt32,
                       _ indexSize: UInt32, _ index32Bit: UInt32,
                       _ endian: UInt32, _ vsHash: UInt32,
-                      _ psHash: UInt32) {
+                      _ psHash: UInt32,
+                      _ fetchRegs: UnsafePointer<UInt32>) {
     let state = GuestRasterState.shared
     state.setBase(base)
+    // Copy the 192-dword fetch-constant snapshot now; the pointer
+    // is only valid during this call.
+    let regs = (0..<192).map { fetchRegs[$0] }
     state.queueDraw(.init(prim: prim, indexCount: indexCount,
                           srcSel: srcSel, indexBase: indexBase,
                           indexSize: indexSize,
                           index32Bit: index32Bit != 0, endian: endian,
-                          vsHash: vsHash, psHash: psHash))
+                          vsHash: vsHash, psHash: psHash,
+                          fetchRegs: regs))
 }
 
 @_cdecl("applex360_gpu_present")
 func applex360GpuPresent(_ frontbuffer: UInt32, _ width: UInt32,
-                         _ height: UInt32, _ swapCount: UInt64) {
+                         _ height: UInt32, _ swapCount: UInt64,
+                         _ tiled: UInt32) {
     GuestRasterState.shared.storePresent(fb: frontbuffer, width: width,
                                          height: height,
-                                         count: swapCount)
+                                         count: swapCount,
+                                         tiled: tiled != 0)
+}
+
+@_cdecl("applex360_gpu_resolve")
+func applex360GpuResolve(_ base: UnsafeMutablePointer<UInt8>,
+                         _ copyControl: UInt32, _ destBase: UInt32,
+                         _ destPitch: UInt32, _ destInfo: UInt32,
+                         _ surfaceInfo: UInt32, _ colorInfo: UInt32,
+                         _ depthInfo: UInt32, _ colorClear: UInt32,
+                         _ depthClear: UInt32) {
+    let state = GuestRasterState.shared
+    state.setBase(base)
+    state.queueResolve(.init(copyControl: copyControl,
+                             destBase: destBase,
+                             destPitch: destPitch,
+                             destInfo: destInfo,
+                             surfaceInfo: surfaceInfo,
+                             colorInfo: colorInfo,
+                             depthInfo: depthInfo,
+                             colorClear: colorClear,
+                             depthClear: depthClear))
 }

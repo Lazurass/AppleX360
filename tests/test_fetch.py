@@ -84,10 +84,13 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(rgba[:4], bytes([255, 0, 0, 255]))
         self.assertEqual(len(rgba), 4 * 4 * 4)
 
-    def test_texture_tiled_loud(self):
+    def test_texture_tiled_short_loud(self):
+        # Tiled untile is built (tests/test_texture_resolve.py);
+        # a too-small memory image still fails loudly.
         with self.assertRaises(FetchUnsupported):
             decode_texture_rgba8(bytearray(0x2000),
-                                 tex_fetch(tiled=1))
+                                 tex_fetch(w=64, h=64, pitch=64,
+                                           tiled=1))
 
     def test_draw_indexed_and_indices(self):
         payload = [0, 4 | (0 << 6) | (3 << 16), 0x2000,

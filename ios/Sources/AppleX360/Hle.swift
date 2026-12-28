@@ -1828,8 +1828,12 @@ HLE_IMPL(XamInputGetCapabilities) {
  * register windows, DRAW_INDX family parsing (prim/index count/
  * base/size/endian, index bounds scan) with a weak draw hook for
  * the Metal guest shell, and vertex/texture fetch-constant decode
- * exports. No EDRAM resolve, no tiled-texture untile in C — draws
- * are parsed and handed to the hook, never faked as rendered by
+ * exports, and EDRAM resolve detection (draw with RB_MODECONTROL
+ * edram_mode==6 is a resolve: RB_COPY_* decoded, weak resolve hook,
+ * never queued as a draw). Tiled untile/texture upload/resolve
+ * execution live in the guest shell (GuestTexture.swift) + tested
+ * Python mirror (x360/fetch.py); draws are parsed and handed to
+ * the hook with a fetch-constant snapshot, never faked rendered by
  * this core; the guest shell encodes only with compiled pipelines
  * and counts skips. Metal present hook is weak; default logs.
  * Physical addresses use this HLE's identity model (MmAllocate
@@ -1854,7 +1858,9 @@ static struct {
     uint64_t shaders, vs_shaders, ps_shaders;
     uint64_t draws_indexed, draws_auto, draws_inline, draw_bad;
     uint64_t indices_total, const_writes, fetch_writes;
+    uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t last_prim, last_index_count, last_index_base;
+    uint32_t last_resolve_dest, last_resolve_w, last_resolve_h;
     uint32_t shader_hash[2]; /* last loaded VS/PS microcode hash */
     int draw_warned, unknown_warned;
     pthread_t cp_thread, vblank_thread;
@@ -1866,6 +1872,7 @@ typedef struct {
     uint64_t shaders, vs_shaders, ps_shaders;
     uint64_t draws_indexed, draws_auto, draws_inline, draw_bad;
     uint64_t indices_total, const_writes, fetch_writes;
+    uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t width, height, ring_dwords, ring_rptr;
     uint32_t last_prim, last_index_count, last_index_base;
     uint32_t vs_hash, ps_hash;
@@ -1885,6 +1892,9 @@ void applex360_gpu_stats(AppleX360GpuStats *out) {
     out->indices_total = gpu.indices_total;
     out->const_writes = gpu.const_writes;
     out->fetch_writes = gpu.fetch_writes;
+    out->resolves = gpu.resolves;
+    out->resolve_clears = gpu.resolve_clears;
+    out->resolve_bad = gpu.resolve_bad;
     out->width = gpu.width; out->height = gpu.height;
     out->ring_dwords = gpu.ring_dwords; out->ring_rptr = gpu.ring_rptr;
     out->last_prim = gpu.last_prim;
@@ -1952,25 +1962,49 @@ int applex360_gpu_texture_fetch(int slot, AppleX360TextureFetch *out) {
 }
 /* Weak draw hook: Metal guest shell overrides to queue/encode.
  * src_sel 0 indexed (index_base/size valid), 2 auto, 3 inline
- * (indices in packet, index_base = payload guest addr). */
+ * (indices in packet, index_base = payload guest addr).
+ * fetch_regs: snapshot source, 192 dwords at register window
+ * 0x4800 (32 texture groups x 6) valid only during the call —
+ * the shell copies it and uploads textures from it. */
 __attribute__((weak)) void applex360_gpu_draw(
         uint8_t *base, uint32_t prim, uint32_t index_count,
         uint32_t src_sel, uint32_t index_base, uint32_t index_size,
         uint32_t index_32bit, uint32_t endian,
-        uint32_t vs_hash, uint32_t ps_hash) {
+        uint32_t vs_hash, uint32_t ps_hash,
+        const uint32_t *fetch_regs) {
     (void)base; (void)index_size; (void)index_32bit; (void)endian;
-    (void)vs_hash; (void)ps_hash;
+    (void)vs_hash; (void)ps_hash; (void)fetch_regs;
     fprintf(stderr, "[applex360] gpu draw prim=%u count=%u src=%u "
             "ib=0x%08x (no Metal raster hook linked)\n",
             prim, index_count, src_sel, index_base);
 }
-/* Weak present hook: Metal guest shell overrides. */
+/* Weak present hook: Metal guest shell overrides. tiled: front-
+ * buffer fetch constant tiled bit (resolve destinations are tiled;
+ * the shell untiles instead of blitting garbage). */
 __attribute__((weak)) void applex360_gpu_present(
         uint32_t frontbuffer, uint32_t width, uint32_t height,
-        uint64_t swap_count) {
+        uint64_t swap_count, uint32_t tiled) {
     fprintf(stderr, "[applex360] gpu present #%llu fb=0x%08x %ux%u "
-            "(no Metal present hook linked)\n",
-            (unsigned long long)swap_count, frontbuffer, width, height);
+            "tiled=%u (no Metal present hook linked)\n",
+            (unsigned long long)swap_count, frontbuffer, width, height,
+            tiled);
+}
+/* Weak EDRAM resolve hook: guest shell overrides to execute
+ * (clear/copy into tiled guest dest; unsupported counted there).
+ * Register values are raw RB_COPY, RB_SURFACE_INFO, RB_COLOR_INFO,
+ * RB_DEPTH_INFO/RB_COLOR_CLEAR/RB_DEPTH_CLEAR snapshots. */
+__attribute__((weak)) void applex360_gpu_resolve(
+        uint8_t *base, uint32_t copy_control, uint32_t dest_base,
+        uint32_t dest_pitch, uint32_t dest_info,
+        uint32_t surface_info, uint32_t color_info,
+        uint32_t depth_info, uint32_t color_clear,
+        uint32_t depth_clear) {
+    (void)base; (void)dest_pitch; (void)dest_info;
+    (void)surface_info; (void)color_info; (void)depth_info;
+    (void)color_clear; (void)depth_clear;
+    fprintf(stderr, "[applex360] gpu resolve dest=0x%08x control=0x%08x "
+            "(no Metal resolve hook linked)\n",
+            dest_base, copy_control);
 }
 static uint32_t gpu_phys(uint32_t addr) {
     if ((addr & 0xE0000000u) == 0xA0000000u
@@ -2093,6 +2127,38 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
                             uint32_t p, uint32_t count) {
     uint32_t prim, index_count, src_sel, index_32bit;
     uint32_t index_base = 0, index_size = 0, endian = 0;
+    /* EDRAM resolve: a draw with RB_MODECONTROL edram_mode==6
+     * (copy) copies/clears EDRAM into a tiled guest destination
+     * described by RB_COPY_* — it is not a raster draw. */
+    if ((gpu_regs[0x2208] & 7u) == 6u) {
+        uint32_t control = gpu_regs[0x2318];
+        uint32_t dest = gpu_phys(gpu_regs[0x2319] & 0x1FFFF000u);
+        uint32_t pitch = gpu_regs[0x231A];
+        uint32_t w = pitch & 0x3FFFu, h = (pitch >> 16) & 0x3FFFu;
+        uint32_t src = control & 7u;
+        if (!w || !h) {
+            gpu.resolve_bad++;
+            fprintf(stderr, "[applex360] gpu resolve bad dest size "
+                    "%ux%u — counted, not executed\n", w, h);
+            return;
+        }
+        gpu.resolves++;
+        if (((control >> 20) & 3u) == 3u) gpu.resolve_clears++;
+        gpu.last_resolve_dest = dest;
+        gpu.last_resolve_w = w; gpu.last_resolve_h = h;
+        if (gpu.resolves == 1)
+            fprintf(stderr, "[applex360] gpu resolve dest=0x%08x "
+                    "%ux%u fmt=%u src=%u msaa=%u clear=%u\n",
+                    dest, w, h, (gpu_regs[0x231B] >> 7) & 0x3Fu, src,
+                    (gpu_regs[0x2000] >> 16) & 3u,
+                    ((control >> 20) & 3u) == 3u);
+        applex360_gpu_resolve(base, control, dest, pitch,
+                              gpu_regs[0x231B], gpu_regs[0x2000],
+                              gpu_regs[0x2001 + (src < 3 ? src : 3)],
+                              gpu_regs[0x2002], gpu_regs[0x231E],
+                              gpu_regs[0x231D]);
+        return;
+    }
     gpu.draws++;
     if (opcode == 0x22 || opcode == 0x34) { /* DRAW_INDX[_BIN] */
         if (count < 2) goto bad;
@@ -2157,7 +2223,8 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
     gpu.last_index_base = index_base;
     applex360_gpu_draw(base, prim, index_count, src_sel, index_base,
                        index_size, index_32bit, endian,
-                       gpu.shader_hash[0], gpu.shader_hash[1]);
+                       gpu.shader_hash[0], gpu.shader_hash[1],
+                       &gpu_regs[0x4800]);
     return;
 bad:
     gpu.draw_bad++;
@@ -2327,9 +2394,11 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
             uint32_t fb = count >= 2 ? PPC_LOAD32(base, p + 4) : 0;
             uint32_t w = count >= 3 ? PPC_LOAD32(base, p + 8) : gpu.width;
             uint32_t hh = count >= 4 ? PPC_LOAD32(base, p + 12) : gpu.height;
+            uint32_t tiled = count >= 5 ? PPC_LOAD32(base, p + 16) : 0;
             gpu.swaps++;
             applex360_gpu_present(fb, w ? w : gpu.width,
-                                  hh ? hh : gpu.height, gpu.swaps);
+                                  hh ? hh : gpu.height, gpu.swaps,
+                                  tiled);
             gpu_irq(1);
             break;
         }
@@ -2409,7 +2478,7 @@ HLE_IMPL(VdInitializeEngines) {
     gpu_start_threads(base);
     fprintf(stderr, "[applex360] VdInitializeEngines: CP on "
             "(ring/PM4/swap/vblank/shader-capture/draw-parse/"
-            "fetch-const; EDRAM resolve not built)\n");
+            "fetch-const/resolve-detect; guest executes resolve)\n");
     HLE_RET(1);
 }
 HLE_IMPL(VdShutdownEngines) {
@@ -2460,14 +2529,17 @@ HLE_IMPL(VdSwap) {
     uint32_t buf = HLE_ARG(0);
     uint32_t fb = HLE_ARG(1)
         ? (PPC_LOAD32(base, HLE_ARG(1) + 4) & 0xFFFFF000u) : 0;
+    uint32_t tiled = HLE_ARG(1)
+        ? (PPC_LOAD32(base, HLE_ARG(1)) >> 31) : 0;
     if (buf) {
-        PPC_STORE32(base, buf + 0, 0xC0006400u | (3u << 16));
+        PPC_STORE32(base, buf + 0, 0xC0006400u | (4u << 16));
         PPC_STORE32(base, buf + 4, 0x53574150u); /* 'SWAP' */
         PPC_STORE32(base, buf + 8, fb);
         PPC_STORE32(base, buf + 12, gpu.width);
         PPC_STORE32(base, buf + 16, gpu.height);
+        PPC_STORE32(base, buf + 20, tiled);
         uint32_t k;
-        for (k = 5; k < 64; k++)
+        for (k = 6; k < 64; k++)
             PPC_STORE32(base, buf + k * 4, 0x80000000u); /* type2 nop */
     }
     HLE_RET(0);

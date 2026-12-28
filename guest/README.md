@@ -3,14 +3,18 @@
 Template for the unsigned guest IPA AppleX360 will package per game.
 **Not a runnable game yet**: no compiled lifted code is linked in
 the bare template. Raster/fetch shell is real: `GuestRaster.swift`
-overrides the weak hle.c hooks (shader MSL cache by hash, draw
-queue, present descriptor), `MetalGuestView` compiles VS/PS
-pipelines from cached MSL, encodes queued draws when pipeline +
-guest-memory buffer succeed (skips counted), and blits the
-frontbuffer as linear BGRA8. EDRAM resolve, tiled untile and
-texture upload from fetch constants are not built — a tiled
-frontbuffer will look wrong, and placeholder textures bind until
-upload lands. The shell is honest about that on screen.
+overrides the weak hle.c hooks (shader MSL cache by hash, draw +
+resolve queues, present descriptor), `MetalGuestView` compiles
+VS/PS pipelines from cached MSL, encodes queued draws when
+pipeline + guest-memory buffer succeed (skips counted), uploads
+textures from each draw's fetch-constant snapshot
+(`GuestTexture.swift`: tiled untile + DXT decode, content-hash
+cache, base level only — unsupported slots bind a placeholder
+and are counted), executes EDRAM resolves (clear fills the tiled
+guest dest; copy reads the frontbuffer texture — no EDRAM render
+target yet; depth/non-8_8_8_8 dest counted skipped), and
+presents tiled frontbuffers untiled (linear assumed BGRA8).
+The shell is honest about that on screen.
 
 Ships in the template:
 
