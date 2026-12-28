@@ -725,7 +725,10 @@ struct ContentView: View {
                             if !translated.topUnimplemented.isEmpty {
                                 await uiLog("[lift] top unimplemented " + translated.topUnimplemented.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                             }
-                            await uiStage(4, "stop")
+                            // Lift is genuinely complete only at 0
+                            // unimplemented; otherwise orange stop.
+                            // Compile stays orange: no clang on iOS.
+                            await uiStage(4, translated.unimplemented == 0 ? "done" : "stop")
                             let libraries = Hle.parseImports(
                                 xexURL: XexInfo.extractedXexURL(),
                                 peData: peData, pe: pe)
