@@ -2,7 +2,9 @@
 
 Template for the unsigned guest IPA AppleX360 will package per game.
 **Not a runnable game yet**: no compiled lifted code or guest framebuffer is linked in;
-the Metal view clears only (CP/Vd skeleton lives in generated hle.c). The shell is honest about that on screen.
+the Metal view clears only (CP/Vd + shader-capture skeleton lives in generated hle.c;
+`ShaderTranslator.swift` decodes Xenos microcode to MSL, fetch helpers/raster not built).
+The shell is honest about that on screen.
 
 Ships in the template:
 

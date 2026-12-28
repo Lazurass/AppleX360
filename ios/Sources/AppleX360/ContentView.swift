@@ -750,7 +750,7 @@ struct ContentView: View {
                                 await uiLog("[compile] runtime/manifest generation failed")
                             }
                             await uiStage(5, "stop")
-                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE + Xenos CP/Vd skeleton real, shaders/raster/Metal framebuffer not built yet, no fake build.")
+                            await uiLog("[compile] STOP: no clang on iOS — export lifted chunks + runtime.c + manifest to Mac/CI to compile. HLE + Xenos CP/Vd + shader capture/MSL skeleton real, raster/Metal framebuffer not built yet, no fake build.")
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")
                             await uiStage(4, "stop")

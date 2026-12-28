@@ -38,8 +38,16 @@ the real thing — no fake stages, no "games run" claims before they do.
    vblank threads, draw packets counted/logged NOT rendered,
    unknown opcodes stop the stream loudly. Guest shell has a
    real MTKView (clear-only, resolution/FPS settings applied;
-   MSAA recorded). Shader translation, raster/EDRAM, texture
-   upload to Metal next — no fake frames.
+   MSAA recorded). Shader stage 🚧: PM4 IM_LOAD (0x27) /
+   IM_LOAD_IMMEDIATE (0x2B, size-checked) capture in generated
+   `hle.c` (FNV hash, reachable-CF walk counting exec/ALU/fetch,
+   weak `applex360_shader_loaded` hook, stats), Xenos microcode
+   decoder + MSL translator skeleton (`x360/shader.py` tested
+   with synthetic ucode; guest `ShaderTranslator.swift` mirror):
+   48-bit CF pairs, 96-bit ALU vector+scalar + fetch, common ALU
+   ops, export masks (const 0/1), predication, pc-switch control
+   flow. Fetch helpers (`xenos_vfetch`/`xenos_tfetch`), raster/
+   EDRAM, texture upload to Metal next — no fake frames.
 7. **Compile + package** — unsigned guest IPA + data folder out, sign
    externally, iOS 17+.
 

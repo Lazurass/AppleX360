@@ -1822,7 +1822,10 @@ HLE_IMPL(XamInputGetCapabilities) {
 /* ---- Xenos GPU skeleton: PM4 command processor + Vd* HLE -------
  * HONEST SCOPE: ring buffer walk, register file, memory/fence/
  * interrupt packets, swap present hook, vblank callback, draw
- * packet COUNTING. No shader translation, no rasterization, no
+ * packet COUNTING, shader microcode capture (IM_LOAD /
+ * IM_LOAD_IMMEDIATE hashed + CF-walked, weak hook to the MSL
+ * translator skeleton in guest ShaderTranslator.swift). No
+ * rasterization, no
  * EDRAM resolve — draws are counted and logged once, never faked
  * as rendered. Metal present hook is weak: guest shell overrides
  * applex360_gpu_present to show the frontbuffer once texture
@@ -1846,6 +1849,8 @@ static struct {
     uint32_t irq_callback, irq_context;
     uint32_t width, height;
     uint64_t packets, draws, swaps, unknown, fences, vblanks;
+    uint64_t shaders, vs_shaders, ps_shaders;
+    uint32_t shader_hash[2]; /* last loaded VS/PS microcode hash */
     int draw_warned, unknown_warned;
     pthread_t cp_thread, vblank_thread;
     volatile int threads_on;
@@ -1853,6 +1858,7 @@ static struct {
 
 typedef struct {
     uint64_t packets, draws, swaps, unknown, fences, vblanks;
+    uint64_t shaders, vs_shaders, ps_shaders;
     uint32_t width, height, ring_dwords, ring_rptr;
     int engines_on;
 } AppleX360GpuStats;
@@ -1861,6 +1867,8 @@ void applex360_gpu_stats(AppleX360GpuStats *out) {
     out->packets = gpu.packets; out->draws = gpu.draws;
     out->swaps = gpu.swaps; out->unknown = gpu.unknown;
     out->fences = gpu.fences; out->vblanks = gpu.vblanks;
+    out->shaders = gpu.shaders; out->vs_shaders = gpu.vs_shaders;
+    out->ps_shaders = gpu.ps_shaders;
     out->width = gpu.width; out->height = gpu.height;
     out->ring_dwords = gpu.ring_dwords; out->ring_rptr = gpu.ring_rptr;
     out->engines_on = gpu.engines_on;
@@ -1878,6 +1886,82 @@ static uint32_t gpu_phys(uint32_t addr) {
         || (addr & 0xE0000000u) == 0xC0000000u)
         return addr & 0x1FFFFFFFu;
     return addr;
+}
+/* Weak shader hook: guest shell overrides to run the MSL
+ * translator skeleton (ShaderTranslator.swift) + cache by hash.
+ * type: 0 vertex, 1 pixel. dwords are guest addresses of host-
+ * order microcode already copied into `scratch` by caller? No:
+ * microcode stays in guest memory at `addr`; hook reads via base.
+ * Default logs only — no fake compile. */
+__attribute__((weak)) void applex360_shader_loaded(
+        uint8_t *base, uint32_t type, uint32_t hash,
+        uint32_t addr, uint32_t dwords) {
+    (void)base;
+    fprintf(stderr, "[applex360] shader %s hash=%08x addr=0x%08x "
+            "dwords=%u (MSL translator skeleton, no raster yet)\n",
+            type ? "ps" : "vs", hash, addr, dwords);
+}
+/* Capture one shader program: FNV-1a hash + reachable-CF walk
+ * counting exec/ALU/fetch slots. CF and instructions share
+ * 3-dword slot numbering; walk successors, never misread ALU
+ * dwords as control flow. Returns 0 on malformed microcode. */
+static int gpu_shader_capture(uint8_t *base, uint32_t type,
+                              uint32_t addr, uint32_t dwords) {
+    if (type > 1 || dwords < 3 || dwords % 3) {
+        fprintf(stderr, "[applex360] shader load malformed "
+                "type=%u dwords=%u\n", type, dwords);
+        return 0;
+    }
+    uint32_t hash = 2166136261u, i;
+    for (i = 0; i < dwords; i++) {
+        hash ^= PPC_LOAD32(base, addr + i * 4);
+        hash *= 16777619u;
+    }
+    /* CF indices: two 48-bit CF instructions per 3-dword slot;
+     * exec addresses are instruction slots, jump targets are CF
+     * indices. Bounded successor walk with visited bitmap. */
+    uint32_t cf_total = (dwords / 3) * 2, cf_seen = 0, execs = 0;
+    uint32_t alu = 0, fetch = 0;
+    static uint8_t visited[8192];
+    if (cf_total > sizeof(visited) * 8) cf_total = sizeof(visited) * 8;
+    memset(visited, 0, (cf_total + 7) / 8);
+    uint32_t stack[256]; int sp = 0;
+    stack[sp++] = 0;
+    while (sp > 0) {
+        uint32_t idx = stack[--sp];
+        if (idx >= cf_total || (visited[idx >> 3] & (1 << (idx & 7))))
+            continue;
+        visited[idx >> 3] |= 1 << (idx & 7);
+        cf_seen++;
+        uint32_t slot = idx / 2;
+        uint32_t d0 = PPC_LOAD32(base, addr + slot * 12);
+        uint32_t d1 = PPC_LOAD32(base, addr + slot * 12 + 4);
+        uint32_t d2 = PPC_LOAD32(base, addr + slot * 12 + 8);
+        uint32_t w0 = (idx & 1)
+            ? (d1 >> 16) | ((d2 & 0xFFFF) << 16) : d0;
+        uint32_t w1 = (idx & 1) ? (d2 >> 16) : (d1 & 0xFFFF);
+        uint32_t op = (w1 >> 12) & 0xF;
+        if ((op >= 1 && op <= 6) || op == 13 || op == 14) {
+            uint32_t count = ((w0 >> 12) & 7) + 1;
+            uint32_t seq = (w0 >> 16) & 0xFFF, k;
+            execs++;
+            for (k = 0; k < count; k++)
+                if ((seq >> (2 * k)) & 1) fetch++; else alu++;
+        }
+        if (op == 2 || op == 10) continue; /* exec_end / return */
+        if (sp < 254) stack[sp++] = idx + 1;
+        if ((op == 7 || op == 8 || op == 9 || op == 11) && sp < 255)
+            stack[sp++] = w0 & 0x1FFF;
+    }
+    gpu.shaders++;
+    if (type) gpu.ps_shaders++; else gpu.vs_shaders++;
+    gpu.shader_hash[type] = hash;
+    fprintf(stderr, "[applex360] shader %s hash=%08x dwords=%u "
+            "cf=%u exec=%u alu=%u fetch=%u\n",
+            type ? "ps" : "vs", hash, dwords, cf_seen, execs,
+            alu, fetch);
+    applex360_shader_loaded(base, type, hash, addr, dwords);
+    return 1;
 }
 static void gpu_commit_reg_page(uint8_t *base) {
     static uint8_t *done = NULL;
@@ -2013,14 +2097,35 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
             }
             break;
         }
+        case 0x27: { /* IM_LOAD: {addr|type, start<<16|size} */
+            if (count < 2) return -1;
+            uint32_t a = PPC_LOAD32(base, p);
+            uint32_t sz = PPC_LOAD32(base, p + 4) & 0xFFFF;
+            gpu_shader_capture(base, a & 3, gpu_phys(a & ~3u), sz);
+            break;
+        }
+        case 0x2B: { /* IM_LOAD_IMMEDIATE: {type, start<<16|size, ucode} */
+            if (count < 2) return -1;
+            uint32_t type = PPC_LOAD32(base, p) & 3;
+            uint32_t sz = PPC_LOAD32(base, p + 4) & 0xFFFF;
+            if (sz != count - 2) {
+                fprintf(stderr, "[applex360] IM_LOAD_IMMEDIATE size "
+                        "%u != payload %u — refused (misparse)\n",
+                        sz, count - 2);
+                return -1;
+            }
+            gpu_shader_capture(base, type, p + 8, sz);
+            break;
+        }
         case 0x22: /* DRAW_INDX */
         case 0x36: /* DRAW_INDX_2 */
-        case 0x2D: /* IM_LOAD_IMMEDIATE */
+        case 0x34: /* DRAW_INDX_BIN */
+        case 0x35: /* DRAW_INDX_2_BIN */
             gpu.draws++;
             if (!gpu.draw_warned) {
                 gpu.draw_warned = 1;
                 fprintf(stderr, "[applex360] gpu draw packet counted, "
-                        "NOT rendered (shader/raster stage not built)\n");
+                        "NOT rendered (raster stage not built)\n");
             }
             break;
         case 0x64: { /* XE_SWAP (written by VdSwap) */
@@ -2108,7 +2213,7 @@ HLE_IMPL(VdInitializeEngines) {
     gpu.engines_on = 1;
     gpu_start_threads(base);
     fprintf(stderr, "[applex360] VdInitializeEngines: CP skeleton on "
-            "(ring/PM4/swap/vblank; no shaders/raster yet)\n");
+            "(ring/PM4/swap/vblank/shader-capture; no raster yet)\n");
     HLE_RET(1);
 }
 HLE_IMPL(VdShutdownEngines) {

@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Metal guest view: real MTKView + command queue, clear-only for
 /// now. Honest scope: no guest framebuffer texture is uploaded yet
-/// (Xenos shader/raster stage not built); the CP skeleton's weak
+/// (raster stage not built; shader MSL skeleton exists); CP weak
 /// `applex360_gpu_present` hook will feed frontbuffer textures here
 /// once texture upload lands. Settings that CAN apply today do:
 /// resolution scale (drawable size), FPS cap, MSAA sample count.
@@ -56,9 +56,9 @@ struct MetalGuestView: UIViewRepresentable {
             guard let buffer = queue?.makeCommandBuffer(),
                   let encoder = buffer.makeRenderCommandEncoder(
                       descriptor: descriptor) else { return }
-            // Clear only — no guest draw calls exist yet. When the
-            // Xenos→Metal translator lands, guest pipelines encode
-            // here between begin/end encoding.
+            // Clear only — no guest draw calls exist yet. Shader
+            // MSL skeleton exists (ShaderTranslator.swift); guest
+            // pipelines encode here once raster/fetch land.
             encoder.endEncoding()
             buffer.present(drawable)
             buffer.commit()

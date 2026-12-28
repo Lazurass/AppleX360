@@ -24,7 +24,7 @@ struct GuestView: View {
                     .ignoresSafeArea()
                 VStack(spacing: 8) {
                     Text(gameTitle).font(.title2.bold()).foregroundStyle(.white)
-                    Text("Metal view clear-only — guest framebuffer / shaders not linked yet")
+                    Text("Metal view clear-only — guest framebuffer not linked yet")
                         .font(.footnote).foregroundStyle(.gray)
                     if let name = ControllerInput.connectedName {
                         Text("Controller: \(name)")
