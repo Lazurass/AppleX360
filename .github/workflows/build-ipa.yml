@@ -4,7 +4,9 @@ on:
   push:
     paths:
       - "ios/**"
+      - "guest/**"
       - "assets/**"
+      - "tools/embed_guest_template.sh"
       - ".github/workflows/build-ipa.yml"
   workflow_dispatch:
 
@@ -34,6 +36,12 @@ jobs:
             -derivedDataPath DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             build
+      - name: Embed guest template
+        run: |
+          APP=$(find ios/DerivedData -name "AppleX360.app" -type d | head -1)
+          test -n "$APP"
+          tools/embed_guest_template.sh --builder-app "$APP"
+          tools/embed_guest_template.sh --builder-app "$APP" --verify-only
       - name: Package IPA
         working-directory: ios
         run: |
