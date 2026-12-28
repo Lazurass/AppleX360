@@ -489,6 +489,7 @@ enum GuestRuntime {
                 ["file": "hle.c", "bytes": result.hleBytes,
                  "implemented": result.implementedImports,
                  "functionImports": result.functionImports,
+                 "loudStubs": result.loudStubs,
                  "libraries": result.libraries.map { library in
                      ["name": library.name,
                       "version": Hle.versionString(library.version),

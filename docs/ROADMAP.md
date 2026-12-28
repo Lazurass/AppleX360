@@ -18,24 +18,34 @@ the real thing — no fake stages, no "games run" claims before they do.
    sub_, indirect-call trace), weak-symbol stubs with opt-in
    log+return-0 bring-up mode (default loud), profile
    furthest-stage + hints files (`profiles/*.hints.json`) done;
-   real HLE core in generated `hle.c` (357 named exports: pool/
-   physical/virtual memory, ExCreateThread host threads, events/
-   semaphores/mutants/critical sections/spinlocks/RW locks, timers,
-   object manager (duplicate/reference/directory/symbolic links/
-   IO completion), Nt file I/O mapped to `$APPLEX360_GAME_DIR`
-   (scatter/gather, directory query, share access), time/TLS/
-   strings/DbgPrint, XeCrypt SHA1/MD5/HMAC/RC4/random, Rtl string/
-   time/case helpers, XConfig + title-global storage, local-profile
-   XAM user/video/input(not-connected)/content(empty local store,
-   enumerators end ERROR_NO_MORE_FILES)/notify/loader launch-data/
-   Show*UI (ERROR_CANCELLED, no guide UI), NetDll/XNet documented
-   offline errors (no Live, never fake sockets); variable-import
-   slots patched at boot, main stack/PCR set by
-   `applex360_hle_init`) done — remaining imports stay loud stubs
-   (IRP pair IoBuildSynchronousFsdRequest/IoCompleteRequest named
-   only); XMA audio, D3D, real content/input next. Deadpool count
-   was 93/259 before this expansion; new on-device count pending
-   next log (only the imported subset counts).
+   real HLE core in generated `hle.c` — **2315 named exports**
+   implemented of the 2620-function Xenia table universe (full
+   xboxkrnl 922 + xam 1735 ordinal tables bundled compactly; 12
+   wrong ordinals in the old subset fixed, e.g.
+   XamUserIsParentalControlled 572->598): pool/physical/virtual
+   memory, host threads, events/semaphores/mutants/critical
+   sections/spinlocks/RW locks, timers, object manager, Nt file
+   I/O to `$APPLEX360_GAME_DIR`, Ke queues + synchronous DPC/APC,
+   Io IRP objects (IoCallDriver completes invalid-device, no
+   drivers), content saves REAL on disk (XamContentCreate/Ex/
+   Close/Delete/GetDeviceData, root mount via symbolic links,
+   enumerator lists header sidecars), xam Win32 layer (CreateFile/
+   Read/Write/Find/CreateThread/events/heap/strings/time),
+   guest printf family + CRC32, XeCrypt SHA1/MD5/HMAC/RC4 +
+   AES-128 (ECB/CBC/CTR/CBC-MAC/DM-MAC) + SHA-224/256/384/512
+   (own code, vector-tested), XMA/XAudio silent pipeline (real
+   bookkeeping, frames dropped, no fake decode), local-profile
+   XAM, and documented-error families where the subsystem does
+   not exist in the guest (NetDll/XNet offline WSAENETDOWN,
+   XamShow*UI ERROR_CANCELLED, party/voice/avatar/Kinect/
+   fitness/network-storage/background-download/XeKeys
+   ERROR_NOT_SUPPORTED or not-connected — never fake success).
+   Still LOUD on purpose (305 of 2620): D3DDevice_*/XG* (D3D not
+   built; Deadpool D3D is static PM4), Xui* guide UI, RSA/DH/
+   DES/ECC/GCM crypto. Log + manifest now name every remaining
+   loud stub exactly (`loudStubs`). Deadpool beta-63 on-device:
+   164/259 real + 95 loud; new count pending next log — do not
+   claim 259/259 until it proves it.
    Translator: Deadpool's last 25 unimplemented closed (vslb/vslw/
    vcmpgtub/vupkhsh/vupklsh implemented; invalid rld/op31-xo827/
    vmx-xo1030/op6-shift10/11 data words padding-counted, loud if

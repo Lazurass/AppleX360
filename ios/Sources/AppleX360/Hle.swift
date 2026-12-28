@@ -62,6 +62,20 @@ enum Hle {
                 $0.isFunction && Hle.implementedNames.contains($0.name)
             }.count }
         }
+        /// Function imports still loud stubs, named exactly
+        /// (library:ordinal:name) so the next on-device log says
+        /// precisely what is left — no guessing from counts.
+        var loudStubs: [String] {
+            libraries.flatMap { library in
+                library.imports.filter {
+                    $0.isFunction
+                        && !Hle.implementedNames.contains($0.name)
+                }.map {
+                    "\(library.name):\($0.ordinal):"
+                        + ($0.name.isEmpty ? "?" : $0.name)
+                }
+            }
+        }
         /// Guest thunk addresses hle.c defines sub_ wrappers for, so
         /// runtime.c must not also emit generic stubs for them.
         var functionThunkAddresses: Set<UInt32> {
@@ -71,210 +85,870 @@ enum Hle {
     }
 
 
-    /// Ordinal -> export name, subset covering memory/thread/file
-    /// plus Deadpool's first imports. Source: public Xenia
-    /// xboxkrnl_table.inc / xam_table.inc. Unknown ordinals stay
-    /// unnamed loud stubs.
-    static let krnlNames: [UInt32: String] = [
-        1: "DbgBreakPoint", 3: "DbgPrint", 9: "ExAllocatePool",
-        10: "ExAllocatePoolWithTag", 11: "ExAllocatePoolTypeWithTag",
-        13: "ExCreateThread", 15: "ExFreePool",
-        19: "ExQueryPoolBlockSize", 25: "ExTerminateThread",
-        40: "HalReturnToFirmware", 
-        53: "IoCompleteRequest", 56: "IoCreateFile",
-         69: "IoRemoveShareAccess",
-        71: "IoSetShareAccess",
-        77: "KeAcquireSpinLockAtRaisedIrql",
-        90: "KeDelayExecutionThread", 102: "KeGetCurrentProcessType",
-        112: "KeInitializeEvent", 114: "KeInitializeMutant",
-        116: "KeInitializeSemaphore", 127: "KePulseEvent",
-        131: "KeQueryPerformanceFrequency", 132: "KeQuerySystemTime",
-        135: "KeReleaseMutant", 136: "KeReleaseSemaphore",
-        137: "KeReleaseSpinLockFromRaisedIrql", 143: "KeResetEvent",
-        146: "KeResumeThread", 157: "KeSetEvent",
-        168: "KeStallExecutionProcessor",
-        174: "KeTryToAcquireSpinLockAtRaisedIrql",
-        175: "KeWaitForMultipleObjects", 176: "KeWaitForSingleObject",
-        177: "KfAcquireSpinLock", 180: "KfReleaseSpinLock",
-        185: "MmAllocatePhysicalMemory",
-        186: "MmAllocatePhysicalMemoryEx",
-        189: "MmFreePhysicalMemory", 190: "MmGetPhysicalAddress",
-        191: "MmIsAddressValid", 196: "MmQueryAddressProtect",
-        197: "MmQueryAllocationSize", 199: "MmSetAddressProtect",
-        204: "NtAllocateVirtualMemory", 206: "NtClearEvent",
-        207: "NtClose", 209: "NtCreateEvent", 210: "NtCreateFile",
-        212: "NtCreateMutant", 213: "NtCreateSemaphore",
-        215: "NtCreateTimer", 216: "NtDeleteFile",
-        219: "NtFlushBuffersFile", 220: "NtFreeVirtualMemory",
-        223: "NtOpenFile", 225: "NtProtectVirtualMemory",
-        226: "NtPulseEvent", 231: "NtQueryFullAttributesFile",
-        232: "NtQueryInformationFile", 238: "NtQueryVirtualMemory",
-        239: "NtQueryVolumeInformationFile", 240: "NtReadFile",
-        242: "NtReleaseMutant", 243: "NtReleaseSemaphore",
-        245: "NtResumeThread", 246: "NtSetEvent",
-        247: "NtSetInformationFile", 253: "NtWaitForSingleObjectEx",
-        255: "NtWriteFile", 256: "NtWriteFileGather",
-        257: "NtYieldExecution", 259: "ObCreateSymbolicLink",
-        260: "ObDeleteSymbolicLink", 265: "ObIsTitleObject",
-        276: "RtlAnsiStringToUnicodeString",
-        282: "RtlCompareMemory", 293: "RtlEnterCriticalSection",
-        294: "RtlFillMemoryUlong", 300: "RtlInitAnsiString",
-        301: "RtlInitUnicodeString",
-        302: "RtlInitializeCriticalSection",
-        303: "RtlInitializeCriticalSectionAndSpinCount",
-        304: "RtlLeaveCriticalSection",
-        321: "RtlTryEnterCriticalSection",
-        322: "RtlUnicodeStringToAnsiString",
-        338: "KeTlsAlloc", 339: "KeTlsFree", 340: "KeTlsGetValue",
-        341: "KeTlsSetValue",
-        432: "VdBlockUntilGUIIdle",
-        433: "VdCallGraphicsNotificationRoutines",
-        436: "VdEnableDisableClockGating",
-        438: "VdEnableRingBufferRPtrWriteBack",
-        441: "VdGetCurrentDisplayGamma",
-        442: "VdGetCurrentDisplayInformation",
-        444: "VdGetGraphicsAsicID", 445: "VdGetSystemCommandBuffer",
-        446: "VdGlobalDevice", 447: "VdGlobalXamDevice",
-        450: "VdInitializeEngines", 451: "VdInitializeRingBuffer",
-        452: "VdInitializeScaler",
-        453: "VdInitializeScalerCommandBuffer",
-        454: "VdIsHSIOTrainingSucceeded", 455: "VdPersistDisplay",
-        456: "VdQuerySystemCommandBuffer", 457: "VdQueryVideoFlags",
-        458: "VdQueryVideoMode", 467: "VdSetDisplayMode",
-        469: "VdSetGraphicsInterruptCallback",
-        472: "VdSetSystemCommandBuffer",
-        473: "VdSetSystemCommandBufferGpuIdentifierAddress",
-        476: "VdShutdownEngines", 477: "VdTurnDisplayOff",
-        478: "VdTurnDisplayOn", 603: "VdSwap",
-        616: "VdInitializeEDRAM", 617: "VdRetrainEDRAM",
-        618: "VdRetrainEDRAMWorker",
-        2: "DbgBreakPointWithStatus", 4: "DbgPrompt",
-        7: "ExAcquireReadWriteLockExclusive", 8: "ExAcquireReadWriteLockShared",
-        16: "ExGetXConfigSetting", 17: "ExInitializeReadWriteLock",
-        20: "ExRegisterThreadNotification", 21: "ExRegisterTitleTerminateNotification",
-        22: "ExReleaseReadWriteLock", 24: "ExSetXConfigSetting",
-        26: "ExTerminateTitleProcess", 43: "InterlockedFlushSList",
-        44: "InterlockedPopEntrySList", 45: "InterlockedPushEntrySList",
-        50: "IoBuildSynchronousFsdRequest", 52: "IoCheckShareAccess",
-        59: "IoDismountVolume", 61: "IoDismountVolumeByName",
-        84: "KeCancelTimer", 95: "KeEnterCriticalRegion",
-        97: "KeFlushCacheRange", 98: "KeFlushCurrentEntireTb",
-        99: "KeFlushEntireTb", 100: "KeFlushUserModeCurrentTb",
-        101: "KeFlushUserModeTb", 117: "KeInitializeTimerEx",
-        125: "KeLeaveCriticalRegion", 128: "KeQueryBasePriorityThread",
-        130: "KeQueryInterruptTime", 153: "KeSetBasePriorityThread",
-        163: "KeSetPriorityThread", 166: "KeSetTimer",
-        167: "KeSetTimerEx", 170: "KeSweepDcacheRange",
-        171: "KeSweepIcacheRange", 178: "KfRaiseIrql",
-        179: "KfLowerIrql", 187: "MmCreateKernelStack",
-        188: "MmDeleteKernelStack", 205: "NtCancelTimer",
-        208: "NtCreateDirectoryObject", 211: "NtCreateIoCompletion",
-        214: "NtCreateSymbolicLinkObject", 217: "NtDeviceIoControlFile",
-        218: "NtDuplicateObject", 221: "NtMakeTemporaryObject",
-        222: "NtOpenDirectoryObject", 224: "NtOpenSymbolicLinkObject",
-        227: "NtQueueApcThread", 228: "NtQueryDirectoryFile",
-        230: "NtQueryEvent", 233: "NtQueryIoCompletion",
-        234: "NtQueryMutant", 235: "NtQuerySemaphore",
-        236: "NtQuerySymbolicLinkObject", 237: "NtQueryTimer",
-        241: "NtReadFileScatter", 244: "NtRemoveIoCompletion",
-        248: "NtSetIoCompletion", 249: "NtSetSystemTime",
-        250: "NtSetTimerEx", 251: "NtSignalAndWaitForSingleObjectEx",
-        254: "NtWaitForMultipleObjectsEx", 258: "ObCreateObject",
-        261: "ObDereferenceObject", 263: "ObGetWaitableObject",
-        264: "ObInsertObject", 267: "ObLookupAnyThreadByThreadId",
-        268: "ObLookupThreadByThreadId", 269: "ObMakeTemporaryObject",
-        271: "ObOpenObjectByPointer", 272: "ObReferenceObject",
-        273: "ObReferenceObjectByHandle", 275: "ObTranslateSymbolicLink",
-        277: "RtlAppendStringToString", 278: "RtlAppendUnicodeStringToString",
-        279: "RtlAppendUnicodeToString", 280: "RtlAssert",
-        283: "RtlCompareMemoryUlong", 284: "RtlCompareString",
-        285: "RtlCompareStringN", 286: "RtlCompareUnicodeString",
-        287: "RtlCompareUnicodeStringN", 289: "RtlCopyString",
-        290: "RtlCopyUnicodeString", 291: "RtlCreateUnicodeString",
-        292: "RtlDowncaseUnicodeChar", 295: "RtlFreeAnsiString",
-        296: "RtlFreeUnicodeString", 298: "RtlGetStackLimits",
-        306: "RtlLowerChar", 307: "RtlMultiByteToUnicodeN",
-        308: "RtlMultiByteToUnicodeSize", 309: "RtlNtStatusToDosError",
-        317: "RtlTimeFieldsToTime", 318: "RtlTimeToTimeFields",
-        323: "RtlUnicodeToMultiByteN", 324: "RtlUnicodeToMultiByteSize",
-        325: "RtlUnicodeToUtf8", 326: "RtlUnicodeToUtf8Size",
-        329: "RtlUpcaseUnicodeChar", 330: "RtlUpperChar",
-        331: "RtlVirtualUnwind", 379: "XeCryptHmacMd5Init",
-        380: "XeCryptHmacMd5Update", 381: "XeCryptHmacMd5Final",
-        382: "XeCryptHmacMd5", 383: "XeCryptHmacShaInit",
-        384: "XeCryptHmacShaUpdate", 385: "XeCryptHmacShaFinal",
-        386: "XeCryptHmacSha", 387: "XeCryptHmacShaVerify",
-        388: "XeCryptMd5Init", 389: "XeCryptMd5Update",
-        390: "XeCryptMd5Final", 391: "XeCryptMd5",
-        394: "XeCryptRandom", 395: "XeCryptRc4Key",
-        396: "XeCryptRc4Ecb", 397: "XeCryptRc4",
-        399: "XeCryptShaInit", 400: "XeCryptShaUpdate",
-        401: "XeCryptShaFinal", 402: "XeCryptSha",
-        404: "XexCheckExecutablePrivilege", 405: "XexGetModuleHandle",
-        407: "XexGetProcedureAddress", 434: "VdDisplayFatalError",
-        437: "VdEnableDisablePowerSavingMode", 443: "VdGetDisplayModeOverride",
-        459: "VdReadDVERegisterUlong", 461: "VdRegisterGraphicsNotification",
-        464: "VdSetCGMSOption", 465: "VdSetColorProfileAdjustment",
-        466: "VdSetCscMatricesOverride", 468: "VdSetDisplayModeOverride",
-        470: "VdSetHDCPOption", 471: "VdSetMacrovisionOption",
-        474: "VdSetWSSData", 475: "VdSetWSSOption",
-        480: "VdWriteDVERegisterUlong", 481: "XVoicedHeadsetPresent",
-        485: "XInputdGetCapabilities", 486: "XInputdReadState",
-        487: "XInputdWriteState",
-    ]
-    static let xamNames: [UInt32: String] = [
-        400: "XamInputGetCapabilities", 401: "XamInputGetState",
-        402: "XamInputSetState", 422: "XamLoaderSetLaunchData",
-        
-        490: "XamAlloc", 491: "XamAllocEx", 492: "XamFree",
-        493: "XamAllocSize", 503: "XMsgStartIORequest",
-        504: "XMsgCancelIORequest", 507: "XamGetOverlappedResult",
-        522: "XamUserGetXUID", 526: "XamUserGetName",
-        528: "XamUserGetSigninState", 530: "XamUserCheckPrivilege",
-        531: "XamUserAreUsersFriends",
-        652: "XNotifyPositionUI",
-        759: "XamUserCreateStatsEnumerator",
-        972: "XGetAudioFlags", 977: "XGetVideoMode",
-        1: "NetDll_WSAStartup", 2: "NetDll_WSACleanup",
-        26: "NetDll_inet_addr", 27: "NetDll_WSAGetLastError",
-        28: "NetDll_WSASetLastError", 51: "NetDll_XNetStartup",
-        52: "NetDll_XNetCleanup", 53: "NetDll_XNetRandom",
-        75: "NetDll_XNetGetEthernetLinkStatus", 78: "NetDll_XNetGetOpt",
-        79: "NetDll_XNetSetOpt", 403: "XamInputGetKeystroke",
-        404: "XamInputEnableAutobind", 420: "XamLoaderLaunchTitle",
-        421: "XamLoaderLaunchTitleEx", 423: "XamLoaderGetLaunchDataSize",
-        424: "XamLoaderGetLaunchData", 425: "XamLoaderTerminateTitle",
-        426: "XamLoaderGetDvdTrayState", 442: "XamInputGetUserVibrationLevel",
-        480: "XamDbgPrint", 501: "XMsgCompleteIORequest",
-        512: "XamFeatureEnabled", 517: "XamGetTitleGlobalStorageValue",
-        518: "XamSetTitleGlobalStorageValue", 524: "XamUserGetGamerTag",
-        525: "XamUserGetUserIndexMask", 529: "XamUserGetIndexFromXUID",
-        532: "XamSetUserPresetPresenceState", 533: "XamGetUserPresetPresenceState",
-        534: "XamUserGetUserFlagsFromXUID", 535: "XamUserGetMembershipTierFromXUID",
-        537: "XamUserReadProfileSettings", 538: "XamUserWriteProfileSettings",
-        539: "XamUserGetMembershipTier", 540: "XamUserGetUserFlags",
-        541: "XamUserGetRequestedUserIndexMask", 542: "XamUserIsGuest",
-        545: "XamUserIsOnlineEnabled", 546: "XamUserGetCachedUserFlags",
-        547: "XamAreMixedAccountsSignedIn", 551: "XamUserGetSigninInfo",
-        552: "XamUserIsPartial", 558: "XamIsChildAccountSignedIn",
-        572: "XamUserIsParentalControlled", 592: "XamEnumerate",
-        604: "XamContentCreateEnumerator", 605: "XamContentCreateDeviceEnumerator",
-        607: "XamContentGetDeviceName", 608: "XamContentSetThumbnail",
-        609: "XamContentGetThumbnail", 610: "XamContentGetCreator",
-        612: "XamContentGetAttributes", 613: "XamContentGetDeviceState",
-        614: "XamContentGetLicenseMask", 615: "XamContentFlush",
-        616: "XamContentResolve", 642: "XamGetSystemVersion",
-        644: "XamContentGetDefaultDevice", 650: "XamNotifyCreateListener",
-        651: "XNotifyGetNext", 653: "XNotifyDelayUI",
-        656: "XNotifyQueueUI", 658: "XNotifyUISetOptions",
-        659: "XNotifyUIGetOptions", 700: "XamShowSigninUI",
-        703: "XamShowFriendsUI", 705: "XamShowKeyboardUI",
-        708: "XamShowGamerCardUI", 709: "XamShowAchievementsUI",
-        711: "XamShowMarketplaceUI", 714: "XamShowMessageBoxUI",
-        715: "XamShowDeviceSelectorUI", 748: "XamIsUIActive",
-        750: "XamUserCreateAchievementEnumerator", 781: "XamVoiceHeadsetPresent",
-        783: "XamVoiceClose",
-    ]
+    /// Ordinal -> export name, FULL public Xenia export tables
+    /// (xboxkrnl_table.inc 922 entries, xam_table.inc 1735
+    /// entries, incl. variables). Compact raw form parsed once;
+    /// a 2600-entry dictionary literal typechecks too slowly.
+    /// Unknown ordinals stay unnamed loud stubs — never guessed.
+    /// (Fixes 12 wrong ordinals in the old subset tables, e.g.
+    /// XamUserIsParentalControlled 572 -> 598, XGetAudioFlags
+    /// 972 -> 970, Ob*/RtlTime* off-by-ones.)
+    private static func parseNames(_ raw: String) -> [UInt32: String] {
+        var out: [UInt32: String] = [:]
+        for part in raw.split(separator: ";") {
+            let kv = part.split(separator: ":", maxSplits: 1)
+            if kv.count == 2, let ord = UInt32(kv[0]) {
+                out[ord] = String(kv[1])
+            }
+        }
+        return out
+    }
+    static let krnlNames: [UInt32: String] = parseNames(
+        ""
+        + "1:DbgBreakPoint;2:DbgBreakPointWithStatus;3:DbgPrint;4:DbgPrompt;5:DumpGetRawDumpInfo;"
+        + "6:DumpWriteDump;7:ExAcquireReadWriteLockExclusive;8:ExAcquireReadWriteLockShared;9:ExAllocatePool;"
+        + "10:ExAllocatePoolWithTag;11:ExAllocatePoolTypeWithTag;12:ExConsoleGameRegion;13:ExCreateThread;"
+        + "14:ExEventObjectType;15:ExFreePool;16:ExGetXConfigSetting;17:ExInitializeReadWriteLock;"
+        + "18:ExMutantObjectType;19:ExQueryPoolBlockSize;20:ExRegisterThreadNotification;"
+        + "21:ExRegisterTitleTerminateNotification;22:ExReleaseReadWriteLock;23:ExSemaphoreObjectType;"
+        + "24:ExSetXConfigSetting;25:ExTerminateThread;26:ExTerminateTitleProcess;27:ExThreadObjectType;"
+        + "28:ExTimerObjectType;29:MmDoubleMapMemory;30:MmUnmapMemory;31:XeKeysGetConsoleCertificate;"
+        + "32:FscGetCacheElementCount;33:FscSetCacheElementCount;34:HalGetCurrentAVPack;35:HalGpioControl;"
+        + "36:HalOpenCloseODDTray;37:HalReadWritePCISpace;38:HalRegisterPowerDownNotification;"
+        + "39:HalRegisterSMCNotification;40:HalReturnToFirmware;41:HalSendSMCMessage;42:HalSetAudioEnable;"
+        + "43:InterlockedFlushSList;44:InterlockedPopEntrySList;45:InterlockedPushEntrySList;"
+        + "46:IoAcquireDeviceObjectLock;47:IoAllocateIrp;48:IoBuildAsynchronousFsdRequest;"
+        + "49:IoBuildDeviceIoControlRequest;50:IoBuildSynchronousFsdRequest;51:IoCallDriver;"
+        + "52:IoCheckShareAccess;53:IoCompleteRequest;54:IoCompletionObjectType;55:IoCreateDevice;"
+        + "56:IoCreateFile;57:IoDeleteDevice;58:IoDeviceObjectType;59:IoDismountVolume;"
+        + "60:IoDismountVolumeByFileHandle;61:IoDismountVolumeByName;62:IoFileObjectType;63:IoFreeIrp;"
+        + "64:IoInitializeIrp;65:IoInvalidDeviceRequest;66:ExSetBetaFeaturesEnabled;67:IoQueueThreadIrp;"
+        + "68:IoReleaseDeviceObjectLock;69:IoRemoveShareAccess;70:IoSetIoCompletion;71:IoSetShareAccess;"
+        + "72:IoStartNextPacket;73:IoStartNextPacketByKey;74:IoStartPacket;"
+        + "75:IoSynchronousDeviceIoControlRequest;76:IoSynchronousFsdRequest;77:KeAcquireSpinLockAtRaisedIrql;"
+        + "78:KeAlertResumeThread;79:KeAlertThread;80:KeBlowFuses;81:KeBoostPriorityThread;82:KeBugCheck;"
+        + "83:KeBugCheckEx;84:KeCancelTimer;85:KeConnectInterrupt;86:KeContextFromKframes;87:KeContextToKframes;"
+        + "88:KeCreateUserMode;89:KeDebugMonitorData;90:KeDelayExecutionThread;91:KeDeleteUserMode;"
+        + "92:KeDisconnectInterrupt;93:KeEnableFpuExceptions;94:KeEnablePPUPerformanceMonitor;"
+        + "95:KeEnterCriticalRegion;96:KeEnterUserMode;97:KeFlushCacheRange;98:KeFlushCurrentEntireTb;"
+        + "99:KeFlushEntireTb;100:KeFlushUserModeCurrentTb;101:KeFlushUserModeTb;102:KeGetCurrentProcessType;"
+        + "103:KeGetPMWRegister;104:KeGetPRVRegister;105:KeGetSocRegister;106:KeGetSpecialPurposeRegister;"
+        + "107:KeLockL2;108:KeUnlockL2;109:KeInitializeApc;110:KeInitializeDeviceQueue;111:KeInitializeDpc;"
+        + "112:KeInitializeEvent;113:KeInitializeInterrupt;114:KeInitializeMutant;115:KeInitializeQueue;"
+        + "116:KeInitializeSemaphore;117:KeInitializeTimerEx;118:KeInsertByKeyDeviceQueue;"
+        + "119:KeInsertDeviceQueue;120:KeInsertHeadQueue;121:KeInsertQueue;122:KeInsertQueueApc;"
+        + "123:KeInsertQueueDpc;124:KeIpiGenericCall;125:KeLeaveCriticalRegion;126:KeLeaveUserMode;"
+        + "127:KePulseEvent;128:KeQueryBackgroundProcessors;129:KeQueryBasePriorityThread;"
+        + "130:KeQueryInterruptTime;131:KeQueryPerformanceFrequency;132:KeQuerySystemTime;"
+        + "133:KeRaiseIrqlToDpcLevel;134:KeRegisterDriverNotification;135:KeReleaseMutant;"
+        + "136:KeReleaseSemaphore;137:KeReleaseSpinLockFromRaisedIrql;138:KeRemoveByKeyDeviceQueue;"
+        + "139:KeRemoveDeviceQueue;140:KeRemoveEntryDeviceQueue;141:KeRemoveQueue;142:KeRemoveQueueDpc;"
+        + "143:KeResetEvent;144:KeRestoreFloatingPointState;145:KeRestoreVectorUnitState;146:KeResumeThread;"
+        + "147:KeRetireDpcList;148:KeRundownQueue;149:KeSaveFloatingPointState;150:KeSaveVectorUnitState;"
+        + "151:KeSetAffinityThread;152:KeSetBackgroundProcessors;153:KeSetBasePriorityThread;"
+        + "154:KeSetCurrentProcessType;155:KeSetCurrentStackPointers;156:KeSetDisableBoostThread;157:KeSetEvent;"
+        + "158:KeSetEventBoostPriority;159:KeSetPMWRegister;160:KeSetPowerMode;161:KeSetPRVRegister;"
+        + "162:KeSetPriorityClassThread;163:KeSetPriorityThread;164:KeSetSocRegister;"
+        + "165:KeSetSpecialPurposeRegister;166:KeSetTimer;167:KeSetTimerEx;168:KeStallExecutionProcessor;"
+        + "169:KeSuspendThread;170:KeSweepDcacheRange;171:KeSweepIcacheRange;172:KeTestAlertThread;"
+        + "173:KeTimeStampBundle;174:KeTryToAcquireSpinLockAtRaisedIrql;175:KeWaitForMultipleObjects;"
+        + "176:KeWaitForSingleObject;177:KfAcquireSpinLock;178:KfRaiseIrql;179:KfLowerIrql;"
+        + "180:KfReleaseSpinLock;181:KiBugCheckData;182:LDICreateDecompression;183:LDIDecompress;"
+        + "184:LDIDestroyDecompression;185:MmAllocatePhysicalMemory;186:MmAllocatePhysicalMemoryEx;"
+        + "187:MmCreateKernelStack;188:MmDeleteKernelStack;189:MmFreePhysicalMemory;190:MmGetPhysicalAddress;"
+        + "191:MmIsAddressValid;192:MmLockAndMapSegmentArray;193:MmLockUnlockBufferPages;194:MmMapIoSpace;"
+        + "195:MmPersistPhysicalMemoryAllocation;196:MmQueryAddressProtect;197:MmQueryAllocationSize;"
+        + "198:MmQueryStatistics;199:MmSetAddressProtect;200:MmSplitPhysicalMemoryAllocation;"
+        + "201:MmUnlockAndUnmapSegmentArray;202:MmUnmapIoSpace;203:Nls844UnicodeCaseTable;"
+        + "204:NtAllocateVirtualMemory;205:NtCancelTimer;206:NtClearEvent;207:NtClose;"
+        + "208:NtCreateDirectoryObject;209:NtCreateEvent;210:NtCreateFile;211:NtCreateIoCompletion;"
+        + "212:NtCreateMutant;213:NtCreateSemaphore;214:NtCreateSymbolicLinkObject;215:NtCreateTimer;"
+        + "216:NtDeleteFile;217:NtDeviceIoControlFile;218:NtDuplicateObject;219:NtFlushBuffersFile;"
+        + "220:NtFreeVirtualMemory;221:NtMakeTemporaryObject;222:NtOpenDirectoryObject;223:NtOpenFile;"
+        + "224:NtOpenSymbolicLinkObject;225:NtProtectVirtualMemory;226:NtPulseEvent;227:NtQueueApcThread;"
+        + "228:NtQueryDirectoryFile;229:NtQueryDirectoryObject;230:NtQueryEvent;231:NtQueryFullAttributesFile;"
+        + "232:NtQueryInformationFile;233:NtQueryIoCompletion;234:NtQueryMutant;235:NtQuerySemaphore;"
+        + "236:NtQuerySymbolicLinkObject;237:NtQueryTimer;238:NtQueryVirtualMemory;"
+        + "239:NtQueryVolumeInformationFile;240:NtReadFile;241:NtReadFileScatter;242:NtReleaseMutant;"
+        + "243:NtReleaseSemaphore;244:NtRemoveIoCompletion;245:NtResumeThread;246:NtSetEvent;"
+        + "247:NtSetInformationFile;248:NtSetIoCompletion;249:NtSetSystemTime;250:NtSetTimerEx;"
+        + "251:NtSignalAndWaitForSingleObjectEx;252:NtSuspendThread;253:NtWaitForSingleObjectEx;"
+        + "254:NtWaitForMultipleObjectsEx;255:NtWriteFile;256:NtWriteFileGather;257:NtYieldExecution;"
+        + "258:ObCreateObject;259:ObCreateSymbolicLink;260:ObDeleteSymbolicLink;261:ObDereferenceObject;"
+        + "262:ObDirectoryObjectType;263:ObGetWaitableObject;264:ObInsertObject;265:ObIsTitleObject;"
+        + "266:ObLookupAnyThreadByThreadId;267:ObLookupThreadByThreadId;268:ObMakeTemporaryObject;"
+        + "269:ObOpenObjectByName;270:ObOpenObjectByPointer;271:ObReferenceObject;272:ObReferenceObjectByHandle;"
+        + "273:ObReferenceObjectByName;274:ObSymbolicLinkObjectType;275:ObTranslateSymbolicLink;"
+        + "276:RtlAnsiStringToUnicodeString;277:RtlAppendStringToString;278:RtlAppendUnicodeStringToString;"
+        + "279:RtlAppendUnicodeToString;280:RtlAssert;281:RtlCaptureContext;282:RtlCompareMemory;"
+        + "283:RtlCompareMemoryUlong;284:RtlCompareString;285:RtlCompareStringN;286:RtlCompareUnicodeString;"
+        + "287:RtlCompareUnicodeStringN;288:RtlCompareUtf8ToUnicode;289:RtlCopyString;290:RtlCopyUnicodeString;"
+        + "291:RtlCreateUnicodeString;292:RtlDowncaseUnicodeChar;293:RtlEnterCriticalSection;"
+        + "294:RtlFillMemoryUlong;295:RtlFreeAnsiString;296:RtlFreeUnicodeString;297:RtlGetCallersAddress;"
+        + "298:RtlGetStackLimits;299:RtlImageXexHeaderField;300:RtlInitAnsiString;301:RtlInitUnicodeString;"
+        + "302:RtlInitializeCriticalSection;303:RtlInitializeCriticalSectionAndSpinCount;"
+        + "304:RtlLeaveCriticalSection;305:RtlLookupFunctionEntry;306:RtlLowerChar;307:RtlMultiByteToUnicodeN;"
+        + "308:RtlMultiByteToUnicodeSize;309:RtlNtStatusToDosError;310:RtlRaiseException;311:RtlRaiseStatus;"
+        + "312:RtlRip;313:_scprintf;314:_snprintf;315:sprintf;316:_scwprintf;317:_snwprintf;318:swprintf;"
+        + "319:RtlTimeFieldsToTime;320:RtlTimeToTimeFields;321:RtlTryEnterCriticalSection;"
+        + "322:RtlUnicodeStringToAnsiString;323:RtlUnicodeToMultiByteN;324:RtlUnicodeToMultiByteSize;"
+        + "325:RtlUnicodeToUtf8;326:RtlUnicodeToUtf8Size;327:RtlUnwind;328:RtlUnwind2;329:RtlUpcaseUnicodeChar;"
+        + "330:RtlUpperChar;331:RtlVirtualUnwind;332:_vscprintf;333:_vsnprintf;334:vsprintf;335:_vscwprintf;"
+        + "336:_vsnwprintf;337:vswprintf;338:KeTlsAlloc;339:KeTlsFree;340:KeTlsGetValue;341:KeTlsSetValue;"
+        + "342:XboxHardwareInfo;343:XboxKrnlBaseVersion;344:XboxKrnlVersion;345:XeCryptAesKey;346:XeCryptAesEcb;"
+        + "347:XeCryptAesCbc;348:XeCryptBnDwLeDhEqualBase;349:XeCryptBnDwLeDhInvalBase;"
+        + "350:XeCryptBnDwLeDhModExp;351:XeCryptBnDw_Copy;352:XeCryptBnDw_SwapLeBe;353:XeCryptBnDw_Zero;"
+        + "354:XeCryptBnDwLePkcs1Format;355:XeCryptBnDwLePkcs1Verify;356:XeCryptBnQwBeSigCreate;"
+        + "357:XeCryptBnQwBeSigFormat;358:XeCryptBnQwBeSigVerify;359:XeCryptBnQwNeModExp;"
+        + "360:XeCryptBnQwNeModExpRoot;361:XeCryptBnQwNeModInv;362:XeCryptBnQwNeModMul;"
+        + "363:XeCryptBnQwNeRsaKeyGen;364:XeCryptBnQwNeRsaPrvCrypt;365:XeCryptBnQwNeRsaPubCrypt;"
+        + "366:XeCryptBnQw_Copy;367:XeCryptBnQw_SwapDwQw;368:XeCryptBnQw_SwapDwQwLeBe;369:XeCryptBnQw_SwapLeBe;"
+        + "370:XeCryptBnQw_Zero;371:XeCryptChainAndSumMac;372:XeCryptDesParity;373:XeCryptDesKey;"
+        + "374:XeCryptDesEcb;375:XeCryptDesCbc;376:XeCryptDes3Key;377:XeCryptDes3Ecb;378:XeCryptDes3Cbc;"
+        + "379:XeCryptHmacMd5Init;380:XeCryptHmacMd5Update;381:XeCryptHmacMd5Final;382:XeCryptHmacMd5;"
+        + "383:XeCryptHmacShaInit;384:XeCryptHmacShaUpdate;385:XeCryptHmacShaFinal;386:XeCryptHmacSha;"
+        + "387:XeCryptHmacShaVerify;388:XeCryptMd5Init;389:XeCryptMd5Update;390:XeCryptMd5Final;391:XeCryptMd5;"
+        + "392:XeCryptParveEcb;393:XeCryptParveCbcMac;394:XeCryptRandom;395:XeCryptRc4Key;396:XeCryptRc4Ecb;"
+        + "397:XeCryptRc4;398:XeCryptRotSumSha;399:XeCryptShaInit;400:XeCryptShaUpdate;401:XeCryptShaFinal;"
+        + "402:XeCryptSha;403:XexExecutableModuleHandle;404:XexCheckExecutablePrivilege;405:XexGetModuleHandle;"
+        + "406:XexGetModuleSection;407:XexGetProcedureAddress;408:XexLoadExecutable;409:XexLoadImage;"
+        + "410:XexLoadImageFromMemory;411:XexLoadImageHeaders;412:XexPcToFileHeader;413:KiApcNormalRoutineNop_;"
+        + "414:XexRegisterPatchDescriptor;415:XexSendDeferredNotifications;416:XexStartExecutable;"
+        + "417:XexUnloadImage;418:XexUnloadImageAndExitThread;419:XexUnloadTitleModules;"
+        + "420:XexVerifyImageHeaders;421:__C_specific_handler;422:DbgLoadImageSymbols;423:DbgUnLoadImageSymbols;"
+        + "424:RtlImageDirectoryEntryToData;425:RtlImageNtHeader;426:ExDebugMonitorService;427:MmDbgReadCheck;"
+        + "428:MmDbgReleaseAddress;429:MmDbgWriteCheck;430:ExLoadedCommandLine;431:ExLoadedImageName;"
+        + "432:VdBlockUntilGUIIdle;433:VdCallGraphicsNotificationRoutines;434:VdDisplayFatalError;"
+        + "435:VdEnableClosedCaption;436:VdEnableDisableClockGating;437:VdEnableDisablePowerSavingMode;"
+        + "438:VdEnableRingBufferRPtrWriteBack;439:VdGenerateGPUCSCCoefficients;"
+        + "440:VdGetClosedCaptionReadyStatus;441:VdGetCurrentDisplayGamma;442:VdGetCurrentDisplayInformation;"
+        + "443:VdGetDisplayModeOverride;444:VdGetGraphicsAsicID;445:VdGetSystemCommandBuffer;446:VdGlobalDevice;"
+        + "447:VdGlobalXamDevice;448:VdGpuClockInMHz;449:VdHSIOCalibrationLock;450:VdInitializeEngines;"
+        + "451:VdInitializeRingBuffer;452:VdInitializeScaler;453:VdInitializeScalerCommandBuffer;"
+        + "454:VdIsHSIOTrainingSucceeded;455:VdPersistDisplay;456:VdQuerySystemCommandBuffer;"
+        + "457:VdQueryVideoFlags;458:VdQueryVideoMode;459:VdReadDVERegisterUlong;"
+        + "460:VdReadWriteHSIOCalibrationFlag;461:VdRegisterGraphicsNotification;"
+        + "462:VdRegisterXamGraphicsNotification;463:VdSendClosedCaptionData;464:VdSetCGMSOption;"
+        + "465:VdSetColorProfileAdjustment;466:VdSetCscMatricesOverride;467:VdSetDisplayMode;"
+        + "468:VdSetDisplayModeOverride;469:VdSetGraphicsInterruptCallback;470:VdSetHDCPOption;"
+        + "471:VdSetMacrovisionOption;472:VdSetSystemCommandBuffer;"
+        + "473:VdSetSystemCommandBufferGpuIdentifierAddress;474:VdSetWSSData;475:VdSetWSSOption;"
+        + "476:VdShutdownEngines;477:VdTurnDisplayOff;478:VdTurnDisplayOn;479:KiApcNormalRoutineNop;"
+        + "480:VdWriteDVERegisterUlong;481:XVoicedHeadsetPresent;482:XVoicedSubmitPacket;483:XVoicedClose;"
+        + "484:XVoicedActivate;485:XInputdGetCapabilities;486:XInputdReadState;487:XInputdWriteState;"
+        + "488:XInputdNotify;489:XInputdRawState;490:HidGetCapabilities;491:HidReadKeys;"
+        + "492:XInputdGetDeviceStats;493:XInputdResetDevice;494:XInputdSetRingOfLight;495:XInputdSetRFPowerMode;"
+        + "496:XInputdSetRadioFrequency;497:HidGetLastInputTime;498:XAudioRenderDriverInitialize;"
+        + "499:XAudioRegisterRenderDriverClient;500:XAudioUnregisterRenderDriverClient;"
+        + "501:XAudioSubmitRenderDriverFrame;502:XAudioRenderDriverLock;"
+        + "503:XAudioGetVoiceCategoryVolumeChangeMask;504:XAudioGetVoiceCategoryVolume;"
+        + "505:XAudioSetVoiceCategoryVolume;506:XAudioBeginDigitalBypassMode;507:XAudioEndDigitalBypassMode;"
+        + "508:XAudioSubmitDigitalPacket;509:XAudioQueryDriverPerformance;510:XAudioGetRenderDriverThread;"
+        + "511:XAudioGetSpeakerConfig;512:XAudioSetSpeakerConfig;513:NicSetUnicastAddress;514:NicAttach;"
+        + "515:NicDetach;516:NicXmit;517:NicUpdateMcastMembership;518:NicFlushXmitQueue;519:NicShutdown;"
+        + "520:NicGetLinkState;521:NicGetStats;522:NicGetOpt;523:NicSetOpt;524:DrvSetSysReqCallback;"
+        + "525:DrvSetUserBindingCallback;526:DrvSetContentStorageCallback;527:DrvSetAutobind;"
+        + "528:DrvGetContentStorageNotification;529:MtpdBeginTransaction;530:MtpdCancelTransaction;"
+        + "531:MtpdEndTransaction;532:MtpdGetCurrentDevices;533:MtpdReadData;534:MtpdReadEvent;"
+        + "535:MtpdResetDevice;536:MtpdSendData;537:MtpdVerifyProximity;538:XUsbcamSetCaptureMode;"
+        + "539:XUsbcamGetConfig;540:XUsbcamSetConfig;541:XUsbcamGetState;542:XUsbcamReadFrame;"
+        + "543:XUsbcamSnapshot;544:XUsbcamSetView;545:XUsbcamGetView;546:XUsbcamCreate;547:XUsbcamDestroy;"
+        + "548:XMACreateContext;549:XMAInitializeContext;550:XMAReleaseContext;551:XMAEnableContext;"
+        + "552:XMADisableContext;553:XMAGetOutputBufferWriteOffset;554:XMASetOutputBufferReadOffset;"
+        + "555:XMAGetOutputBufferReadOffset;556:XMASetOutputBufferValid;557:XMAIsOutputBufferValid;"
+        + "558:XMASetInputBuffer0Valid;559:XMAIsInputBuffer0Valid;560:XMASetInputBuffer1Valid;"
+        + "561:XMAIsInputBuffer1Valid;562:XMASetInputBuffer0;563:XMASetInputBuffer1;564:XMAGetPacketMetadata;"
+        + "565:XMABlockWhileInUse;566:XMASetLoopData;567:XMASetInputBufferReadOffset;"
+        + "568:XMAGetInputBufferReadOffset;569:ExIsBetaFeatureEnabled;570:XeKeysGetFactoryChallenge;"
+        + "571:XeKeysSetFactoryResponse;572:XeKeysInitializeFuses;573:XeKeysSaveBootLoader;"
+        + "574:XeKeysSaveKeyVault;575:XeKeysGetStatus;576:XeKeysGeneratePrivateKey;577:XeKeysGetKeyProperties;"
+        + "578:XeKeysSetKey;579:XeKeysGenerateRandomKey;580:XeKeysGetKey;581:XeKeysGetDigest;"
+        + "582:XeKeysGetConsoleID;583:XeKeysGetConsoleType;584:XeKeysQwNeRsaPrvCrypt;585:XeKeysHmacSha;"
+        + "586:XInputdPassThroughRFCommand;587:XeKeysAesCbc;588:XeKeysDes2Cbc;589:XeKeysDesCbc;"
+        + "590:XeKeysObscureKey;591:XeKeysHmacShaUsingKey;592:XeKeysSaveBootLoaderEx;593:XeKeysAesCbcUsingKey;"
+        + "594:XeKeysDes2CbcUsingKey;595:XeKeysDesCbcUsingKey;596:XeKeysObfuscate;597:XeKeysUnObfuscate;"
+        + "598:XeKeysConsolePrivateKeySign;599:XeKeysConsoleSignatureVerification;600:XeKeysVerifyRSASignature;"
+        + "601:StfsCreateDevice;602:StfsControlDevice;603:VdSwap;604:HalFsbInterruptCount;"
+        + "605:XeKeysSaveSystemUpdate;606:XeKeysLockSystemUpdate;607:XeKeysExecute;608:XeKeysGetVersions;"
+        + "609:XInputdPowerDownDevice;610:AniBlockOnAnimation;611:AniTerminateAnimation;612:XUsbcamReset;"
+        + "613:AniSetLogo;614:KeCertMonitorData;615:HalIsExecutingPowerDownDpc;616:VdInitializeEDRAM;"
+        + "617:VdRetrainEDRAM;618:VdRetrainEDRAMWorker;619:VdHSIOTrainCount;620:HalGetPowerUpCause;"
+        + "621:VdHSIOTrainingStatus;622:RgcBindInfo;623:VdReadEEDIDBlock;624:VdEnumerateVideoModes;"
+        + "625:VdEnableHDCP;626:VdRegisterHDCPNotification;627:HidReadMouseChanges;"
+        + "628:DumpSetCollectionFacility;629:XexTransformImageKey;630:XAudioOverrideSpeakerConfig;"
+        + "631:XInputdReadTextKeystroke;632:DrvXenonButtonPressed;633:DrvBindToUser;"
+        + "634:XexGetModuleImportVersions;635:RtlComputeCrc32;636:XeKeysSetRevocationList;"
+        + "637:HalRegisterPowerDownCallback;638:VdGetDisplayDiscoveryData;639:XInputdSendStayAliveRequest;"
+        + "640:XVoicedSendVPort;641:XVoicedGetBatteryStatus;642:XInputdFFGetDeviceInfo;643:XInputdFFSetEffect;"
+        + "644:XInputdFFUpdateEffect;645:XInputdFFEffectOperation;646:XInputdFFDeviceControl;"
+        + "647:XInputdFFSetDeviceGain;648:XInputdFFCancelIo;649:XInputdFFSetRumble;"
+        + "650:NtAllocateEncryptedMemory;651:NtFreeEncryptedMemory;652:XeKeysExSaveKeyVault;653:XeKeysExSetKey;"
+        + "654:XeKeysExGetKey;655:DrvSetDeviceConfigChangeCallback;656:DrvDeviceConfigChange;"
+        + "657:HalRegisterHdDvdRomNotification;658:XeKeysSecurityInitialize;659:XeKeysSecurityLoadSettings;"
+        + "660:XeKeysSecuritySaveSettings;661:XeKeysSecuritySetDetected;662:XeKeysSecurityGetDetected;"
+        + "663:XeKeysSecuritySetActivated;664:XeKeysSecurityGetActivated;665:XeKeysDvdAuthAP25InstallTable;"
+        + "666:XeKeysDvdAuthAP25GetTableVersion;667:XeKeysGetProtectedFlag;668:XeKeysSetProtectedFlag;"
+        + "669:KeEnablePFMInterrupt;670:KeDisablePFMInterrupt;671:KeSetProfilerISR;672:VdStartDisplayDiscovery;"
+        + "673:VdSetHDCPRevocationList;674:XeKeysGetUpdateSequence;675:XeKeysDvdAuthExActivate;"
+        + "676:KeGetImagePageTableEntry;677:HalRegisterBackgroundModeTransitionCallback;"
+        + "678:AniStartBootAnimation;679:HalClampUnclampOutputDACs;680:HalPowerDownToBackgroundMode;"
+        + "681:HalNotifyAddRemoveBackgroundTask;682:HalCallBackgroundModeNotificationRoutines;"
+        + "683:HalFsbResetCount;684:HalGetMemoryInformation;685:XInputdGetLastTextInputTime;"
+        + "686:VdEnableWMAProOverHDMI;687:XeKeysRevokeSaveSettings;688:XInputdSetTextMessengerIndicator;"
+        + "689:MicDeviceRequest;690:XeKeysGetMediaID;691:XeKeysLoadKeyVault;692:KeGetVidInfo;"
+        + "693:HalNotifyBackgroundModeTransitionComplete;694:IoAcquireCancelSpinLock;"
+        + "695:IoReleaseCancelSpinLock;696:NtCancelIoFile;697:NtCancelIoFileEx;698:HalFinalizePowerLossRecovery;"
+        + "699:HalSetPowerLossRecovery;700:ExReadModifyWriteXConfigSettingUlong;"
+        + "701:HalRegisterXamPowerDownCallback;702:ExCancelAlarm;703:ExInitializeAlarm;704:ExSetAlarm;"
+        + "705:XexActivationGetNonce;706:XexActivationSetLicense;707:IptvSetBoundaryKey;708:IptvSetSessionKey;"
+        + "709:IptvVerifyOmac1Signature;710:IptvGetAesCtrTransform;711:SataCdRomRecordReset;"
+        + "712:XInputdSetTextDeviceKeyLocks;713:XInputdGetTextDeviceKeyLocks;714:XexActivationVerifyOwnership;"
+        + "715:XexDisableVerboseDbgPrint;716:SvodCreateDevice;717:RtlCaptureStackBackTrace;"
+        + "718:XeKeysRevokeUpdateDynamic;719:XexImportTraceEnable;720:ExRegisterXConfigNotification;"
+        + "721:XeKeysSecuritySetStat;722:VdQueryRealVideoMode;723:XexSetExecutablePrivilege;"
+        + "724:XAudioSuspendRenderDriverClients;725:IptvGetSessionKeyHash;726:VdSetCGMSState;727:VdSetSCMSState;"
+        + "728:KeFlushMultipleTb;729:VdGetOption;730:VdSetOption;731:UsbdBootEnumerationDoneEvent;"
+        + "732:StfsDeviceErrorEvent;733:ExTryToAcquireReadWriteLockExclusive;"
+        + "734:ExTryToAcquireReadWriteLockShared;735:XexSetLastKdcTime;736:XInputdControl;737:RmcDeviceRequest;"
+        + "738:LDIResetDecompression;739:NicRegisterDevice;740:UsbdAddDeviceComplete;"
+        + "741:UsbdCancelAsyncTransfer;742:UsbdGetDeviceSpeed;743:UsbdGetDeviceTopology;"
+        + "744:UsbdGetEndpointDescriptor;745:UsbdIsDeviceAuthenticated;746:UsbdOpenDefaultEndpoint;"
+        + "747:UsbdOpenEndpoint;748:UsbdQueueAsyncTransfer;749:UsbdQueueCloseDefaultEndpoint;"
+        + "750:UsbdQueueCloseEndpoint;751:UsbdRemoveDeviceComplete;752:KeRemoveQueueApc;"
+        + "753:UsbdDriverLoadRequiredEvent;754:UsbdGetRequiredDrivers;755:UsbdRegisterDriverObject;"
+        + "756:UsbdUnregisterDriverObject;757:UsbdCallAndBlockOnDpcRoutine;758:UsbdResetDevice;"
+        + "759:UsbdGetDeviceDescriptor;760:NomnilGetExtension;761:NomnilStartCloseDevice;"
+        + "762:WifiBeginAuthentication;763:WifiCheckCounterMeasures;764:WifiChooseAuthenCipherSetFromBSSID;"
+        + "765:WifiCompleteAuthentication;766:WifiGetAssociationIE;767:WifiOnMICError;"
+        + "768:WifiPrepareAuthenticationContext;769:WifiRecvEAPOLPacket;770:WifiDeduceNetworkType;"
+        + "771:NicUnregisterDevice;772:DumpXitThread;773:XInputdSetWifiChannel;774:NomnilSetLed;"
+        + "775:WifiCalculateRegulatoryDomain;776:WifiSelectAdHocChannel;777:WifiChannelToFrequency;"
+        + "778:MmGetPoolPagesType;779:ExExpansionInstall;780:ExExpansionCall;781:PsCamDeviceRequest;"
+        + "782:McaDeviceRequest;783:DetroitDeviceRequest;784:XeCryptSha256Init;785:XeCryptSha256Update;"
+        + "786:XeCryptSha256Final;787:XeCryptSha256;788:XeCryptSha384Init;789:XeCryptSha384Update;"
+        + "790:XInputdGetDevicePid;791:HalGetNotedArgonErrors;792:XeCryptSha384Final;793:HalReadArgonEeprom;"
+        + "794:HalWriteArgonEeprom;795:XeKeysFcrtLoad;796:XeKeysFcrtSave;797:XeKeysFcrtSet;798:XeCryptSha384;"
+        + "799:XeCryptSha512Init;800:XAudioRegisterRenderDriverMECClient;"
+        + "801:XAudioUnregisterRenderDriverMECClient;802:XAudioCaptureRenderDriverFrame;803:XeCryptSha512Update;"
+        + "804:XeCryptSha512Final;805:XeCryptSha512;806:XeCryptBnQwNeCompare;807:XVoicedGetDirectionalData;"
+        + "808:DrvSetMicArrayStartCallback;809:DevAuthGetStatistics;810:NullCableRequest;"
+        + "811:XeKeysRevokeIsDeviceRevoked;812:DumpUpdateDumpSettings;813:EtxConsumerDisableEventType;"
+        + "814:EtxConsumerEnableEventType;815:EtxConsumerProcessLogs;816:EtxConsumerRegister;"
+        + "817:EtxConsumerUnregister;818:EtxProducerLog;819:EtxProducerLogV;820:EtxProducerRegister;"
+        + "821:EtxProducerUnregister;822:EtxConsumerFlushBuffers;823:EtxProducerLogXwpp;824:EtxProducerLogXwppV;"
+        + "825:UsbdEnableDisableRootHubPort;826:EtxBufferRegister;827:EtxBufferUnregister;"
+        + "828:DumpRegisterDedicatedDataBlock;829:XeKeysDvdAuthExSave;830:XeKeysDvdAuthExInstall;"
+        + "831:XexShimDisable;832:XexShimEnable;833:XexShimEntryDisable;834:XexShimEntryEnable;"
+        + "835:XexShimEntryRegister;836:XexShimLock;837:XboxKrnlVersion4Digit;838:XeKeysObfuscateEx;"
+        + "839:XeKeysUnObfuscateEx;840:XexTitleHash;841:XexTitleHashClose;842:XexTitleHashContinue;"
+        + "843:XexTitleHashOpen;844:XAudioGetRenderDriverTic;845:XAudioEnableDucker;846:XAudioSetDuckerLevel;"
+        + "847:XAudioIsDuckerEnabled;848:XAudioGetDuckerLevel;849:XAudioGetDuckerThreshold;"
+        + "850:XAudioSetDuckerThreshold;851:XAudioGetDuckerAttackTime;852:XAudioSetDuckerAttackTime;"
+        + "853:XAudioGetDuckerReleaseTime;854:XAudioSetDuckerReleaseTime;855:XAudioGetDuckerHoldTime;"
+        + "856:XAudioSetDuckerHoldTime;857:DevAuthShouldAlwaysEnforce;858:XAudioGetUnderrunCount;"
+        + "859:DrvSetAudioLatencyCallback;860:XVoicedIsActiveProcess;861:KeExecuteOnProtectedStack;"
+        + "862:XeKeysVerifyPIRSSignature;863:XeCryptAesCtr;864:XeCryptAesCbcMac;865:XeCryptAesDmMac;"
+        + "866:EmaExecute;867:XeKeysGetTruncatedSecondaryConsoleId;868:ExFreeDebugPool;"
+        + "869:VdQueryVideoCapabilities;870:UsbdGetDeviceRootPortType;871:VdGet3dVideoFormat;872:VdGetWSS2Data;"
+        + "873:VdSet3dVideoFormat;874:VdSetWSS2Data;875:XexReserveCodeBuffer;876:XexCommitCodeBuffer;"
+        + "877:RtlSetVectoredExceptionHandler;878:RtlClearVectoredExceptionHandler;"
+        + "879:XAudioSetProcessFrameCallback;880:UsbdGetRootHubDeviceNode;881:UsbdGetPortDeviceNode;"
+        + "882:UsbdGetNatalHub;883:UsbdGetNatalHardwareVersion;884:UsbdNatalHubRegisterNotificationCallback;"
+        + "885:KeCallAndBlockOnDpcRoutine;886:KeCallAndWaitForDpcRoutine;887:TidDeviceRequest;888:DmPrintData;"
+        + "889:VdSetStudioRGBMode;890:UsbdTitleDriverResetAllUnrecognizedPorts;"
+        + "891:UsbdTitleDriverSetUnrecognizedPort;892:UsbdResetEndpoint;893:UsbdSetTimer;894:UsbdCancelTimer;"
+        + "895:UsbdQueueIsochTransfer;896:KeSetPageRelocationCallback;897:XexRegisterUsermodeModule;"
+        + "899:TitleDeviceAuthRequest;900:KeRegisterSwapNotification;901:XInputdGetFailedConnectionOrBind;"
+        + "902:XInputdSetFailedConnectionOrBindCallback;904:XInputdSetMinMaxAuthDelay;"
+        + "905:VgcHandler_SetHandlers;906:VvcHandlerCancelTransfers;907:VvcHandlerRetrieveVoiceExtension;"
+        + "909:MmResetLowestAvailablePages;916:VeSetHandlers;917:HalConfigureVeDevice;918:XeCryptSha224Init;"
+        + "919:XeCryptAesCreateKeySchedule;920:XeCryptAesEncryptOne;921:XeCryptAesDecryptOne;"
+        + "922:XeCryptAesCbcEncrypt;923:XeCryptAesCbcDecrypt;924:XeCryptAesGcmInitialize;"
+        + "925:XeCryptAesGcmUpdate;926:XeCryptAesGcmFinalize;927:XeCryptEccGetCurveParameters;"
+        + "928:XeCryptEccEcdhGenerateKeypair;929:XeCryptEccEcdhExponentiate;"
+        + "930:XeCryptEccEcdsaGenerateSignature;931:XeCryptEccEcdsaVerifySignature;")
+    static let xamNames: [UInt32: String] = parseNames(
+        ""
+        + "1:NetDll_WSAStartup;2:NetDll_WSACleanup;3:NetDll_socket;4:NetDll_closesocket;5:NetDll_shutdown;"
+        + "6:NetDll_ioctlsocket;7:NetDll_setsockopt;8:NetDll_getsockopt;9:NetDll_getsockname;"
+        + "10:NetDll_getpeername;11:NetDll_bind;12:NetDll_connect;13:NetDll_listen;14:NetDll_accept;"
+        + "15:NetDll_select;16:NetDll_WSAGetOverlappedResult;17:NetDll_WSACancelOverlappedIO;18:NetDll_recv;"
+        + "19:NetDll_WSARecv;20:NetDll_recvfrom;21:NetDll_WSARecvFrom;22:NetDll_send;23:NetDll_WSASend;"
+        + "24:NetDll_sendto;25:NetDll_WSASendTo;26:NetDll_inet_addr;27:NetDll_WSAGetLastError;"
+        + "28:NetDll_WSASetLastError;29:NetDll_WSACreateEvent;30:NetDll_WSACloseEvent;31:NetDll_WSASetEvent;"
+        + "32:NetDll_WSAResetEvent;33:NetDll_WSAWaitForMultipleEvents;34:NetDll___WSAFDIsSet;"
+        + "35:NetDll_WSAEventSelect;36:NetDll_WSAStartupEx;51:NetDll_XNetStartup;52:NetDll_XNetCleanup;"
+        + "53:NetDll_XNetRandom;54:NetDll_XNetCreateKey;55:NetDll_XNetRegisterKey;56:NetDll_XNetUnregisterKey;"
+        + "57:NetDll_XNetXnAddrToInAddr;58:NetDll_XNetServerToInAddr;59:NetDll_XNetTsAddrToInAddr;"
+        + "60:NetDll_XNetInAddrToXnAddr;61:NetDll_XNetInAddrToServer;62:NetDll_XNetInAddrToString;"
+        + "63:NetDll_XNetUnregisterInAddr;64:NetDll_XNetXnAddrToMachineId;65:NetDll_XNetConnect;"
+        + "66:NetDll_XNetGetConnectStatus;67:NetDll_XNetDnsLookup;68:NetDll_XNetDnsRelease;"
+        + "69:NetDll_XNetQosListen;70:NetDll_XNetQosLookup;71:NetDll_XNetQosServiceLookup;"
+        + "72:NetDll_XNetQosRelease;73:NetDll_XNetGetTitleXnAddr;74:NetDll_XNetGetDebugXnAddr;"
+        + "75:NetDll_XNetGetEthernetLinkStatus;76:NetDll_XNetGetBroadcastVersionStatus;"
+        + "77:NetDll_XNetQosGetListenStats;78:NetDll_XNetGetOpt;79:NetDll_XNetSetOpt;80:NetDll_XNetStartupEx;"
+        + "81:NetDll_XNetReplaceKey;82:NetDll_XNetGetXnAddrPlatform;83:NetDll_XNetGetSystemLinkPort;"
+        + "84:NetDll_XNetSetSystemLinkPort;85:NetDll_XNetDnsReverseLookup;86:NetDll_XNetDnsReverseRelease;"
+        + "101:NetDll_XnpLoadConfigParams;102:NetDll_XnpSaveConfigParams;103:NetDll_XnpConfigUPnP;"
+        + "104:NetDll_XnpConfig;105:NetDll_XnpGetConfigStatus;106:NetDll_XnpLoadMachineAccount;"
+        + "107:NetDll_XnpSaveMachineAccount;108:NetDll_XnpCapture;109:NetDll_XnpEthernetInterceptSetCallbacks;"
+        + "110:NetDll_XnpEthernetInterceptXmit;111:NetDll_XnpEthernetInterceptRecv;112:NetDll_XnpLogonGetStatus;"
+        + "113:NetDll_XnpLogonGetQFlags;114:NetDll_XnpLogonSetQFlags;115:NetDll_XnpLogonSetQEvent;"
+        + "116:NetDll_XnpLogonClearQEvent;117:NetDll_XnpLogonGetQVals;118:NetDll_XnpLogonSetQVals;"
+        + "119:NetDll_XnpLogonSetPState;120:NetDll_XnpGetVlanXboxName;121:NetDll_XnpSetVlanXboxName;"
+        + "122:NetDll_XnpGetActiveSocketList;123:NetDll_XnpNoteSystemTime;"
+        + "124:NetDll_XnpRegisterKeyForCallerType;125:NetDll_XnpUnregisterKeyForCallerType;"
+        + "126:NetDll_XnpLogonGetChallenge;127:NetDll_XnpLogonClearChallenge;"
+        + "128:NetDll_XnpLogonSetChallengeResponse;129:NetDll_XnpGetSecAssocList;130:NetDll_XnpGetKeyList;"
+        + "131:NetDll_XnpGetQosLookupList;132:NetDll_XnpPersistTitleState;133:NetDll_XnpReplaceKeyForCallerType;"
+        + "134:NetDll_XnpEthernetInterceptSetExtendedReceiveCallback;135:NetDll_XnpQosHistoryLoad;"
+        + "136:NetDll_XnpQosHistorySaveMeasurements;137:NetDll_XnpQosHistoryGetEntries;"
+        + "138:NetDll_XnpQosHistoryGetAggregateMeasurement;139:NetDll_XnpToolSetCallbacks;"
+        + "140:NetDll_XnpToolIpProxyInject;141:NetDll_XnpUpdateConfigParams;"
+        + "142:NetDll_XnpEthernetInterceptXmitAsIp;143:NetDll_XnpConfigUPnPPortAndExternalAddr;"
+        + "151:NetDll_XmlDownloadStart;152:NetDll_XmlDownloadContinue;153:NetDll_XmlDownloadStop;"
+        + "154:NetDll_XmlDownloadGetParseTime;155:NetDll_XmlDownloadGetReceivedDataSize;"
+        + "198:XnpGetXwppMemoryLogSnapshot;199:XnpGetXwppRuntimeFilter;201:NetDll_XHttpStartup;"
+        + "202:NetDll_XHttpShutdown;203:NetDll_XHttpOpen;204:NetDll_XHttpCloseHandle;205:NetDll_XHttpConnect;"
+        + "206:NetDll_XHttpSetStatusCallback;207:NetDll_XHttpOpenRequest;208:NetDll_XHttpOpenRequestUsingMemory;"
+        + "209:NetDll_XHttpSendRequest;210:NetDll_XHttpReceiveResponse;211:NetDll_XHttpQueryHeaders;"
+        + "212:NetDll_XHttpReadData;213:NetDll_XHttpWriteData;214:NetDll_XHttpQueryOption;"
+        + "215:NetDll_XHttpSetOption;216:NetDll_XHttpDoWork;217:NetDll_XHttpSetCredentials;"
+        + "218:NetDll_XHttpQueryAuthSchemes;219:NetDll_XHttpCrackUrlW;220:NetDll_XHttpCrackUrl;"
+        + "221:NetDll_XHttpCreateUrl;222:NetDll_XHttpCreateUrlW;223:NetDll_XHttpResetPerfCounters;"
+        + "224:NetDll_XHttpGetPerfCounters;251:NetDll_UpnpStartup;252:NetDll_UpnpCleanup;"
+        + "253:NetDll_UpnpSearchCreate;254:NetDll_UpnpSearchGetDevices;255:NetDll_UpnpDescribeCreate;"
+        + "256:NetDll_UpnpDescribeGetResults;257:NetDll_UpnpActionCalculateWorkBufferSize;"
+        + "258:NetDll_UpnpActionCreate;259:NetDll_UpnpActionGetResults;260:NetDll_UpnpEventCreate;"
+        + "261:NetDll_UpnpEventGetCurrentState;262:NetDll_UpnpEventUnsubscribe;263:NetDll_UpnpDoWork;"
+        + "264:NetDll_UpnpCloseHandle;301:XNetLogonGetLoggedOnUsers;302:XNetLogonGetNatType;"
+        + "303:XNetLogonTaskStart;304:XNetLogonTaskClose;305:XNetLogonTaskContinue;306:XNetLogonGetServiceInfo;"
+        + "307:XNetLogonGetUserPrivileges;308:XNetLogonSetConsoleCertificate;309:XNetLogonGetMachineID;"
+        + "310:XNetLogonGetTitleID;311:XNetLogonGetTitleVersion;312:XNetLogonGetServiceNetworkID;"
+        + "313:XNetLogonGetDnsString;314:XNetLogonSetTitleID;315:XNetLogonGetExtendedStatus;"
+        + "316:XNetLogonClearTicketCaches;317:XNetLogonInitOverrideInfo;318:XNetLogonGetLastUPnPStatus;"
+        + "319:XNetLogonGetFlowToken;320:XNetLogonGetTicketOpt;321:XNetLogonSetTicketOpt;322:XNetLogonGetState;"
+        + "400:XamInputGetCapabilities;401:XamInputGetState;402:XamInputSetState;403:XamInputGetKeystroke;"
+        + "404:XamInputEnableAutobind;405:XamInputRawState;406:XamEnableSystemAppInput;"
+        + "407:XamInputGetDeviceStats;408:XamInputGetKeystrokeEx;409:XamInputGetKeystrokeHud;"
+        + "410:XamInputSetLayoutKeyboard;411:XamInputToggleKeyLocks;412:XamInputResetLayoutKeyboard;"
+        + "413:XamInputGetKeystrokeHudEx;414:XamInputSetKeyboardTranslationHud;415:XamSetInactivityTime;"
+        + "416:XamEnableInactivityProcessing;417:XamResetInactivity;418:XamSetInactivityTimeFromConfig;"
+        + "419:XamLoaderGetMediaInfo;420:XamLoaderLaunchTitle;421:XamLoaderLaunchTitleEx;"
+        + "422:XamLoaderSetLaunchData;423:XamLoaderGetLaunchDataSize;424:XamLoaderGetLaunchData;"
+        + "425:XamLoaderTerminateTitle;426:XamLoaderGetDvdTrayState;427:XamLoaderGetGameInfo;"
+        + "428:XamLoaderLaunchTitleOnDvd;429:XamLoaderSetSpindleSpeed;430:XamTaskCreateQueue;"
+        + "431:XamTaskSchedule;432:XamTaskReschedule;433:XamTaskCloseHandle;434:XamTaskCancel;"
+        + "435:XamTaskShouldExit;436:XamTaskWaitOnCompletion;437:XamTaskModify;438:XamTaskGetCurrentTask;"
+        + "439:XamTaskGetAttributes;440:XamExecutingOnBehalfOfTitle;441:XamInputSendStayAliveRequest;"
+        + "442:XamInputGetUserVibrationLevel;443:XamIsSystemTitleId;444:XamLoaderIsTitleTerminatePending;"
+        + "445:XamInputSetTextMessengerIndicator;446:XamLoaderGetPriorTitleId;447:XamIsXbox1TitleId;"
+        + "448:XamInputSetKeyLocks;449:XamInputGetKeyLocks;450:XamTaskGetStatus;451:XamGetRootObj;"
+        + "452:XamDevAuthSetFault;453:XamGetDefaultSystemImage;454:XamGetWCNConfigFile;455:XamSetPowerMode;"
+        + "456:XamExecuteChallenge;457:XamGetDefaultImage;458:XamMuteSound;459:XamGetOnlineSchema;"
+        + "460:XamSetDashContext;461:XamGetDashContext;462:XamIsCurrentTitleDash;463:XamGetCurrentTitleId;"
+        + "464:XamSetCurrentTitleDash;465:XamAllocHeapFreeSpace;466:XamSetDashContextEx;467:XamGetDashContextEx;"
+        + "468:XamSetHudContext;469:XamGetHudContext;470:XCustomGetBannerImage;471:Refresh;472:XCustomSetAction;"
+        + "473:XCustomGetLastActionPress;474:XCustomSetDynamicActions;475:XCustomBroadcastActionEvent;"
+        + "476:XCustomGetLastActionPressEx;477:XCustomRegisterDynamicActions;"
+        + "478:XCustomUnregisterDynamicActions;479:XCustomGetCurrentGamercard;480:XamDbgPrint;"
+        + "481:XamDbgSetOutputLevel;482:XamDbgSetBreakLevel;483:XamLoaderGetMediaInfoEx;"
+        + "484:XamLoaderSetGameInfo;485:XamFormatMessage;486:XamUniSortCmpString;487:XamFormatTimeString;"
+        + "488:XamFormatDateString;489:XamGetLocaleDateFormat;490:XamAlloc;491:XamAllocEx;492:XamFree;"
+        + "493:XamAllocSize;494:XamAllocMountIPTVHeap;495:XamAllocUnmountIPTVHeap;496:XamAllocFreeIPTVHeap;"
+        + "497:XamDeviceRemap;498:XamLoaderGetClearCache;499:XamLoaderSetClearCache;500:XMsgInProcessCall;"
+        + "501:XMsgCompleteIORequest;502:XMsgSystemProcessCall;503:XMsgStartIORequest;504:XMsgCancelIORequest;"
+        + "505:XMsgAcquireAsyncMessageFromOverlapped;506:XMsgReleaseAsyncMessageToOverlapped;"
+        + "507:XamGetOverlappedResult;508:XMsgStartIORequestEx;509:XamAppAllocateInterappWorkspace;"
+        + "510:XamAppGetInterappWorkspace;511:XamAppFreeInterappWorkspace;512:XamFeatureEnabled;"
+        + "513:XamFeatureEnforceImageBudget;514:XamFeatureSetMask;515:XamFeatureEnableDisable;"
+        + "516:XuiControlSetItemAssociation;517:XamGetTitleGlobalStorageValue;518:XamSetTitleGlobalStorageValue;"
+        + "519:XamUserValidateAvatarManifest;520:XamUserGetDeviceContext;521:XamUserLookupDevice;"
+        + "522:XamUserGetXUID;523:XamUserLogon;524:XamUserGetGamerTag;525:XamUserGetUserIndexMask;"
+        + "526:XamUserGetName;527:XamLookupCommonStringByIndex;528:XamUserGetSigninState;"
+        + "529:XamUserGetIndexFromXUID;530:XamUserCheckPrivilege;531:XamUserAreUsersFriends;"
+        + "532:XamSetUserPresetPresenceState;533:XamGetUserPresetPresenceState;534:XamUserGetUserFlagsFromXUID;"
+        + "535:XamUserGetMembershipTierFromXUID;536:XamUserGetOnlineCountryFromXUID;"
+        + "537:XamUserReadProfileSettings;538:XamUserWriteProfileSettings;539:XamUserGetMembershipTier;"
+        + "540:XamUserGetUserFlags;541:XamUserGetRequestedUserIndexMask;542:XamUserIsGuest;"
+        + "543:XamUserProfileSync;544:XamUserFlushLogonQueue;545:XamUserIsOnlineEnabled;"
+        + "546:XamUserGetCachedUserFlags;547:XamAreMixedAccountsSignedIn;548:XamUserLogonEx;"
+        + "549:XamSetUserShowMessengerFriends;550:XamGetUserShowMessengerFriends;551:XamUserGetSigninInfo;"
+        + "552:XamUserIsPartial;553:XamUserGetOnlineLanguageFromXUID;554:XamUserReadProfileSettingsEx;"
+        + "555:XamSystemUpdaterLogon;556:XamUserGetUsersMissingAvatars;557:XamIsChildAccountSignedIn;"
+        + "558:XamUserPrefetchProfileSettings;559:XamUserInvalidateProfileSetting;560:XamProfileCreate;"
+        + "561:XamProfileCreateEnumerator;562:XamProfileEnumerate;563:XamProfileDelete;"
+        + "564:XamProfileGetCreationStatus;565:XamProfileFindAccount;566:XamProfileRenameAccount;"
+        + "567:XamProfileOpen;568:XamProfileClose;569:XamProfileSaveAccountInfo;570:XamProfileLoadAccountInfo;"
+        + "571:XamProfileRecoverTitle;572:XamProfileSaveWindowsLiveCredentials;"
+        + "573:XamProfileLoadWindowsLiveCredentials;574:XamProfileIsSaveWindowsLiveCredsEnabled;"
+        + "575:XamProfileSetSaveWindowsLiveCredsEnabled;576:XamSetProfileReadTestHook;577:XamProfileGetLastSync;"
+        + "578:XamAccountRecoveryRecoverTitle;579:XamProfileControlPec;580:XamAppLoad;581:XamAppUnloadSelf;"
+        + "582:XamAppUnloadStack;583:XamSendMessageToLoadedApps;584:XamAppRequestLoad;585:XamAppUnrequestLoad;"
+        + "586:XamNavigate;587:XamRegisterSysApp;588:XamUnregisterSysApp;589:XamAppReinitialize;"
+        + "590:XamCreateEnumeratorHandle;591:XamGetPrivateEnumStructureFromHandle;592:XamEnumerate;"
+        + "593:XamLoadSysApp;594:XamUnloadSysApp;595:XamReloadSysApp;596:XamAppLoadPass2SysApps;"
+        + "597:XamProfileGetLiveLegalLocale;598:XamUserIsParentalControlled;"
+        + "599:XamContentLaunchImageFromFileInternal;600:XamContentCreate;601:XamContentCreateEx;"
+        + "602:XamContentClose;603:XamContentDelete;604:XamContentCreateEnumerator;"
+        + "605:XamContentCreateDeviceEnumerator;606:XamContentGetDeviceData;607:XamContentGetDeviceName;"
+        + "608:XamContentSetThumbnail;609:XamContentGetThumbnail;610:XamContentGetCreator;"
+        + "611:XamContentLaunchImage;612:XamContentGetAttributes;613:XamContentGetDeviceState;"
+        + "614:XamContentGetLicenseMask;615:XamContentFlush;616:XamContentResolve;617:XamContentOpenFile;"
+        + "618:XamContentInstall;619:XamContentLockUnlockPackageHeaders;620:XamContentCopyInternal;"
+        + "621:XamContentMoveInternal;622:XamContentGetMetaDataInternal;623:XamContentCreateEnumeratorInternal;"
+        + "624:XamContentDeleteInternal;625:XamContentCreateInternal;626:XamContentSetThumbnailInternal;"
+        + "627:XamContentLaunchImageInternal;628:XamContentWritePackageHeader;"
+        + "629:XamContentDismountAndClosePackage;630:XamContentResolveInternal;"
+        + "631:XamContentGetAttributesInternal;632:XamContentOpenFileInternal;"
+        + "633:XamContentAggregateCreateEnumerator;634:XamContentCreateAndMountPackage;"
+        + "635:XamContentOpenPackageFile;636:XamContentMountPackage;637:XamContentFlushPackage;"
+        + "638:XamContentClosePackageFile;639:XamContentDuplicateFileHandle;640:XamGetExecutionId;"
+        + "641:XamGetGameRatings;642:XamGetSystemVersion;643:XamContentGetLocalizedString;"
+        + "644:XamContentGetDefaultDevice;645:XamContentInstallInternal;646:XamContentSetMediaMetaDataInternal;"
+        + "647:XamContentGetDeviceSerialNumber;648:XamContentGetMountedPackageByRootName;"
+        + "649:XamContentRegisterChangeCallback;650:XamNotifyCreateListener;651:XNotifyGetNext;"
+        + "652:XNotifyPositionUI;653:XNotifyDelayUI;654:XNotifyBroadcast;655:XNotifyRegisterArea;"
+        + "656:XNotifyQueueUI;657:XamNotifyCreateListenerInternal;658:XNotifyUISetOptions;"
+        + "659:XNotifyUIGetOptions;660:XamContentLaunchImageInternalEx;661:XamShutdown;"
+        + "662:XamAllocDevkitHeapAvailable;663:XamNotifyCreateListenerRangeInternal;664:XNotifyQueueUIEx;"
+        + "665:XamAppRequestLoadEx;666:XuiPNGTextureLoader;667:XuiRenderGetXuiDevice;668:XuiDefault_False;"
+        + "669:XamUserGetReportingInfo;670:XamUpdateStart;671:XamUpdateGetProgress;"
+        + "672:XamUpdateGetExtenderInstance;673:XamUpdateFinish;674:XamUpdateAttachExtenderInstance;"
+        + "675:XamUpdateAllocateExtenderBuffer;676:XamRestartTitleLoadAfterUpdate;"
+        + "677:XamUIThreadDisableFontPatching;678:XamUpdateGetBaseSystemVersion;"
+        + "679:XamUpdateGetCurrentSystemVersion;680:XamUIThreadEnableFontPatching;"
+        + "681:XamTerminateTitleForUpdate;682:XamSystemUpdateInstallLocal;683:XamUpdateChainPass3FromPass2;"
+        + "685:XamInputGetCapabilitiesEx;686:XamUserIsUnsafeProgrammingAllowed;687:XamDevAuthSetFaultEx;"
+        + "688:XamUpdateGetData;689:XamCacheIntegrityCheck;690:XamCacheStoreFile;691:XamCacheFetchFile;"
+        + "692:XamCacheOpenFile;693:XamCacheCloseFile;694:XamGetCachedTitleName;695:XamCacheReset;"
+        + "696:XamGetCachedGamerTag;697:XamGetCachedGamerTagW;698:XamCacheDeleteFile;699:XamCacheRenameFile;"
+        + "700:XamShowSigninUI;701:XamShowSigninUIEx;702:XamShowSigninUIp;703:XamShowFriendsUI;"
+        + "704:XamShowMessagesUI;705:XamShowKeyboardUI;706:XamShowQuickChatUI;707:XamShowVoiceMailUI;"
+        + "708:XamShowGamerCardUI;709:XamShowAchievementsUI;710:XamShowPlayerReviewUI;711:XamShowMarketplaceUI;"
+        + "712:XamShowPlayersUI;713:XamShowUpdaterUI;714:XamShowMessageBoxUI;715:XamShowDeviceSelectorUI;"
+        + "716:XamShowMessageComposeUI;717:XamShowGameInviteUI;718:XamShowFriendRequestUI;"
+        + "719:XamShowCreateProfileUI;720:XamShowGamesUI;721:XamShowLiveSignupUI;722:XamShowFriendsUIp;"
+        + "723:XamShowComplaintUI;724:XamShowReputationUI;725:XamShowGamerCardUIForXUID;"
+        + "726:XamShowForcedNameChangeUI;727:XamShowLiveUpsellUI;728:XamShowPasscodeVerifyUI;"
+        + "729:XamShowDirtyDiscErrorUI;730:XamShowSignupCreditCardUI;731:XamShowPrivateChatInviteUI;"
+        + "732:XamShowMessageBoxUIEx;733:XamShowRecentMessageUI;734:XamShowRecentMessageUIEx;"
+        + "735:XamShowMessagesUIEx;736:XamShowAchievementDetailsUI;737:XamShowPersonalizationUI;"
+        + "738:XamShowChangeGamerTileUI;739:XamShowVoiceSettingsUI;740:XamShowVideoChatInviteUI;"
+        + "741:XamShowCustomMessageComposeUI;742:XamShowCustomPlayerListUI;"
+        + "743:XamShowMarketplaceDownloadItemsUI;744:XamShowMarketplaceUIEx;745:XamShowMessageBox;"
+        + "746:XamIsSysUiInvokedByXenonButton;747:XamIsSysUiInvokedByTitle;748:XamIsUIActive;"
+        + "749:XamSysUiDisableAutoClose;750:XamUserCreateAchievementEnumerator;751:XamReadTile;"
+        + "752:XamWriteGamerTile;753:XamWriteTile;754:XamReadImage;755:XamUserCreateTitlesPlayedEnumerator;"
+        + "756:XamDecompressPNGToTexture;757:XamReadTileToTexture;758:XamReadString;"
+        + "759:XamUserCreateStatsEnumerator;760:XamPrepareGamerTiles;761:XamClearTitle;762:XamReadStrings;"
+        + "763:XamWriteGamerTileEx;764:XamReadTileEx;765:XamReadTileToTextureEx;766:XamShowMessengerUI;"
+        + "767:XamShowKeyboardUIMessenger;768:XamShowLiveUpsellUIEx;769:XamShowJoinSessionInProgressUI;"
+        + "770:XamShowGraduateUserUI;771:XamShowGamerCardUIForXUIDp;772:XamShowGuideUI;773:XamShowPartyUI;"
+        + "774:XamShowPartyInviteUI;775:XamUserAddRecentPlayer;776:XamUserUpdateRecentPlayer;"
+        + "777:XamUserCreatePlayerEnumerator;778:XamParseGamerTileKey;779:XamShowCommunitySessionsUI;"
+        + "780:XamVoiceCreate;781:XamVoiceHeadsetPresent;782:XamVoiceSubmitPacket;783:XamVoiceClose;"
+        + "784:XamVoiceGetBatteryStatus;785:Refresh_;786:Refresh_0;787:XamShowJoinSessionByIdInProgressUI;"
+        + "788:XamShowPartyJoinInProgressUI;789:XamBuildSharedSystemResourceLocator;790:XamSessionCreateHandle;"
+        + "791:XamSessionRefObjByHandle;792:XamVoiceGetMicArrayStatus;793:XamVoiceSetAudioCaptureRoutine;"
+        + "794:XamVoiceGetDirectionalData;795:XamBuildResourceLocator;796:XamBuildLegacySystemResourceLocator;"
+        + "797:XamBuildGamercardResourceLocator;798:XamBuildDynamicResourceLocator;"
+        + "799:XamBuildXamResourceLocator;800:XuiAnimRun;801:XuiApplyLocale;802:XuiBubbleMessage;"
+        + "803:XuiControlIsBackButton;804:XuiControlIsNavButton;805:XuiCreateObject;806:XuiDestroyObject;"
+        + "807:XuiDynamicCast;808:XuiElementAddChild;809:XuiElementFindNamedFrame;810:XuiElementGetChildById;"
+        + "811:XuiElementGetFirstChild;812:XuiElementGetFocus;813:XuiElementGetFocusUser;814:XuiElementGetId;"
+        + "815:XuiElementGetLastChild;816:XuiElementGetNext;817:XuiElementGetParent;818:XuiElementGetUserFocus;"
+        + "819:XuiElementInitFocus;820:XuiElementInitUserFocus;821:XuiElementPlayTimeline;"
+        + "822:XuiElementSetBounds;823:XuiElementSetFocus;824:XuiElementSetUserFocus;825:XuiElementTreeGetFocus;"
+        + "826:XuiFindClass;827:XuiFreeStringTable;828:XuiGetBaseObject;829:XuiGetClass;830:XuiGetObjectClass;"
+        + "831:XuiGetOuter;832:XuiInit;833:XuiLoadFromBinary;834:XuiLoadStringTableFromFile;"
+        + "835:XuiVisualGetBasePath;836:XuiLookupStringTable;837:XuiNavButtonGetPressPath;"
+        + "838:XuiObjectFromHandle;839:XuiObjectGetProperty;840:XuiObjectGetPropertyId;841:XuiProcessInput;"
+        + "842:XuiRegisterClass;843:XuiRenderBegin;844:XuiRenderCreateDC;845:XuiRenderDCDeviceChanged;"
+        + "846:XuiRenderDestroyDC;847:XuiRenderEnd;848:XuiRenderGetBackBufferSize;849:XuiRenderInit;"
+        + "850:XuiRenderInitShared;851:XuiRenderPresent;852:XuiRenderSetViewTransform;853:XuiRenderUninit;"
+        + "854:XamShowNuiGuideUI;855:XuiSceneCreate;856:XuiSceneNavigateBack;857:XuiSceneNavigateFirst;"
+        + "858:XuiSceneNavigateForward;859:XuiScenePlayBackFromTransition;860:XuiScenePlayBackToTransition;"
+        + "861:XuiScenePlayFromTransition;862:XuiScenePlayToTransition;863:XuiSendMessage;864:XuiSetLocale;"
+        + "865:XuiUninit;866:XuiUnregisterClass;867:XuiTextElementSetText;868:XuiSetTimer;869:XuiTimersRun;"
+        + "870:XuiTextElementGetText;871:XuiVisualSetBasePath;872:XuiHandleIsValid;873:XuiAlloc;874:XuiFree;"
+        + "875:XuiDefault_True;876:XuiDefault_EmptyString;877:XuiDefault_IntegerZero;878:XuiCopyString;"
+        + "879:XuiRealloc;880:XuiControlPlayOptionalVisual;881:XuiKillTimer;882:XuiElementEnableInput;"
+        + "883:XuiElementInputEnabled;884:XuiIsInstanceOf;885:XuiResourceComposeLocator;"
+        + "886:XuiResourceLocatorIsAbsolute;887:XuiBroadcastMessage;"
+        + "888:XuiElementDisallowRecursiveTimelineControl;889:XUIElementPropVal_Construct;"
+        + "890:XUIElementPropVal_Destruct;891:XUIElementPropVal_SetString;892:XuiObjectSetProperty;"
+        + "893:XuiElementGetOpacity;894:XuiElementSetOpacity;895:XuiEditSetTextLimit;896:XuiEditGetTextLimit;"
+        + "897:XuiSliderSetValue;898:XuiSliderGetValue;899:XuiSliderSetRange;900:XuiElementUnlink;"
+        + "901:XuiElementInsertChild;902:XuiSceneNavigateBackToFirst;903:XuiProgressBarSetRange;"
+        + "904:XuiProgressBarSetValue;905:XuiProgressBarGetValue;906:XuiControlAttachVisual;"
+        + "907:XuiCreateTextureBrush;908:XuiDestroyBrush;909:XUIElementPropVal_SetColorFromUint;"
+        + "910:XuiFigureSetFill;911:XuiSliderGetRange;912:XuiFigureSetTexture;913:XuiControlGetItemAssociation;"
+        + "914:XuiResourceLoadAll;915:XuiImageElementSetImagePath;916:XuiImageElementGetImagePath;"
+        + "917:XuiControlGetVisual;918:XuiControlGetNavigation;919:XuiLookupStringTableByIndex;"
+        + "920:XUIElementPropVal_SetBool;921:XuiElementHasFocus;922:XUIElementPropVal_SetUint;"
+        + "923:XUIElementPropVal_Clear;924:XuiEditSetTextFormatInfo;925:XuiCreateSolidBrush;"
+        + "926:XuiSceneInterruptTransitions;927:XuiResourceOpen;928:XuiResourceRead;929:XuiResourceClose;"
+        + "930:XuiVisualCreateInstance;931:XuiElementGetTimeline;932:GetCodecVersion;933:XuiElementIsDescendant;"
+        + "934:XuiSetMessageFilter;935:XuiAttachTextureBrush;936:XuiElementBeginRender;937:XuiElementEndRender;"
+        + "938:XuiDrawShape;939:XuiSelectBrushEx;940:XuiFigureGetShape;941:XuiFillRect;"
+        + "942:XuiVec2TransformCoord;943:XuiMatrixMultiply;944:XuiElementGetXForm;945:XuiElementSetPosition;"
+        + "946:XuiSelectBrush;947:XuiElementRenderChildren;948:XuiFreeUnusedTextures;"
+        + "949:XuiListEnableItemOverride;950:XuiListGetDefaultItemSize;951:XuiResourceSeek;"
+        + "952:XuiElementDiscardResources;953:XuiTabSceneGoto;954:XuiTabSceneGetCurrentTab;955:XamShowWhatsOnUI;"
+        + "956:XamShowEditProfileUI;957:XamShowStorePickerUI;958:XamShowTermsOfUseUI;959:XamShowJoinPartyUI;"
+        + "960:XamShowWordRegisterUI;961:XamOverrideHudOpenType;962:XamShowAchievementsUIEx;"
+        + "963:XamUserGetUserTenure;964:XamUserGetSubscriptionType;965:XamShowGameVoiceChannelUI;"
+        + "966:XamShowAvatarAwardsUI;967:XamShowAvatarAwardGamesUI;968:XamShowVideoRichPresenceUI;"
+        + "969:XamHudGetUserIndex;970:XGetAudioFlags;971:XGetAVPack;972:XGetGameRegion;973:XGetLanguage;"
+        + "974:XapipGetLocale;975:XGetVideoFlags;976:XGetVideoStandard;977:XGetVideoMode;978:XamGetLanguage;"
+        + "979:XUITimeline_Run;980:XamSetAutomation;981:XAutomationpBindController;"
+        + "982:XAutomationpUnbindController;983:XAutomationpInputXenonButton;984:XAutomationpInputPress;"
+        + "985:XAutomationpInputSetState;986:XamEnableOverdraw;987:g_XuiAutomation;988:XamVoiceGetMicArrayAudio;"
+        + "989:XampSystemInput;990:XamInputControl;991:XuiElementGetPosition;992:XamIsMessageBoxActive;"
+        + "993:XamIsBackgroundSceneInTransition;994:XuiElementTreeHasFocus;995:XuiFigureClose;"
+        + "996:GamerCardStartup;997:GamerCardCleanup;998:GamerCardRegisterControls;"
+        + "999:GamerCardUnregisterControls;1000:RtlFindFirstFile;1001:RtlFindNextFile;1002:RtlGetModuleFileName;"
+        + "1003:RtlOutputDebugString;1004:RtlRemoveDirectory;1005:RtlSleep;1006:RtlGetLastError;"
+        + "1007:RtlSetLastError;1008:RtlSetLastNTError;1009:RtlDebugPrint;1010:RtlDebugError;1011:XDebugWarning;"
+        + "1012:RtlDebugTrace;1013:RtlDebugEntry;1014:RtlDebugExit;1015:RtlGetAttributesOnHeapAlloc;"
+        + "1016:RtlSetAttributesOnHeapAlloc;1017:XuiFigureSetShape;1018:RtlCreateHeap;1019:RtlDestroyHeap;"
+        + "1020:RtlAllocateHeap;1021:RtlAllocateHeapSlowly;1022:RtlReAllocateHeap;1023:RtlFreeHeap;"
+        + "1024:RtlFreeHeapSlowly;1025:RtlSizeHeap;1026:RtlZeroHeap;1027:RtlDebugWalkHeap;1028:RtlWalkHeap;"
+        + "1029:RtlLockHeap;1030:RtlUnlockHeap;1031:RtlValidateHeap;1032:RtlDebugCompactHeap;"
+        + "1033:RtlCompactHeap;1034:XamAppSetTestOption;1035:XamAppReportError;1036:XamIsNuiUIActive;"
+        + "1037:XamVerifyPasscode;1038:OutputDebugStringA;1039:DebugBreak;1040:GetCurrentThreadId;"
+        + "1041:XDebugError;1042:XDebugWarning_;1043:RtlDebugSetLevel;1044:CloseHandle;1045:GetTickCount;"
+        + "1046:GetLastError;1047:SetFilePointer;1048:SetFilePointerEx;1049:SetLastError;"
+        + "1050:MultiByteToWideChar;1051:WideCharToMultiByte;1052:ReadFile;1053:FlushFileBuffers;1054:WriteFile;"
+        + "1055:OutputDebugStringW;1056:SetEvent;1057:XapiFormatTimeOut;1058:CreateMutexA;1059:OpenMutexA;"
+        + "1060:ReleaseMutex;1061:WaitForSingleObject;1062:WaitForSingleObjectEx;1063:GetFileSize;"
+        + "1064:GetFileSizeEx;1065:XapiDirectoryInformationToFindData;1066:XapiFormatObjectAttributes;"
+        + "1067:ResetEvent;1068:wsprintfA;1069:wsprintfW;1070:GetOverlappedResult;1071:QueryPerformanceCounter;"
+        + "1072:QueryPerformanceFrequency;1073:LocalAlloc;1074:LocalFree;1075:RaiseException;1076:RtlUniform;"
+        + "1077:RtlRandom;1078:Sleep;1079:SleepEx;1080:XMemSet;1081:XRegisterThreadNotifyRoutine;"
+        + "1082:XGetOverlappedExtendedError;1083:XGetOverlappedResult;1084:CreateThread;1085:ResumeThread;"
+        + "1086:ExitThread;1087:GetTimeZoneInformation;1088:GetSystemTimeAsFileTime;1089:SystemTimeToFileTime;"
+        + "1090:FileTimeToSystemTime;1091:GetSystemTime;1092:GetLocalTime;1093:CreateDirectoryA;"
+        + "1094:CreateEventA;1095:CreateFileA;1096:DeleteFileA;1097:FindFirstFileA;1098:FindNextFileA;"
+        + "1099:GetFileAttributesA;1100:XamLoaderGetCurrentTitleD3DVersion;1101:GetFileAttributesExA;"
+        + "1102:GetModuleHandleA;1103:GetDiskFreeSpaceExA;1104:CopyFileA;1105:SetEndOfFile;"
+        + "1106:XamFamilyAddParentalExemptionToList;1107:XamFamilyIsParentalValidationRequired;"
+        + "1108:PIXBeginCapture;1109:PIXEndCapture;1110:PIXAddCounter;1111:PIXGetGPUSlot;1112:SetWaitableTimer;"
+        + "1113:CancelWaitableTimer;1114:CreateWaitableTimerA;1115:DuplicateHandle;1116:XapipCreateThread;"
+        + "1117:lstrcpyA;1118:lstrcpyW;1119:lstrcpynA;1120:lstrcpynW;1121:lstrcatA;1122:lstrcatW;1123:lstrlenA;"
+        + "1124:lstrlenW;1125:IsBadReadPtr;1126:IsBadWritePtr;1127:FileTimeToLocalFileTime;1128:XMemCpy;"
+        + "1129:XMemCpyStreaming;1130:XamHudSetUserIndex;1131:XamShowNuiTroubleshooterUI;"
+        + "1132:XamTestShowNuiTroubleshooterUI;1133:XamShowPasscodeVerifyUIEx;1134:XamShowNuiAchievementsUI;"
+        + "1135:XamShowNuiCommunitySessionsUI;1136:XamShowNuiDeviceSelectorUI;1137:XamShowNuiDirtyDiscErrorUI;"
+        + "1138:XamShowNuiFriendsUI;1139:XamShowNuiGameInviteUI;1140:XamShowNuiGamerCardUIForXUID;"
+        + "1141:XamShowNuiMarketplaceDownloadItemsUI;1142:XamShowNuiMarketplaceUI;1143:XamShowNuiMessageBoxUI;"
+        + "1144:XamShowNuiPartyUI;1145:XamShowNuiFriendRequestUI;1146:XamShowNuiSigninUI;"
+        + "1147:XamShowNuiControllerRequiredUI;1148:XamShowNuiGamesUI;1149:XamShowNuiHardwareRequiredUI;"
+        + "1150:XamCacheStoreFileByString;1151:XamCacheFetchFileByString;1152:XamCacheDeleteFileByString;"
+        + "1153:XamGetCachedTitleNameEx;1154:XamXlfsInitializeUploadQueue;1155:XamXlfsUninitializeUploadQueue;"
+        + "1156:XamXlfsMountUploadQueueInstance;1157:XamXlfsUnmountUploadQueueInstance;"
+        + "1158:XamVoiceRecordUserPrivileges;1159:XamXlfsInitializeUploadQueueWithTestHooks;"
+        + "1160:XamXlfsNotifyContentDeletion;1161:XMemAlloc;1162:XMemFree;1163:XMemSize;"
+        + "1164:XamVoiceSetMicArrayIdleUsers;1165:XamVoiceMuteMicArray;1166:XamVoiceGetMicArrayUnderrunStatus;"
+        + "1167:XuiSceneEnableTransitionDependency;1168:XamVoiceGetMicArrayAudioEx;1169:XamVoiceDisableMicArray;"
+        + "1170:XamUserGetDeviceId;1171:XamUpdateEtxLogUpdateTaskStart;1172:XamUpdateEtxLogUpdateTaskSuccess;"
+        + "1173:XamUpdateEtxLogUpdateTaskFailure;1174:XamEtxFlushLogs;1175:XamVoiceIsActiveProcess;"
+        + "1176:XamInactivityGetInactivityInterruptTime;1177:XamInactivitySetInactivityInterruptTime;"
+        + "1178:XamInactivityGetLastActivityTime;1179:XamInactivitySetDetectionTaskPeriod;"
+        + "1180:XamInactivityEnablePowerDown;1181:XamUpdateGetChainMarker;1182:XGetVideoCapabilities;"
+        + "1183:XMsgProcessRequest;1184:XGetDisplaySize;1185:XamInputNonControllerGetRaw;"
+        + "1186:XamInputNonControllerSetRaw;1187:XamVoiceSetMicArrayBeamAngle;1188:XamUserGetAge;"
+        + "1189:XamUserGetAgeGroup;1190:XamVoiceGetMicArrayFilenameDesc;1191:XamLoaderGetState;"
+        + "1192:XamTaskQueryProperty;1193:XamGetLocale;1194:XamQueryTimeZoneInformation;"
+        + "1195:XamSetTimeZoneInformation;1196:XamLaunchURI;1199:XamShowNuiMessagesUI;1200:XMPRegisterCodec;"
+        + "1201:XamNavigateBack;1202:XamPushBackURI;1203:XamUserOverrideDeviceBindings;"
+        + "1204:XamUserOverrideBindingCallbacks;1205:XamUserOverrideUserInfo;"
+        + "1206:XamUserContentRestrictionGetFlags;1207:XamUserContentRestrictionGetRating;"
+        + "1208:XamUserContentRestrictionCheckAccess;1209:XamShowFitnessBodyProfileUI;"
+        + "1210:XamFitnessAddBodyProfileRecord;1211:XamFamilyGetMembers;1212:XampXAuthStartup;"
+        + "1213:XampXAuthShutdown;1214:XamGetToken;1215:XamFreeToken;1216:XamGetAppliesTo;"
+        + "1217:XamFitnessClearBodyProfileRecords;1218:XamFitnessGetCurrentBodyProfileRecord;"
+        + "1219:XamFitnessGetAllBodyProfileRecords;1220:XamFitnessGetAllTitleSummaries;"
+        + "1221:XamFitnessGetOverallSummary;1222:XamFitnessAddFitnessEvent;1223:XamLrcGetInput;"
+        + "1224:XamLrcGetInputWithSeek;1225:XamLrcSetMediaState;1226:XamPixSetDirtyCounters;"
+        + "1227:XamFitnessCreateFitnessEventEnumerator;1228:XamFitnessInitialize;1229:XamRequestToken;"
+        + "1230:XamResolveURI;1231:XamContentGetOnlineCreator;1232:XamShowBrandedKeyboardUI;"
+        + "1233:XamBackgroundDownloadNetworkStorageEnable;1234:XamBackgroundDownloadNetworkStorageIsEnabled;"
+        + "1235:XamShowNuiJoinSessionInProgressUI;1236:XamBase64Decode;1237:XamCertDecode;"
+        + "1238:XamCertDecodeRsaPublicKey;1239:XamCertValidateStruct;1240:XamFitnessConvertByteMetToFloatMet;"
+        + "1241:XamXgiBlobTrackerSetMockInfo;1242:XamFitnessMsgTimeToSystemTime;"
+        + "1243:XamFitnessSystemTimeToMsgTime;1244:XamShowFitnessWarnAboutPrivacyUI;"
+        + "1245:XamShowFitnessWarnAboutTimeUI;1246:XamFitnessUnInitialize;"
+        + "1247:XamBackgroundDownloadNetworkStorageOnContentChange;"
+        + "1248:XamLiveBaseConfigureInMemoryMockResponse;1249:InjectConnectionServerNotification;"
+        + "1250:XamFitnessConvertFloatMetToByteMet;1251:XamGetGamerTileKeyFromGamertag;"
+        + "1252:XamBackgroundDownloadNetworkStorageRegisterChangeCallback;"
+        + "1253:XamFindOrCreateInternalPassportAccount;1254:XOnlinepFriendsRequest;"
+        + "1255:XOnlinepFriendsAcceptRequest;1256:XOnlinepFriendsRejectRequest;1257:XOnlinepFriendsRemove;"
+        + "1258:XFriendsCreateEnumerator;1259:XamBackgroundDownloadNetworkStorageIsRunning;"
+        + "1260:XamCertGetSerialNumber;1261:XamShowOptionsUI;1262:XampXAuthGetTitleBuffer;"
+        + "1263:XamGetSTSTokenCache;1264:XamUserGetOnlineXUIDFromOfflineXUID;1265:XamIsUserUsingMetricSystem;"
+        + "1266:XamShowNuiVideoRichPresenceUI;1267:XamAppAllocateInterappWorkspaceEx;1268:XampKioskSetTestMock;"
+        + "1269:XamNetworkStatusGetInformation;1270:XamNetworkStatusAddAddress;1271:XamUserReadUserPreference;"
+        + "1272:XamUserWriteUserPreference;1273:XamShowFitnessClearUI;1274:XamFitnessClearAll;"
+        + "1275:XamFitnessGetPrivacySettings;1276:XamWaitForNSAL;1277:XamMarkInternalAccountTrustedOnConsole;"
+        + "1278:XamBackgroundDownloadNetworkStorageGetProgress;1279:XamCopyFile;1280:XamMoveFile;"
+        + "1281:XamDeleteFile;1282:XamUserOverrideGlobalState;1283:XamGetAdaptersCollection;"
+        + "1284:XampKioskIsSimulationMode;1285:XamIsUIThread;1286:XamInputSendXenonButtonPress;"
+        + "1287:XamDebugGetURISchemeCount;1288:XamDebugGetURISchemeInfo;1289:XamGetOnlineCountryFromLocale;"
+        + "1290:XTestOnlineIsConnectedToLive;1291:XamGetConsoleFriendlyName;1292:XamSetConsoleFriendlyName;"
+        + "1293:XamGetCountry;1294:XamPackageManagerGetFilePathW;1295:XamGetCurrentDemand;"
+        + "1296:XamCompleteDemand;1297:XamDemand;1298:XamFormatSystemDateString;1299:XamDebugGetBackURI;"
+        + "1300:XamIsCurrentTitleIptv;1301:XamIsIptvEnabled;1302:XamIsDvrRecording;1303:XamIptvUninstall;"
+        + "1304:XamGetDvrStorage;1305:XamSetDvrStorage;1306:XamIptvGetServiceName;"
+        + "1307:XamNuiHudGetEngagedEnrollmentIndex;1308:XamProfileSetCachedWindowsLiveEmail;"
+        + "1309:XamProfileGetCachedWindowsLiveEmail;1310:XamUserResetSubscriptionType;1311:XamLrcSetTitlePort;"
+        + "1312:XamLrcVerifyClientId;1313:XamLrcEncryptDecryptTitleMessage;1314:XamFitnessGetSyncStatus;"
+        + "1315:XamFitnessInitializeForOneUser;1316:XamFitnessGetSuggestedPrivacySettings;"
+        + "1317:XampFitnessLetFireAndForgetsCatchUpInternal;1318:XamInputGetFailedConnectionOrBind;"
+        + "1319:XuiSceneIsInTransition;1320:XamIsOnPrivateNetwork;1321:XamInputSetMinMaxAuthDelay;"
+        + "1322:XamInputNonControllerGetRawEx;1323:XamInputNonControllerSetRawEx;"
+        + "1324:XamMarketplaceAcquireFreeContent;1325:XamGetClosedCaptioningState;"
+        + "1326:XamGetClosedCaptioningSettings;1327:XamSetClosedCaptioningState;1328:XamLoaderGetLogonTitle;"
+        + "1329:XamBeginDemand;1330:XamGetErrorStringFromWebService;1331:XamGetModernPresenceWorkspaceSize;"
+        + "1332:XamGetModernPresence;1333:XamGetSingleModernPresence;1334:XamGetModernPresenceImageUrl;"
+        + "1335:XGetSSLCertBypassEnabled;1336:XamIsNetworkCaptivePortal;1337:XamShowAndWaitForMessageBoxEx;"
+        + "1339:XamGetCurrencyFormat;1340:XamFormatCurrency;1341:XamReportTLSConnect;"
+        + "1342:XamGetXSTSTokenExpiryPeriodMS;1343:XamGetUserBalance;1344:XamIsGuideDisabled;"
+        + "1345:XampCallXAccountTransitionStoredValuePointsToCurrency;"
+        + "1346:XampSetMockCallXAccountTransitionStoredValuePointsToCurrency;1347:XamShowCsvTransitionUI;"
+        + "1348:XamAskUserForCSVDrainagePermission;1349:XamIsCSVDrainageSupported;1388:XamGetTLSConfig;"
+        + "1399:XamGetServiceEndpoint;1400:XamReminderGetItems;1401:XamReminderClearItems;"
+        + "1402:XamReminderItemAdd;1403:XamReminderItemRemove;1404:XamReminderGetNextItem;"
+        + "1405:XamReminderGetModifiedTime;1406:XamReminderClearCache;1407:XamLrcKeyboardGetInput;"
+        + "1408:XamLrcKeyboardGetRequiredBufferSize;1409:XamLrcKeyboardRegister;1410:XamLrcKeyboardUnregister;"
+        + "1411:XamLrcKeyboardUpdateText;1412:XamValidateCountry;1413:XamGetOnlineCountryString;"
+        + "1414:XamGetCountryString;1415:XamGetLanguageString;1416:XamGetLanguageLocaleString;"
+        + "1417:XamGetOnlineLanguageAndCountryString;1418:XamGetLanguageLocaleFallbackString;"
+        + "1419:XamGetOnlineLanguageAndCountry;1420:XamGetLanguageTypeface;1421:XamGetLanguageTypefacePatch;"
+        + "1422:XamGetLocaleString;1423:XamGetLocaleFromOnlineCountry;1424:XamOfflineTimerSetData;"
+        + "1425:XamOfflineTimerResume;1426:XamOfflineTimerSuspend;1427:XamOfflineTimerIsRunning;"
+        + "1428:XamOfflineTimerIsEnabled;1429:XamOfflineTimerGetTimeRemaining;"
+        + "1430:XamOfflineTimerGetContractData;1431:XamOfflineTimerInitialize;1432:XamOfflineTimerGetData;"
+        + "1433:XamPlayToRegister;1434:XamPlayToReportPlaybackState;1435:XamPlayToUnregister;1436:XamShowTFAUI;"
+        + "1437:OnReconnect;1438:XamGetOnlineCountryFeatures;1439:XamLogLocalizationEtx;"
+        + "1440:XampXAuthIsLocalSocketAllowed;1441:XamPlayToGetRequest;1442:XamPlayToCancelGetRequest;"
+        + "1443:XamPlayToCompleteRequest;1444:XamFitnessGetTitleSummaries;1445:XamFitnessGetTitleSummary;"
+        + "1446:XamOfflineTimerShutdown;1447:XamFitnessContainsFitnessData;"
+        + "1448:XamGetLanguageFromOnlineLanguage;1449:XamGetOnlineLanguageString;"
+        + "1450:XamGetCountryFromOnlineCountry;1495:XamGetLocaleEx;1496:XamOfflineTimerForceQuery;"
+        + "1497:XamShowCreateProfileUIEx;1498:XTLGetLanguageV2;1499:XTLGetLocaleV1;1500:XamAvatarInitialize;"
+        + "1501:XamAvatarShutdown;1502:XamAvatarGetManifestLocalUser;1503:XamAvatarGetManifestsByXuid;"
+        + "1504:XamAvatarGetAssetsResultSize;1505:XamAvatarGetAssets;1506:XamAvatarGenerateMipMaps;"
+        + "1507:XamAvatarSetCustomAsset;1508:XamAvatarSetManifest;1509:EnumerateMediaObjects;"
+        + "1510:EnumerateMediaObjects_;1511:XamAvatarLoadAnimation;1512:XamAvatarBeginEnumAssets;"
+        + "1513:XamAvatarEndEnumAssets;1514:XamAvatarEnumAssets;1515:XamAvatarGetMetadataRandom;"
+        + "1516:EnumerateMediaObjects_0;1517:EnumerateMediaObjects_1;"
+        + "1518:XamAvatarGetMetadataSignedOutProfileCount;1519:XamAvatarGetMetadataSignedOutProfile;"
+        + "1520:EnumerateMediaObjects_2;1521:XamAvatarManifestGetBodyType;1522:XamAvatarGetInstrumentation;"
+        + "1523:XamAvatarGetAssetIcon;1524:XamAvatarWearNow;1525:XamAvatarGetAssetBinary;"
+        + "1526:XamAvatarReinstallAwardedAsset;1527:XamAvatarGetInstalledAssetPackageDescription;"
+        + "1528:XamAvatarSetMocks;1529:XamLrcKeyboardValidateTextChange;1530:XamLrcKeyboardApplyTextChange;"
+        + "1531:XamLrcLogSessionSummary;1532:XamLrcLogError;1550:XamContentMountInstalledGame;"
+        + "1551:XamContentIsGameInstalledToHDD;1552:XamContentQueryLicenseInternal;"
+        + "1553:XamContentGetDeviceVolumePath;1554:XamContentDeviceCheckUpdates;"
+        + "1555:XamContentGetHeaderInternal;1556:XamNetworkStorageGetNetworkDevice;"
+        + "1557:XamNetworkStorageDeviceHasCacheFile;1558:XamNetworkStorageCreateCacheOnDevice;"
+        + "1559:XamNetworkStorageDeleteCacheOnDevice;1560:XamNetworkStorageGetStatus;"
+        + "1561:XamNetworkStorageIsSupportedContentType;1562:XamNetworkStorageSetTestMock;"
+        + "1563:XamNetworkStorageGetLastSyncTime;1564:XamShowNetworkStorageSyncUI;"
+        + "1565:XamUserIsLogonPreviewModeEnabled;1566:XamUserLockLogonPreviewMode;"
+        + "1567:XamUserUnlockLogonPreviewMode;1568:XamNetworkStorageIsUserInSync;"
+        + "1569:XamNetworkStorageSetUserInSync;1570:XamNetworkStorageOnSigninChanged;"
+        + "1571:XamNetworkStorageSignInTestMock;1572:XamShowFofUI;1573:CompareFileTime;1574:SetFileTime;"
+        + "1575:XamNetworkStorageGetTitleProperties;1576:XamNetworkStorageLockFile;"
+        + "1577:XamNetworkStorageUserHasPrivilege;1578:XamNetworkStorageIsTitleExempt;"
+        + "1579:XamContentExistsOnDeviceInternal;1580:XamNetworkStorageGetBackingDevice;"
+        + "1581:XamNetworkStorageIsEnabledInLiveHive;1582:XamNetworkStorageIsCheckingSyncStates;"
+        + "1583:XamNetworkStorageUserNeedsToSync;1584:XamNetworkStorageGetUserNetworkSyncTime;"
+        + "1585:XamNetworkStorageGetUserProperties;1586:XamNetworkStorageAppLauncherLaunchIfRunning;"
+        + "1587:XamNetworkStorageSetTitleProperties;1588:XamNetworkStorageGetUserLastError;"
+        + "1589:XamNetworkStorageCheckOutTitle;1590:XamNetworkStorageShouldHideFromTitle;"
+        + "1591:XamNetworkStorageOnUserSyncChange;1592:XamNetworkStorageHasUserEnabledStorage;"
+        + "1593:XamContentGetLocalizedDeviceData;1600:XamPackageManagerFindPackageContainingIndexedXEX;"
+        + "1601:XamPackageManagerReinitialize;1602:XamPackageManagerGetAuthoritativeManifestVersion;"
+        + "1603:XamGetCurrentSystemOnlineManifestRevision;1604:XamPackageManagerDeleteExtendedPartition;"
+        + "1605:XamPackageManagerHasExtendedPartition;1606:XamPackageManagerGetExperienceMode;"
+        + "1607:XamPackageManagerGetFeatureRequiresUpdateStrings;1608:XamPackageManagerGetFileSize;"
+        + "1609:XampDemandUpdateGetAttributes;1610:XampDemandUpdateGetExtendedAttributes;"
+        + "1611:XampDemandUpdateGetInstance;1612:XampDemandUpdateSetRefreshTestFlags;"
+        + "1613:XampDemandUpdateIsRefreshTestFlagSet;1614:XampDemandUpdateGetManifestLocalPath;"
+        + "1615:XampDemandUpdateRefreshManifest;1616:XdfInitialize;1617:XdfShutdown;"
+        + "1618:XdfGetExpectedDownloadSize;1619:XdfGetItem;1620:XdfCacheItem;1621:XdfLoadXexFromCache;"
+        + "1622:XdfLoadXex;1623:XdfCancelRequest;1624:XdfResumeDelayedItem;1625:XdfLaunchNewImageFromCache;"
+        + "1626:XampDemandUpdateRefreshManifestDuringLogon;1627:XampDemandUpdateCheckOnlineManifestChanged;"
+        + "1628:XampDemandUpdateRunCacheCleaner;1669:XamUpdateGetTitleUpdateSizeThreshold;"
+        + "1670:XamXStudioRequest;1671:XamNotifyDelayUIInternal;1700:XamShowAvatarMiniCreatorUI;"
+        + "1701:XamShowGoldUpgradeUI;1702:XamResumeUpdaterUI;1703:XamShowDirectAcquireUI;"
+        + "1704:XamShowPaymentOptionsUI;1705:XamShowMultiplayerUpgradeUI;1800:XamGetLiveHiveValueA;"
+        + "1801:XamGetLiveHiveValueW;1802:XamGetLiveHiveValueDuringLogonAttemptA;"
+        + "1803:XamSetUserPresetWindowsLiveCreds;1804:XamQueryLiveHiveA;1805:XamQueryLiveHiveW;"
+        + "1806:XamGetLiveHiveValueDuringLogonAttemptExA;1807:XamGetUserPresetWindowsLiveCreds;"
+        + "1808:XamGetUserNeedTFA;1809:XamSetUserNeedTFA;1810:XamGetUserInMemoryWindowsLiveCreds;"
+        + "1900:XamDownloadMarketplaceStoresList;1901:XamGetStoreFront;1902:XamSetStagingMode;"
+        + "1903:XamGetStagingMode;1904:XamAppGetSessionId;1905:XamAccountRecoveryRecoverAllProfileData;"
+        + "1906:XamAccountRecoveryGetProgress;2000:XamDoesOmniNeedConfiguration;"
+        + "2001:XamFirstRunExperienceShouldRun;2002:GetProcessHeap;2003:UnhandledExceptionFilter;"
+        + "2004:SetUnhandledExceptionFilter;2005:XamIsOptionalMediaUpdateInstalled;"
+        + "2006:XamShowOptionalMediaUpdateRequiredUI;2007:XamShowOptionalMediaUpdateRequiredUIEx;"
+        + "2008:XamShowFirstRunWelcomeUI;2009:XamTaskCreateQueueEx;2010:XamSetDashBackstackData;"
+        + "2011:XamLaunchAvatarEditor;2012:XamGetDashBackstackData;2013:XamGetDashBackstackNodesCount;"
+        + "2014:XamSetLastActiveUserData;2015:XamGetLastActiveUserData;2016:XamSetActiveDashAppInfo;"
+        + "2017:XamGetActiveDashAppInfo;2018:XamLoaderRegisterLaunchRequestCallback;2019:XamLoadExtraAVCodecs2;"
+        + "2020:XamUnloadExtraAVCodecs2;2050:XamUserCreateAvatarAssetEnumerator;2051:XamInitializeGameTileCache;"
+        + "2052:XamDestroyGameTileCache;2053:XamReadGameTileImage;2054:XamShouldThrottleAccountInfoCall;"
+        + "2055:XuiClassDerivesFrom;2056:XuiFreeVisuals;2057:XuiGetBaseClass;2058:XuiLoadVisualFromBinary;"
+        + "2059:XuiResourceGetBuffer;2060:XuiResourceGetTotalSize;2061:XuiElementGetUserData;"
+        + "2062:XuiElementSetUserData;2063:XuiTabSceneGetCount;2064:XuiSliderGetStep;2065:XuiSliderSetStep;"
+        + "2066:XuiProgressBarGetRange;2067:XuiElementSetHittable;2068:XuiElementPlayNamedFrames;"
+        + "2069:XuiElementGetPivot;2070:XuiElementGetPrev;2071:XuiElementGetScale;2072:XuiElementSetPivot;"
+        + "2073:XuiElementSetRotation;2074:XuiElementSetScale;2075:XuiControlWantsUnfocusedInput;"
+        + "2076:XuiResourceOpenNoLoc;2077:XuiResourceReleasePackage;2078:XuiResourceGetPackageEntryInfo;"
+        + "2079:XuiResourceGetPackageEntryCount;2080:XuiResourceOpenPackage;2081:XamCodeCoverageFileOpen;"
+        + "2082:XamCodeCoverageFileClose;2083:XamCodeCoverageFileLseek;2084:XamCodeCoverageFileRead;"
+        + "2085:XamCodeCoverageFileWrite;2086:Refresh_1;2087:XampHeapGetInfo;2088:XampHeapGetCount;"
+        + "2089:XamShowPamUI;2090:XuiElementLayoutTree;2091:XamRegisterScreenSaverCallback;"
+        + "2092:XUIElementPropVal_SetInt;2093:XUIElementPropVal_SetFloat;2094:XuiObjectGetPropertyDef;"
+        + "2095:XuiRenderGetDevice;2096:XuiRenderRestoreState;2097:XuiElementGetFullXForm;"
+        + "2098:XuiRenderGetViewTransform;2099:XuiRenderGetColorSpace;2100:XamPngEncode;2101:XamPngDecode;"
+        + "2102:XamPngEncodeEx;2103:XuiTextElementMeasureText;2104:XamLoaderShouldConfirmReboot;"
+        + "2105:XamLoaderRebootToDash;2106:XamNuiHudGetEngagedTrackingID;2107:XamLoaderLaunchTitleForReason;"
+        + "2108:XamNuiHudSetEngagedTrackingID;2109:XuiBrushGetTexture;2110:XamSetupTexture;"
+        + "2111:XuiElementGetDescendantById;2112:XamLoaderIsKinectUIPreferredForLogonTitle;"
+        + "2113:XamSetupCameraPreviewStuff;2114:XamReleaseCameraPreviewStuff;2115:XamRenderCameraPreviewStuff;"
+        + "2120:XamAccountRecoveryGetSetTitleSyncTime;2121:XamReadBiometricData;2122:XamWriteBiometricData;"
+        + "2123:XamD3DResourceDescriptorCreate;2124:XamD3DResourceDescriptorAddRef;"
+        + "2125:XamD3DResourceDescriptorRelease;2126:XamD3DResourceAddRef;2127:XamD3DResourceSet;"
+        + "2128:XamD3DResourceIsBusy;2129:XamD3DResourceRelease;2130:ControlPackGetCursorPosition;"
+        + "2131:ControlPackShouldShowCursor;2136:XamFlushAgraTemperatureReport;"
+        + "2137:XamNatalDeviceAudioCalibrate;2138:XamNuiIdentityGetEnrollmentInfo;2139:XamNuiIdentityUnenroll;"
+        + "2140:XamNuiIdentityGetColorTexture;2141:XamReportKinectSettingsChangedEvent;2142:XamNuiEnableChatMic;"
+        + "2143:XamNuiIsChatMicEnabled;2144:XamNuiGetDepthCalibration;2145:XamNuiStoreDepthCalibration;"
+        + "2146:XamUserNuiIsBiometricEnabled;2147:XamUserNuiEnableBiometric;2148:XamNuiCameraSetFlags;"
+        + "2149:XamNuiCameraRememberFloor;2150:XamUserNuiGetUserIndexForBind;"
+        + "2151:XamUserNuiGetUserIndexForSignin;2152:XamUserNuiBind;2153:XamUserNuiGetUserIndex;"
+        + "2154:XamUserNuiGetEnrollmentIndex;2155:XamUserNuiUnbind;2156:XamNuiIdentityGetQualityFlagsMessage;"
+        + "2157:XamNuiCameraTiltSetCallback;2158:XamNuiHudIsEnabled;2159:XamNuiCameraGetTiltControllerType;"
+        + "2160:XamNuiCameraTiltGetStatus;2161:XamNuiIdentityGetQualityFlags;2162:XamNuiIdentityEnrollForSignIn;"
+        + "2163:XamNuiIdentityGetSessionId;2164:XamNuiIdentityIdentifyWithBiometric;"
+        + "2165:ControlPackGetHandleManager;2166:XamEnableNuiAutomation;2167:XamNuiGetSystemGestureControl;"
+        + "2168:XamGetPasscodeKeyFromVirtualKey;2169:XamEnableNatalPlayback;2170:XamIsNuiAutomationEnabled;"
+        + "2171:XamIsNatalPlaybackEnabled;2172:XamNuiHudInterpretFrame;2173:XamNuiHudEnableInputFilter;"
+        + "2174:ControlpackNuiCursorSetTrackingId;2175:XamNuiHudGetInitializeFlags;"
+        + "2176:XamNuiCameraElevationSetAngle;2177:XamNuiCameraElevationGetAngle;"
+        + "2178:XamNuiCameraElevationAutoTilt;2179:XamNuiCameraElevationStopMovement;"
+        + "2180:XamNuiCameraElevationSetCallback;2181:XamNuiGetDeviceStatus;"
+        + "2182:XamNuiNatalCameraUpdateStarting;2183:XamNuiNatalCameraUpdateComplete;2184:XamNuiHudGetVersions;"
+        + "2185:XamGetHUDElementByPath;2186:XamGetHUDElementByAutoId;2187:XuiElementGetScreenPositionCenter;"
+        + "2188:XamNuiCameraElevationReverseAutoTilt;2189:ControlPackSimpleCursorGetRayFromScreenPosition;"
+        + "2190:ControlPackSideNavControlGetNuiHandle;2191:XamFindHUDElementByXuiId;2192:XamNuiIsDeviceReady;"
+        + "2193:XamNuiSetForceDeviceOff;2194:XamNuiPlayerEngagementUpdate;"
+        + "2195:XamNuiSkeletonGetBestSkeletonIndex;2196:XamNuiSkeletonScoreUpdate;"
+        + "2197:XamNuiCameraTiltReportStatus;2198:XamNuiCameraAdjustTilt;2199:XamNuiIdentityAbort;"
+        + "2200:D3DDevice_CreateVertexShader;2201:D3DDevice_CreatePixelShader;2202:D3DDevice_CreateTexture;"
+        + "2203:D3DDevice_CreateVertexBuffer;2204:D3DDevice_CreateIndexBuffer;"
+        + "2205:D3DDevice_CreateVertexDeclaration;2206:D3DVertexBuffer_Unlock;2207:D3DVertexBuffer_Lock;"
+        + "2208:D3DIndexBuffer_Unlock;2209:D3DIndexBuffer_Lock;2210:D3DTexture_UnlockRect;"
+        + "2211:D3DTexture_LockRect;2212:D3DDevice_Clear;2213:D3DDevice_SetViewport;2214:D3DDevice_GetViewport;"
+        + "2215:D3DVertexShader_Release;2216:D3DPixelShader_Release;2217:D3DVertexDeclaration_Release;"
+        + "2218:D3DResource_Release;2219:D3DDevice_Release;2220:D3DDevice_SetVertexShader;"
+        + "2221:D3DDevice_SetPixelShader;2222:D3DDevice_SetTexture;2223:D3DDevice_SetVertexDeclaration;"
+        + "2224:D3DDevice_SetIndices;2225:D3DDevice_SetStreamSource;2226:D3DDevice_DrawVertices;"
+        + "2227:D3DDevice_DrawVerticesUP;2228:D3DDevice_DrawIndexedVertices;"
+        + "2229:D3DDevice_DrawIndexedVerticesUP;2230:D3DDevice_SetVertexShaderConstantF_ParameterCheck;"
+        + "2231:D3DDevice_SetPixelShaderConstantF_ParameterCheck;2232:D3DDevice_SetSamplerState_ParameterCheck;"
+        + "2233:D3DDevice_SetRenderState_ParameterCheck;2234:D3DDevice_GetRenderState_ParameterCheck;"
+        + "2235:D3DDevice_SetVertexShaderConstantFN;2236:D3DDevice_SetPixelShaderConstantFN;"
+        + "2237:D3DDevice_GetRenderState_ZEnable;2238:D3DDevice_GetRenderState_CullMode;"
+        + "2239:D3DDevice_GetRenderState_AlphaBlendEnable;2240:D3DDevice_GetRenderState_SrcBlendAlpha;"
+        + "2241:D3DDevice_GetRenderState_DestBlendAlpha;2242:D3DDevice_GetRenderState_BlendOp;"
+        + "2243:D3DDevice_GetRenderState_ViewportEnable;2244:D3DDevice_SetRenderState_ZEnable;"
+        + "2245:D3DDevice_SetRenderState_CullMode;2246:D3DDevice_SetRenderState_AlphaBlendEnable;"
+        + "2247:D3DDevice_SetRenderState_SrcBlendAlpha;2248:D3DDevice_SetRenderState_DestBlendAlpha;"
+        + "2249:D3DDevice_SetRenderState_BlendOp;2250:D3DDevice_SetRenderState_ViewportEnable;"
+        + "2251:D3DDevice_SetSamplerState_MagFilter;2252:D3DDevice_SetSamplerState_MinFilter;"
+        + "2253:D3DDevice_SetSamplerState_AddressU;2254:D3DDevice_SetSamplerState_AddressV;"
+        + "2255:XGSetTextureHeader;2256:XGGetTextureDesc;2257:XGOffsetResourceAddress;2258:D3DResource_AddRef;"
+        + "2259:D3DVertexShader_AddRef;2260:D3DPixelShader_AddRef;2261:D3DVertexDeclaration_AddRef;"
+        + "2262:XGSetTextureHeaderEx;2263:D3DDevice_GetRenderTarget;2264:D3DDevice_SetRenderTarget;"
+        + "2265:D3DDevice_GetDepthStencilSurface;2266:D3DDevice_SetDepthStencilSurface;2267:D3DDevice_Resolve;"
+        + "2268:D3DDevice_SetPixelShaderConstantB;2269:XamNuiGetDeviceSerialNumber;"
+        + "2270:XamNuiGetLoadedDepthCalibration;2271:XamNuiGetTrueColorInfo;2272:XamNuiGetCameraIntrinsics;"
+        + "2273:XamNuiGetFanRate;2274:XamNuiGetSupportString;2275:XamKinectGetHardwareType;"
+        + "2300:XamXtwManagerGetVariableCount;2301:XamXtwManagerGetId;2302:XamXtwManagerGetValue;"
+        + "2303:XamXtwManagerSetValue;2304:XamXtwManagerIncrement;2305:XamXtwManagerDecrement;"
+        + "2306:XamXtwManagerResetValue;2307:XamXtwManagerResetAll;2308:XamXtwManagerGetDataFilePath;"
+        + "2309:XamXtwManagerDeleteDataFile;2310:XamXtwManagerSave;2311:XamXtwManagerLoad;"
+        + "2312:XamGetXTweakManager;2491:XamMediaVerificationCreate;2492:XamMediaVerificationClose;"
+        + "2493:XamMediaVerificationVerify;2494:XamMediaVerificationFailedBlocks;"
+        + "2495:XamMediaVerificationInject;2496:XamShowBadDiscErrorUI;2500:XamBackgroundDownloadSetMode;"
+        + "2501:XamBackgroundDownloadIsEnabled;2502:XamBackgroundDownloadGetActiveItem;"
+        + "2503:XamBackgroundDownloadGetItems;2504:XamBackgroundDownloadClearItems;"
+        + "2505:XamBackgroundDownloadItemAdd;2506:XamBackgroundDownloadItemRemove;"
+        + "2507:XamBackgroundDownloadItemMakeFirst;2508:XamBackgroundDownloadSetForegroundPriority;"
+        + "2509:XamBackgroundDownloadGetForegroundPriority;2510:XamBackgroundDownloadItemToContentData;"
+        + "2511:XamBackgroundDownloadItemGetStatus;2512:XamBackgroundDownloadHistoryGetItem;"
+        + "2513:XamBackgroundDownloadItemGetHistoryStatus;2514:XamBackgroundDownloadItemSetHistoryStatus;"
+        + "2515:XamBackgroundDownloadItemGetStatusAsync;2516:XamBackgroundDownloadItemGetStatusEx;"
+        + "2517:XamBackgroundDownloadItemGetHistoryStatusEx;2518:XamBackgroundDownloadBindItems;"
+        + "2519:XamBackgroundDownloadSetPollingActive;2520:XamBackgroundDownloadGetPollingActive;"
+        + "2521:XamBackgroundDownloadGetMode;2522:XamBackgroundDownloadGetUnexpectedChangeCount;"
+        + "2523:XamBackgroundDownloadIsItemForThisConsole;2524:XamBackgroundDownloadSelectDevice;"
+        + "2525:XamBackgroundDownloadItemModify;2526:XamBackgroundDownloadCacheLegacyMappingInfo;"
+        + "2527:XamBackgroundDownloadGetLegacyMappingInfo;2528:XamBackgroundDownloadGetLegacyId;"
+        + "2529:XamBackgroundDownloadDoFail;2530:XamDownloadSingleItem;2531:XamDownloadInSingleItemMode;"
+        + "2600:XamSwapDisc;2601:XamSwapDiscPatchAddress;2602:XamSwapCancel;2603:XamContentSetAttributes;"
+        + "2610:XamRamDriveCreate;2611:XamRamDriveDestroy;2650:XamPlayTimerGetData;2651:XamPlayTimerSetData;"
+        + "2652:XamPlayTimerResume;2653:XamPlayTimerSuspend;2654:XamPlayTimerIsRunning;"
+        + "2655:XamPlayTimerIsEnabled;2656:XamPlayTimerGetNextResetDate;2657:XamPlayTimerFormatDurationString;"
+        + "2658:XamPlayTimerGetTimeRemaining;2659:XamPlayTimerUpdateTimeRemaining;"
+        + "2660:XamPlayTimerForceNotification;2661:XamPlayTimerRefreshResetDate;"
+        + "2662:XuiResourceOpenAndVerifyNoLoc;2670:UpnpAVServerSearchInitialize;2671:UpnpAVServerSearchDestroy;"
+        + "2672:UpnpAVServerSearchStart;2673:Destroy;2674:UpnpAVServerSearchDoWork;"
+        + "2675:UpnpAVServerSearchGetNextServer;2700:XCustomBroadcastGamercardEvent;"
+        + "2701:XamCustomGetCurrentActions;2720:XamInstrumentationLogEvent;2721:XamRegisterSMCNotification;"
+        + "2728:XamIsScreenSaverActive;2730:XamInstrumentationLogEventEx;2731:XamInstrumentationGetSourceConfig;"
+        + "2732:XamInstrumentationDebugConfig;2780:CurlCreateCacheEntry;2781:CurlOpenCacheEntry;"
+        + "2782:CurlSetCacheEntryExpireTime;2783:CurlReadCacheEntryHeaders;2784:CurlReadCacheEntryContent;"
+        + "2785:CurlWriteCacheEntryContent;2786:CurlCloseCacheEntry;2787:CurlEnumerateCacheEntry;"
+        + "2789:CurlWipeBackingFiles;2791:CurlOpenTitleBackingFile;2794:XamUserIsPartialProfile;"
+        + "2795:XamLocateTitle;2796:XamProfileGetLocalTitleCount;2797:XamContentRemoveCacheDevice;"
+        + "2798:XamContentAddCacheDevice;2800:XamSetSecurityViolationDetected;"
+        + "2801:XamIsSecurityViolationDetected;2802:XamIsAnySecurityViolationDetected;"
+        + "2803:XamGetSecurityViolationsDetected;2804:XamActivateCounterMeasure;"
+        + "2805:XamDeactivateCounterMeasure;2806:XamIsCounterMeasureActivated;2807:XamGetActiveCounterMeasures;"
+        + "2808:XamPmdIdentify;2809:XamPmdSendCommand;2810:XamPmdReadReport;2812:XamPartyCreate;"
+        + "2813:XamPartyLeave;2814:XamPartySendInviteDeprecated;2815:XamPartyGetUserList;"
+        + "2816:XamPartySendGameInvites;2817:XamPartyJoin;2818:XamPartyKickUser;2819:XamPartyAddLocalUsers;"
+        + "2820:XamConvertEmoticons;2821:XamGetLocaleTimeFormat;2822:XamPartyRemoveLocalUsers;"
+        + "2823:XamPartyGetUserListInternal;2824:XamPartySetJoinable;2825:XamPartyGetJoinable;"
+        + "2826:XamPartyGetInfo;2827:XamPartySetCustomData;2828:XamPartySetConnectivityGraph;"
+        + "2829:XamPartyGetRoutingTable;2830:XamPartyAutomationInprocCall;2831:XamPartyGetState;"
+        + "2832:XamPartyGetBandwidth;2833:XamPartyGetNetworkCounters;2834:XamShowQuickLaunchUI;"
+        + "2835:XamPartyIsCoordinator;2836:XamPartyGetFormation;2837:XamPartySendInvite;"
+        + "2838:XamPartySetTestDelay;2839:XamPartyOverrideNatType;2840:XamPartyGetAccessLevel;"
+        + "2841:XamPartySetTestFlags;2842:XamIsSystemExperienceTitleId;2843:XamPartyJoinEx;"
+        + "2844:XamPartyGetInfoEx;2848:XamIsCurrentTitleDatacenterClient;2850:XamTaskSetCancelSubTasks;"
+        + "2851:XamTaskGetCompletionStatus;2852:XamTaskCancelWaitAndCloseWaitTask;2855:XamDataCenterLog;"
+        + "2856:XamDataCenterGetDhcpOptionResponseHostnameAndPort;2857:XamDataCenterLogEvent;"
+        + "2858:XamDataCenterShowForceSignInMessage;2860:XamWebInstrumentationCreateReport;"
+        + "2861:XamWebInstrumentationSetUserVar;2862:XamWebInstrumentationSetUserVarNoEscape;"
+        + "2863:XamWebInstrumentationGetURL;2864:XamWebInstrumentationSendReport;"
+        + "2865:XamWebInstrumentationDestroyReport;2866:XamWebInstrumentationCreateSampledReport;"
+        + "2867:XampSetSamplingRandomValue;2868:XampWebInstrumentationSetProfileCounts;"
+        + "2869:XamWebInstrumentationGetURLEx;2870:XampSetOmnitureCallbackFunction;2871:XamShowQuickChatUIp;"
+        + "2872:XamShowSocialPostUI;2873:XamShowBeaconsUI;2874:XamShowMarketplacePurchaseOrderUI;"
+        + "2875:XamShowMarketplaceGetOrderReceipts;2876:XamShowGenericOnlineAppUI;"
+        + "2877:XamUserAllowedToPostToSocialNetwork;2878:XamShowMarketplacePurchaseOrderUIEx;"
+        + "2879:DebugXamShowMessageBoxUI_Wait;2883:XamSetCountry;2884:XamIsCurrentTitleDatacenterDash;"
+        + "2885:XamLoaderRebootToServerDash;2886:XamIsDataCenterMode;2888:XamUserGetXUIDForTFA;"
+        + "2890:XamVerifyXSignerSignature;")
     static func exportName(library: String, ordinal: UInt32) -> String {
         let lib = library.lowercased()
         if lib.hasPrefix("xboxkrnl") { return krnlNames[ordinal] ?? "" }
@@ -283,6 +957,1964 @@ enum Hle {
     }
     /// Exports with a real implementation in the generated core.
     static let implementedNames: Set<String> = [
+        "AniBlockOnAnimation",
+        "AniSetLogo",
+        "AniStartBootAnimation",
+        "AniTerminateAnimation",
+        "CancelWaitableTimer",
+        "CloseHandle",
+        "CompareFileTime",
+        "ControlPackGetCursorPosition",
+        "ControlPackGetHandleManager",
+        "ControlPackShouldShowCursor",
+        "ControlPackSideNavControlGetNuiHandle",
+        "ControlPackSimpleCursorGetRayFromScreenPosition",
+        "ControlpackNuiCursorSetTrackingId",
+        "CopyFileA",
+        "CreateDirectoryA",
+        "CreateEventA",
+        "CreateFileA",
+        "CreateMutexA",
+        "CreateThread",
+        "CreateWaitableTimerA",
+        "CurlCloseCacheEntry",
+        "CurlCreateCacheEntry",
+        "CurlEnumerateCacheEntry",
+        "CurlOpenCacheEntry",
+        "CurlOpenTitleBackingFile",
+        "CurlReadCacheEntryContent",
+        "CurlReadCacheEntryHeaders",
+        "CurlSetCacheEntryExpireTime",
+        "CurlWipeBackingFiles",
+        "CurlWriteCacheEntryContent",
+        "DbgLoadImageSymbols",
+        "DbgUnLoadImageSymbols",
+        "DebugBreak",
+        "DebugXamShowMessageBoxUI_Wait",
+        "DeleteFileA",
+        "Destroy",
+        "DetroitDeviceRequest",
+        "DevAuthGetStatistics",
+        "DevAuthShouldAlwaysEnforce",
+        "DmPrintData",
+        "DrvBindToUser",
+        "DrvDeviceConfigChange",
+        "DrvGetContentStorageNotification",
+        "DrvSetAudioLatencyCallback",
+        "DrvSetAutobind",
+        "DrvSetContentStorageCallback",
+        "DrvSetDeviceConfigChangeCallback",
+        "DrvSetMicArrayStartCallback",
+        "DrvSetSysReqCallback",
+        "DrvSetUserBindingCallback",
+        "DrvXenonButtonPressed",
+        "DumpGetRawDumpInfo",
+        "DumpRegisterDedicatedDataBlock",
+        "DumpSetCollectionFacility",
+        "DumpUpdateDumpSettings",
+        "DumpWriteDump",
+        "DumpXitThread",
+        "DuplicateHandle",
+        "EmaExecute",
+        "EnumerateMediaObjects",
+        "EnumerateMediaObjects_",
+        "EnumerateMediaObjects_0",
+        "EnumerateMediaObjects_1",
+        "EnumerateMediaObjects_2",
+        "EtxBufferRegister",
+        "EtxBufferUnregister",
+        "EtxConsumerDisableEventType",
+        "EtxConsumerEnableEventType",
+        "EtxConsumerFlushBuffers",
+        "EtxConsumerProcessLogs",
+        "EtxConsumerRegister",
+        "EtxConsumerUnregister",
+        "EtxProducerLog",
+        "EtxProducerLogV",
+        "EtxProducerLogXwpp",
+        "EtxProducerLogXwppV",
+        "EtxProducerRegister",
+        "EtxProducerUnregister",
+        "ExCancelAlarm",
+        "ExDebugMonitorService",
+        "ExExpansionCall",
+        "ExExpansionInstall",
+        "ExFreeDebugPool",
+        "ExInitializeAlarm",
+        "ExIsBetaFeatureEnabled",
+        "ExReadModifyWriteXConfigSettingUlong",
+        "ExRegisterXConfigNotification",
+        "ExSetAlarm",
+        "ExSetBetaFeaturesEnabled",
+        "ExTryToAcquireReadWriteLockExclusive",
+        "ExTryToAcquireReadWriteLockShared",
+        "ExitThread",
+        "FileTimeToLocalFileTime",
+        "FileTimeToSystemTime",
+        "FindFirstFileA",
+        "FindNextFileA",
+        "FlushFileBuffers",
+        "FscGetCacheElementCount",
+        "FscSetCacheElementCount",
+        "GamerCardCleanup",
+        "GamerCardRegisterControls",
+        "GamerCardStartup",
+        "GamerCardUnregisterControls",
+        "GetCodecVersion",
+        "GetCurrentThreadId",
+        "GetDiskFreeSpaceExA",
+        "GetFileAttributesA",
+        "GetFileAttributesExA",
+        "GetFileSize",
+        "GetFileSizeEx",
+        "GetLastError",
+        "GetLocalTime",
+        "GetModuleHandleA",
+        "GetOverlappedResult",
+        "GetProcessHeap",
+        "GetSystemTime",
+        "GetSystemTimeAsFileTime",
+        "GetTickCount",
+        "GetTimeZoneInformation",
+        "HalCallBackgroundModeNotificationRoutines",
+        "HalClampUnclampOutputDACs",
+        "HalConfigureVeDevice",
+        "HalFinalizePowerLossRecovery",
+        "HalGetCurrentAVPack",
+        "HalGetMemoryInformation",
+        "HalGetNotedArgonErrors",
+        "HalGetPowerUpCause",
+        "HalGpioControl",
+        "HalIsExecutingPowerDownDpc",
+        "HalNotifyAddRemoveBackgroundTask",
+        "HalNotifyBackgroundModeTransitionComplete",
+        "HalOpenCloseODDTray",
+        "HalPowerDownToBackgroundMode",
+        "HalReadArgonEeprom",
+        "HalReadWritePCISpace",
+        "HalRegisterBackgroundModeTransitionCallback",
+        "HalRegisterHdDvdRomNotification",
+        "HalRegisterPowerDownCallback",
+        "HalRegisterPowerDownNotification",
+        "HalRegisterSMCNotification",
+        "HalRegisterXamPowerDownCallback",
+        "HalSendSMCMessage",
+        "HalSetAudioEnable",
+        "HalSetPowerLossRecovery",
+        "HalWriteArgonEeprom",
+        "HidGetCapabilities",
+        "HidGetLastInputTime",
+        "HidReadKeys",
+        "HidReadMouseChanges",
+        "InjectConnectionServerNotification",
+        "IoAcquireCancelSpinLock",
+        "IoAcquireDeviceObjectLock",
+        "IoAllocateIrp",
+        "IoBuildAsynchronousFsdRequest",
+        "IoBuildDeviceIoControlRequest",
+        "IoBuildSynchronousFsdRequest",
+        "IoCallDriver",
+        "IoCompleteRequest",
+        "IoCreateDevice",
+        "IoDeleteDevice",
+        "IoDismountVolumeByFileHandle",
+        "IoFreeIrp",
+        "IoInitializeIrp",
+        "IoInvalidDeviceRequest",
+        "IoQueueThreadIrp",
+        "IoReleaseCancelSpinLock",
+        "IoReleaseDeviceObjectLock",
+        "IoSetIoCompletion",
+        "IoStartNextPacket",
+        "IoStartNextPacketByKey",
+        "IoStartPacket",
+        "IoSynchronousDeviceIoControlRequest",
+        "IoSynchronousFsdRequest",
+        "IptvGetAesCtrTransform",
+        "IptvGetSessionKeyHash",
+        "IptvSetBoundaryKey",
+        "IptvSetSessionKey",
+        "IptvVerifyOmac1Signature",
+        "IsBadReadPtr",
+        "IsBadWritePtr",
+        "KeAlertResumeThread",
+        "KeAlertThread",
+        "KeBlowFuses",
+        "KeBoostPriorityThread",
+        "KeBugCheck",
+        "KeBugCheckEx",
+        "KeCallAndBlockOnDpcRoutine",
+        "KeCallAndWaitForDpcRoutine",
+        "KeConnectInterrupt",
+        "KeContextFromKframes",
+        "KeContextToKframes",
+        "KeCreateUserMode",
+        "KeDeleteUserMode",
+        "KeDisablePFMInterrupt",
+        "KeDisconnectInterrupt",
+        "KeEnableFpuExceptions",
+        "KeEnablePFMInterrupt",
+        "KeEnablePPUPerformanceMonitor",
+        "KeEnterUserMode",
+        "KeExecuteOnProtectedStack",
+        "KeFlushMultipleTb",
+        "KeGetImagePageTableEntry",
+        "KeGetPMWRegister",
+        "KeGetPRVRegister",
+        "KeGetSocRegister",
+        "KeGetSpecialPurposeRegister",
+        "KeGetVidInfo",
+        "KeInitializeApc",
+        "KeInitializeDeviceQueue",
+        "KeInitializeDpc",
+        "KeInitializeInterrupt",
+        "KeInitializeQueue",
+        "KeInsertByKeyDeviceQueue",
+        "KeInsertDeviceQueue",
+        "KeInsertHeadQueue",
+        "KeInsertQueue",
+        "KeInsertQueueApc",
+        "KeInsertQueueDpc",
+        "KeIpiGenericCall",
+        "KeLeaveUserMode",
+        "KeLockL2",
+        "KeQueryBackgroundProcessors",
+        "KeRaiseIrqlToDpcLevel",
+        "KeRegisterDriverNotification",
+        "KeRegisterSwapNotification",
+        "KeRemoveByKeyDeviceQueue",
+        "KeRemoveDeviceQueue",
+        "KeRemoveEntryDeviceQueue",
+        "KeRemoveQueue",
+        "KeRemoveQueueApc",
+        "KeRemoveQueueDpc",
+        "KeRestoreFloatingPointState",
+        "KeRestoreVectorUnitState",
+        "KeRetireDpcList",
+        "KeRundownQueue",
+        "KeSaveFloatingPointState",
+        "KeSaveVectorUnitState",
+        "KeSetAffinityThread",
+        "KeSetBackgroundProcessors",
+        "KeSetCurrentProcessType",
+        "KeSetCurrentStackPointers",
+        "KeSetDisableBoostThread",
+        "KeSetEventBoostPriority",
+        "KeSetPMWRegister",
+        "KeSetPRVRegister",
+        "KeSetPageRelocationCallback",
+        "KeSetPowerMode",
+        "KeSetPriorityClassThread",
+        "KeSetProfilerISR",
+        "KeSetSocRegister",
+        "KeSetSpecialPurposeRegister",
+        "KeSuspendThread",
+        "KeTestAlertThread",
+        "KeUnlockL2",
+        "KiApcNormalRoutineNop",
+        "KiApcNormalRoutineNop_",
+        "LDICreateDecompression",
+        "LDIDecompress",
+        "LDIDestroyDecompression",
+        "LDIResetDecompression",
+        "LocalAlloc",
+        "LocalFree",
+        "McaDeviceRequest",
+        "MicDeviceRequest",
+        "MmDbgReadCheck",
+        "MmDbgReleaseAddress",
+        "MmDbgWriteCheck",
+        "MmDoubleMapMemory",
+        "MmGetPoolPagesType",
+        "MmLockAndMapSegmentArray",
+        "MmLockUnlockBufferPages",
+        "MmMapIoSpace",
+        "MmPersistPhysicalMemoryAllocation",
+        "MmQueryStatistics",
+        "MmResetLowestAvailablePages",
+        "MmSplitPhysicalMemoryAllocation",
+        "MmUnlockAndUnmapSegmentArray",
+        "MmUnmapIoSpace",
+        "MmUnmapMemory",
+        "MtpdBeginTransaction",
+        "MtpdCancelTransaction",
+        "MtpdEndTransaction",
+        "MtpdGetCurrentDevices",
+        "MtpdReadData",
+        "MtpdReadEvent",
+        "MtpdResetDevice",
+        "MtpdSendData",
+        "MtpdVerifyProximity",
+        "MultiByteToWideChar",
+        "NetDll_UpnpActionCalculateWorkBufferSize",
+        "NetDll_UpnpActionCreate",
+        "NetDll_UpnpActionGetResults",
+        "NetDll_UpnpCleanup",
+        "NetDll_UpnpCloseHandle",
+        "NetDll_UpnpDescribeCreate",
+        "NetDll_UpnpDescribeGetResults",
+        "NetDll_UpnpDoWork",
+        "NetDll_UpnpEventCreate",
+        "NetDll_UpnpEventGetCurrentState",
+        "NetDll_UpnpEventUnsubscribe",
+        "NetDll_UpnpSearchCreate",
+        "NetDll_UpnpSearchGetDevices",
+        "NetDll_UpnpStartup",
+        "NetDll_WSACancelOverlappedIO",
+        "NetDll_WSACloseEvent",
+        "NetDll_WSACreateEvent",
+        "NetDll_WSAEventSelect",
+        "NetDll_WSAGetOverlappedResult",
+        "NetDll_WSARecv",
+        "NetDll_WSARecvFrom",
+        "NetDll_WSAResetEvent",
+        "NetDll_WSASend",
+        "NetDll_WSASendTo",
+        "NetDll_WSASetEvent",
+        "NetDll_WSAStartupEx",
+        "NetDll_WSAWaitForMultipleEvents",
+        "NetDll_XHttpCloseHandle",
+        "NetDll_XHttpConnect",
+        "NetDll_XHttpCrackUrl",
+        "NetDll_XHttpCrackUrlW",
+        "NetDll_XHttpCreateUrl",
+        "NetDll_XHttpCreateUrlW",
+        "NetDll_XHttpDoWork",
+        "NetDll_XHttpGetPerfCounters",
+        "NetDll_XHttpOpen",
+        "NetDll_XHttpOpenRequest",
+        "NetDll_XHttpOpenRequestUsingMemory",
+        "NetDll_XHttpQueryAuthSchemes",
+        "NetDll_XHttpQueryHeaders",
+        "NetDll_XHttpQueryOption",
+        "NetDll_XHttpReadData",
+        "NetDll_XHttpReceiveResponse",
+        "NetDll_XHttpResetPerfCounters",
+        "NetDll_XHttpSendRequest",
+        "NetDll_XHttpSetCredentials",
+        "NetDll_XHttpSetOption",
+        "NetDll_XHttpSetStatusCallback",
+        "NetDll_XHttpShutdown",
+        "NetDll_XHttpStartup",
+        "NetDll_XHttpWriteData",
+        "NetDll_XNetConnect",
+        "NetDll_XNetCreateKey",
+        "NetDll_XNetDnsLookup",
+        "NetDll_XNetDnsRelease",
+        "NetDll_XNetDnsReverseLookup",
+        "NetDll_XNetDnsReverseRelease",
+        "NetDll_XNetGetBroadcastVersionStatus",
+        "NetDll_XNetGetConnectStatus",
+        "NetDll_XNetGetDebugXnAddr",
+        "NetDll_XNetGetSystemLinkPort",
+        "NetDll_XNetGetTitleXnAddr",
+        "NetDll_XNetGetXnAddrPlatform",
+        "NetDll_XNetInAddrToServer",
+        "NetDll_XNetInAddrToString",
+        "NetDll_XNetInAddrToXnAddr",
+        "NetDll_XNetQosGetListenStats",
+        "NetDll_XNetQosListen",
+        "NetDll_XNetQosLookup",
+        "NetDll_XNetQosRelease",
+        "NetDll_XNetQosServiceLookup",
+        "NetDll_XNetRegisterKey",
+        "NetDll_XNetReplaceKey",
+        "NetDll_XNetServerToInAddr",
+        "NetDll_XNetSetSystemLinkPort",
+        "NetDll_XNetStartupEx",
+        "NetDll_XNetTsAddrToInAddr",
+        "NetDll_XNetUnregisterInAddr",
+        "NetDll_XNetUnregisterKey",
+        "NetDll_XNetXnAddrToInAddr",
+        "NetDll_XNetXnAddrToMachineId",
+        "NetDll_XmlDownloadContinue",
+        "NetDll_XmlDownloadGetParseTime",
+        "NetDll_XmlDownloadGetReceivedDataSize",
+        "NetDll_XmlDownloadStart",
+        "NetDll_XmlDownloadStop",
+        "NetDll_XnpCapture",
+        "NetDll_XnpConfig",
+        "NetDll_XnpConfigUPnP",
+        "NetDll_XnpConfigUPnPPortAndExternalAddr",
+        "NetDll_XnpEthernetInterceptRecv",
+        "NetDll_XnpEthernetInterceptSetCallbacks",
+        "NetDll_XnpEthernetInterceptSetExtendedReceiveCallback",
+        "NetDll_XnpEthernetInterceptXmit",
+        "NetDll_XnpEthernetInterceptXmitAsIp",
+        "NetDll_XnpGetActiveSocketList",
+        "NetDll_XnpGetConfigStatus",
+        "NetDll_XnpGetKeyList",
+        "NetDll_XnpGetQosLookupList",
+        "NetDll_XnpGetSecAssocList",
+        "NetDll_XnpGetVlanXboxName",
+        "NetDll_XnpLoadConfigParams",
+        "NetDll_XnpLoadMachineAccount",
+        "NetDll_XnpLogonClearChallenge",
+        "NetDll_XnpLogonClearQEvent",
+        "NetDll_XnpLogonGetChallenge",
+        "NetDll_XnpLogonGetQFlags",
+        "NetDll_XnpLogonGetQVals",
+        "NetDll_XnpLogonGetStatus",
+        "NetDll_XnpLogonSetChallengeResponse",
+        "NetDll_XnpLogonSetPState",
+        "NetDll_XnpLogonSetQEvent",
+        "NetDll_XnpLogonSetQFlags",
+        "NetDll_XnpLogonSetQVals",
+        "NetDll_XnpNoteSystemTime",
+        "NetDll_XnpPersistTitleState",
+        "NetDll_XnpQosHistoryGetAggregateMeasurement",
+        "NetDll_XnpQosHistoryGetEntries",
+        "NetDll_XnpQosHistoryLoad",
+        "NetDll_XnpQosHistorySaveMeasurements",
+        "NetDll_XnpRegisterKeyForCallerType",
+        "NetDll_XnpReplaceKeyForCallerType",
+        "NetDll_XnpSaveConfigParams",
+        "NetDll_XnpSaveMachineAccount",
+        "NetDll_XnpSetVlanXboxName",
+        "NetDll_XnpToolIpProxyInject",
+        "NetDll_XnpToolSetCallbacks",
+        "NetDll_XnpUnregisterKeyForCallerType",
+        "NetDll_XnpUpdateConfigParams",
+        "NetDll___WSAFDIsSet",
+        "NetDll_accept",
+        "NetDll_bind",
+        "NetDll_closesocket",
+        "NetDll_connect",
+        "NetDll_getpeername",
+        "NetDll_getsockname",
+        "NetDll_getsockopt",
+        "NetDll_ioctlsocket",
+        "NetDll_listen",
+        "NetDll_recv",
+        "NetDll_recvfrom",
+        "NetDll_select",
+        "NetDll_send",
+        "NetDll_sendto",
+        "NetDll_setsockopt",
+        "NetDll_shutdown",
+        "NetDll_socket",
+        "NicAttach",
+        "NicDetach",
+        "NicFlushXmitQueue",
+        "NicGetLinkState",
+        "NicGetOpt",
+        "NicGetStats",
+        "NicRegisterDevice",
+        "NicSetOpt",
+        "NicSetUnicastAddress",
+        "NicShutdown",
+        "NicUnregisterDevice",
+        "NicUpdateMcastMembership",
+        "NicXmit",
+        "NomnilGetExtension",
+        "NomnilSetLed",
+        "NomnilStartCloseDevice",
+        "NtAllocateEncryptedMemory",
+        "NtCancelIoFile",
+        "NtCancelIoFileEx",
+        "NtFreeEncryptedMemory",
+        "NtQueryDirectoryObject",
+        "NtSuspendThread",
+        "NullCableRequest",
+        "ObOpenObjectByName",
+        "ObReferenceObjectByName",
+        "OnReconnect",
+        "OpenMutexA",
+        "OutputDebugStringA",
+        "OutputDebugStringW",
+        "PIXAddCounter",
+        "PIXBeginCapture",
+        "PIXEndCapture",
+        "PIXGetGPUSlot",
+        "PsCamDeviceRequest",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+        "RaiseException",
+        "ReadFile",
+        "Refresh",
+        "Refresh_",
+        "Refresh_0",
+        "Refresh_1",
+        "ReleaseMutex",
+        "ResetEvent",
+        "ResumeThread",
+        "RmcDeviceRequest",
+        "RtlAllocateHeap",
+        "RtlAllocateHeapSlowly",
+        "RtlCaptureContext",
+        "RtlCaptureStackBackTrace",
+        "RtlClearVectoredExceptionHandler",
+        "RtlCompactHeap",
+        "RtlCompareUtf8ToUnicode",
+        "RtlComputeCrc32",
+        "RtlCreateHeap",
+        "RtlDebugCompactHeap",
+        "RtlDebugEntry",
+        "RtlDebugError",
+        "RtlDebugExit",
+        "RtlDebugPrint",
+        "RtlDebugSetLevel",
+        "RtlDebugTrace",
+        "RtlDebugWalkHeap",
+        "RtlDestroyHeap",
+        "RtlFindFirstFile",
+        "RtlFindNextFile",
+        "RtlFreeHeap",
+        "RtlFreeHeapSlowly",
+        "RtlGetAttributesOnHeapAlloc",
+        "RtlGetCallersAddress",
+        "RtlGetLastError",
+        "RtlGetModuleFileName",
+        "RtlImageDirectoryEntryToData",
+        "RtlImageNtHeader",
+        "RtlImageXexHeaderField",
+        "RtlLockHeap",
+        "RtlLookupFunctionEntry",
+        "RtlOutputDebugString",
+        "RtlRaiseException",
+        "RtlRaiseStatus",
+        "RtlRandom",
+        "RtlReAllocateHeap",
+        "RtlRemoveDirectory",
+        "RtlRip",
+        "RtlSetAttributesOnHeapAlloc",
+        "RtlSetLastError",
+        "RtlSetLastNTError",
+        "RtlSetVectoredExceptionHandler",
+        "RtlSizeHeap",
+        "RtlSleep",
+        "RtlUniform",
+        "RtlUnlockHeap",
+        "RtlUnwind",
+        "RtlUnwind2",
+        "RtlValidateHeap",
+        "RtlWalkHeap",
+        "RtlZeroHeap",
+        "SataCdRomRecordReset",
+        "SetEndOfFile",
+        "SetEvent",
+        "SetFilePointer",
+        "SetFilePointerEx",
+        "SetFileTime",
+        "SetLastError",
+        "SetUnhandledExceptionFilter",
+        "SetWaitableTimer",
+        "Sleep",
+        "SleepEx",
+        "StfsControlDevice",
+        "StfsCreateDevice",
+        "SvodCreateDevice",
+        "SystemTimeToFileTime",
+        "TidDeviceRequest",
+        "TitleDeviceAuthRequest",
+        "UnhandledExceptionFilter",
+        "UpnpAVServerSearchDestroy",
+        "UpnpAVServerSearchDoWork",
+        "UpnpAVServerSearchGetNextServer",
+        "UpnpAVServerSearchInitialize",
+        "UpnpAVServerSearchStart",
+        "UsbdAddDeviceComplete",
+        "UsbdCallAndBlockOnDpcRoutine",
+        "UsbdCancelAsyncTransfer",
+        "UsbdCancelTimer",
+        "UsbdEnableDisableRootHubPort",
+        "UsbdGetDeviceDescriptor",
+        "UsbdGetDeviceRootPortType",
+        "UsbdGetDeviceSpeed",
+        "UsbdGetDeviceTopology",
+        "UsbdGetEndpointDescriptor",
+        "UsbdGetNatalHardwareVersion",
+        "UsbdGetNatalHub",
+        "UsbdGetPortDeviceNode",
+        "UsbdGetRequiredDrivers",
+        "UsbdGetRootHubDeviceNode",
+        "UsbdIsDeviceAuthenticated",
+        "UsbdNatalHubRegisterNotificationCallback",
+        "UsbdOpenDefaultEndpoint",
+        "UsbdOpenEndpoint",
+        "UsbdQueueAsyncTransfer",
+        "UsbdQueueCloseDefaultEndpoint",
+        "UsbdQueueCloseEndpoint",
+        "UsbdQueueIsochTransfer",
+        "UsbdRegisterDriverObject",
+        "UsbdRemoveDeviceComplete",
+        "UsbdResetDevice",
+        "UsbdResetEndpoint",
+        "UsbdSetTimer",
+        "UsbdTitleDriverResetAllUnrecognizedPorts",
+        "UsbdTitleDriverSetUnrecognizedPort",
+        "UsbdUnregisterDriverObject",
+        "VdEnableClosedCaption",
+        "VdEnableHDCP",
+        "VdEnableWMAProOverHDMI",
+        "VdEnumerateVideoModes",
+        "VdGenerateGPUCSCCoefficients",
+        "VdGet3dVideoFormat",
+        "VdGetClosedCaptionReadyStatus",
+        "VdGetDisplayDiscoveryData",
+        "VdGetOption",
+        "VdGetWSS2Data",
+        "VdQueryRealVideoMode",
+        "VdQueryVideoCapabilities",
+        "VdReadEEDIDBlock",
+        "VdReadWriteHSIOCalibrationFlag",
+        "VdRegisterHDCPNotification",
+        "VdRegisterXamGraphicsNotification",
+        "VdSendClosedCaptionData",
+        "VdSet3dVideoFormat",
+        "VdSetCGMSState",
+        "VdSetHDCPRevocationList",
+        "VdSetOption",
+        "VdSetSCMSState",
+        "VdSetStudioRGBMode",
+        "VdSetWSS2Data",
+        "VdStartDisplayDiscovery",
+        "VeSetHandlers",
+        "VgcHandler_SetHandlers",
+        "VvcHandlerCancelTransfers",
+        "VvcHandlerRetrieveVoiceExtension",
+        "WaitForSingleObject",
+        "WaitForSingleObjectEx",
+        "WideCharToMultiByte",
+        "WifiBeginAuthentication",
+        "WifiCalculateRegulatoryDomain",
+        "WifiChannelToFrequency",
+        "WifiCheckCounterMeasures",
+        "WifiChooseAuthenCipherSetFromBSSID",
+        "WifiCompleteAuthentication",
+        "WifiDeduceNetworkType",
+        "WifiGetAssociationIE",
+        "WifiOnMICError",
+        "WifiPrepareAuthenticationContext",
+        "WifiRecvEAPOLPacket",
+        "WifiSelectAdHocChannel",
+        "WriteFile",
+        "XAudioBeginDigitalBypassMode",
+        "XAudioCaptureRenderDriverFrame",
+        "XAudioEnableDucker",
+        "XAudioEndDigitalBypassMode",
+        "XAudioGetDuckerAttackTime",
+        "XAudioGetDuckerHoldTime",
+        "XAudioGetDuckerLevel",
+        "XAudioGetDuckerReleaseTime",
+        "XAudioGetDuckerThreshold",
+        "XAudioGetRenderDriverThread",
+        "XAudioGetRenderDriverTic",
+        "XAudioGetSpeakerConfig",
+        "XAudioGetUnderrunCount",
+        "XAudioGetVoiceCategoryVolume",
+        "XAudioGetVoiceCategoryVolumeChangeMask",
+        "XAudioIsDuckerEnabled",
+        "XAudioOverrideSpeakerConfig",
+        "XAudioQueryDriverPerformance",
+        "XAudioRegisterRenderDriverClient",
+        "XAudioRegisterRenderDriverMECClient",
+        "XAudioRenderDriverInitialize",
+        "XAudioRenderDriverLock",
+        "XAudioSetDuckerAttackTime",
+        "XAudioSetDuckerHoldTime",
+        "XAudioSetDuckerLevel",
+        "XAudioSetDuckerReleaseTime",
+        "XAudioSetDuckerThreshold",
+        "XAudioSetProcessFrameCallback",
+        "XAudioSetSpeakerConfig",
+        "XAudioSetVoiceCategoryVolume",
+        "XAudioSubmitDigitalPacket",
+        "XAudioSubmitRenderDriverFrame",
+        "XAudioSuspendRenderDriverClients",
+        "XAudioUnregisterRenderDriverClient",
+        "XAudioUnregisterRenderDriverMECClient",
+        "XAutomationpBindController",
+        "XAutomationpInputPress",
+        "XAutomationpInputSetState",
+        "XAutomationpInputXenonButton",
+        "XAutomationpUnbindController",
+        "XCustomBroadcastActionEvent",
+        "XCustomBroadcastGamercardEvent",
+        "XCustomGetBannerImage",
+        "XCustomGetCurrentGamercard",
+        "XCustomGetLastActionPress",
+        "XCustomGetLastActionPressEx",
+        "XCustomRegisterDynamicActions",
+        "XCustomSetAction",
+        "XCustomSetDynamicActions",
+        "XCustomUnregisterDynamicActions",
+        "XDebugError",
+        "XDebugWarning",
+        "XDebugWarning_",
+        "XFriendsCreateEnumerator",
+        "XGetAVPack",
+        "XGetDisplaySize",
+        "XGetGameRegion",
+        "XGetLanguage",
+        "XGetOverlappedExtendedError",
+        "XGetOverlappedResult",
+        "XGetSSLCertBypassEnabled",
+        "XGetVideoCapabilities",
+        "XGetVideoFlags",
+        "XGetVideoStandard",
+        "XInputdControl",
+        "XInputdFFCancelIo",
+        "XInputdFFDeviceControl",
+        "XInputdFFEffectOperation",
+        "XInputdFFGetDeviceInfo",
+        "XInputdFFSetDeviceGain",
+        "XInputdFFSetEffect",
+        "XInputdFFSetRumble",
+        "XInputdFFUpdateEffect",
+        "XInputdGetDevicePid",
+        "XInputdGetDeviceStats",
+        "XInputdGetFailedConnectionOrBind",
+        "XInputdGetLastTextInputTime",
+        "XInputdGetTextDeviceKeyLocks",
+        "XInputdNotify",
+        "XInputdPassThroughRFCommand",
+        "XInputdPowerDownDevice",
+        "XInputdRawState",
+        "XInputdReadTextKeystroke",
+        "XInputdResetDevice",
+        "XInputdSendStayAliveRequest",
+        "XInputdSetFailedConnectionOrBindCallback",
+        "XInputdSetMinMaxAuthDelay",
+        "XInputdSetRFPowerMode",
+        "XInputdSetRadioFrequency",
+        "XInputdSetRingOfLight",
+        "XInputdSetTextDeviceKeyLocks",
+        "XInputdSetTextMessengerIndicator",
+        "XInputdSetWifiChannel",
+        "XMABlockWhileInUse",
+        "XMACreateContext",
+        "XMADisableContext",
+        "XMAEnableContext",
+        "XMAGetInputBufferReadOffset",
+        "XMAGetOutputBufferReadOffset",
+        "XMAGetOutputBufferWriteOffset",
+        "XMAGetPacketMetadata",
+        "XMAInitializeContext",
+        "XMAIsInputBuffer0Valid",
+        "XMAIsInputBuffer1Valid",
+        "XMAIsOutputBufferValid",
+        "XMAReleaseContext",
+        "XMASetInputBuffer0",
+        "XMASetInputBuffer0Valid",
+        "XMASetInputBuffer1",
+        "XMASetInputBuffer1Valid",
+        "XMASetInputBufferReadOffset",
+        "XMASetLoopData",
+        "XMASetOutputBufferReadOffset",
+        "XMASetOutputBufferValid",
+        "XMPRegisterCodec",
+        "XMemAlloc",
+        "XMemCpy",
+        "XMemCpyStreaming",
+        "XMemFree",
+        "XMemSet",
+        "XMemSize",
+        "XMsgAcquireAsyncMessageFromOverlapped",
+        "XMsgInProcessCall",
+        "XMsgProcessRequest",
+        "XMsgReleaseAsyncMessageToOverlapped",
+        "XMsgStartIORequestEx",
+        "XMsgSystemProcessCall",
+        "XNetLogonClearTicketCaches",
+        "XNetLogonGetDnsString",
+        "XNetLogonGetExtendedStatus",
+        "XNetLogonGetFlowToken",
+        "XNetLogonGetLastUPnPStatus",
+        "XNetLogonGetLoggedOnUsers",
+        "XNetLogonGetMachineID",
+        "XNetLogonGetNatType",
+        "XNetLogonGetServiceInfo",
+        "XNetLogonGetServiceNetworkID",
+        "XNetLogonGetState",
+        "XNetLogonGetTicketOpt",
+        "XNetLogonGetTitleID",
+        "XNetLogonGetTitleVersion",
+        "XNetLogonGetUserPrivileges",
+        "XNetLogonInitOverrideInfo",
+        "XNetLogonSetConsoleCertificate",
+        "XNetLogonSetTicketOpt",
+        "XNetLogonSetTitleID",
+        "XNetLogonTaskClose",
+        "XNetLogonTaskContinue",
+        "XNetLogonTaskStart",
+        "XNotifyBroadcast",
+        "XNotifyQueueUIEx",
+        "XNotifyRegisterArea",
+        "XOnlinepFriendsAcceptRequest",
+        "XOnlinepFriendsRejectRequest",
+        "XOnlinepFriendsRemove",
+        "XOnlinepFriendsRequest",
+        "XRegisterThreadNotifyRoutine",
+        "XTLGetLanguageV2",
+        "XTLGetLocaleV1",
+        "XTestOnlineIsConnectedToLive",
+        "XUsbcamCreate",
+        "XUsbcamDestroy",
+        "XUsbcamGetConfig",
+        "XUsbcamGetState",
+        "XUsbcamGetView",
+        "XUsbcamReadFrame",
+        "XUsbcamReset",
+        "XUsbcamSetCaptureMode",
+        "XUsbcamSetConfig",
+        "XUsbcamSetView",
+        "XUsbcamSnapshot",
+        "XVoicedActivate",
+        "XVoicedClose",
+        "XVoicedGetBatteryStatus",
+        "XVoicedGetDirectionalData",
+        "XVoicedIsActiveProcess",
+        "XVoicedSendVPort",
+        "XVoicedSubmitPacket",
+        "XamAccountRecoveryGetProgress",
+        "XamAccountRecoveryGetSetTitleSyncTime",
+        "XamAccountRecoveryRecoverAllProfileData",
+        "XamAccountRecoveryRecoverTitle",
+        "XamActivateCounterMeasure",
+        "XamAllocDevkitHeapAvailable",
+        "XamAllocFreeIPTVHeap",
+        "XamAllocHeapFreeSpace",
+        "XamAllocMountIPTVHeap",
+        "XamAllocUnmountIPTVHeap",
+        "XamAppAllocateInterappWorkspace",
+        "XamAppAllocateInterappWorkspaceEx",
+        "XamAppFreeInterappWorkspace",
+        "XamAppGetInterappWorkspace",
+        "XamAppGetSessionId",
+        "XamAppLoad",
+        "XamAppLoadPass2SysApps",
+        "XamAppReinitialize",
+        "XamAppReportError",
+        "XamAppRequestLoad",
+        "XamAppRequestLoadEx",
+        "XamAppSetTestOption",
+        "XamAppUnloadSelf",
+        "XamAppUnloadStack",
+        "XamAppUnrequestLoad",
+        "XamAskUserForCSVDrainagePermission",
+        "XamAvatarBeginEnumAssets",
+        "XamAvatarEndEnumAssets",
+        "XamAvatarEnumAssets",
+        "XamAvatarGenerateMipMaps",
+        "XamAvatarGetAssetBinary",
+        "XamAvatarGetAssetIcon",
+        "XamAvatarGetAssets",
+        "XamAvatarGetAssetsResultSize",
+        "XamAvatarGetInstalledAssetPackageDescription",
+        "XamAvatarGetInstrumentation",
+        "XamAvatarGetManifestLocalUser",
+        "XamAvatarGetManifestsByXuid",
+        "XamAvatarGetMetadataRandom",
+        "XamAvatarGetMetadataSignedOutProfile",
+        "XamAvatarGetMetadataSignedOutProfileCount",
+        "XamAvatarInitialize",
+        "XamAvatarLoadAnimation",
+        "XamAvatarManifestGetBodyType",
+        "XamAvatarReinstallAwardedAsset",
+        "XamAvatarSetCustomAsset",
+        "XamAvatarSetManifest",
+        "XamAvatarSetMocks",
+        "XamAvatarShutdown",
+        "XamAvatarWearNow",
+        "XamBackgroundDownloadBindItems",
+        "XamBackgroundDownloadCacheLegacyMappingInfo",
+        "XamBackgroundDownloadClearItems",
+        "XamBackgroundDownloadDoFail",
+        "XamBackgroundDownloadGetActiveItem",
+        "XamBackgroundDownloadGetForegroundPriority",
+        "XamBackgroundDownloadGetItems",
+        "XamBackgroundDownloadGetLegacyId",
+        "XamBackgroundDownloadGetLegacyMappingInfo",
+        "XamBackgroundDownloadGetMode",
+        "XamBackgroundDownloadGetPollingActive",
+        "XamBackgroundDownloadGetUnexpectedChangeCount",
+        "XamBackgroundDownloadHistoryGetItem",
+        "XamBackgroundDownloadIsEnabled",
+        "XamBackgroundDownloadIsItemForThisConsole",
+        "XamBackgroundDownloadItemAdd",
+        "XamBackgroundDownloadItemGetHistoryStatus",
+        "XamBackgroundDownloadItemGetHistoryStatusEx",
+        "XamBackgroundDownloadItemGetStatus",
+        "XamBackgroundDownloadItemGetStatusAsync",
+        "XamBackgroundDownloadItemGetStatusEx",
+        "XamBackgroundDownloadItemMakeFirst",
+        "XamBackgroundDownloadItemModify",
+        "XamBackgroundDownloadItemRemove",
+        "XamBackgroundDownloadItemSetHistoryStatus",
+        "XamBackgroundDownloadItemToContentData",
+        "XamBackgroundDownloadNetworkStorageEnable",
+        "XamBackgroundDownloadNetworkStorageGetProgress",
+        "XamBackgroundDownloadNetworkStorageIsEnabled",
+        "XamBackgroundDownloadNetworkStorageIsRunning",
+        "XamBackgroundDownloadNetworkStorageOnContentChange",
+        "XamBackgroundDownloadNetworkStorageRegisterChangeCallback",
+        "XamBackgroundDownloadSelectDevice",
+        "XamBackgroundDownloadSetForegroundPriority",
+        "XamBackgroundDownloadSetMode",
+        "XamBackgroundDownloadSetPollingActive",
+        "XamBase64Decode",
+        "XamBeginDemand",
+        "XamBuildDynamicResourceLocator",
+        "XamBuildGamercardResourceLocator",
+        "XamBuildLegacySystemResourceLocator",
+        "XamBuildResourceLocator",
+        "XamBuildSharedSystemResourceLocator",
+        "XamBuildXamResourceLocator",
+        "XamCacheCloseFile",
+        "XamCacheDeleteFile",
+        "XamCacheDeleteFileByString",
+        "XamCacheFetchFile",
+        "XamCacheFetchFileByString",
+        "XamCacheIntegrityCheck",
+        "XamCacheOpenFile",
+        "XamCacheRenameFile",
+        "XamCacheReset",
+        "XamCacheStoreFile",
+        "XamCacheStoreFileByString",
+        "XamCertDecode",
+        "XamCertDecodeRsaPublicKey",
+        "XamCertGetSerialNumber",
+        "XamCertValidateStruct",
+        "XamClearTitle",
+        "XamCodeCoverageFileClose",
+        "XamCodeCoverageFileLseek",
+        "XamCodeCoverageFileOpen",
+        "XamCodeCoverageFileRead",
+        "XamCodeCoverageFileWrite",
+        "XamCompleteDemand",
+        "XamContentAddCacheDevice",
+        "XamContentAggregateCreateEnumerator",
+        "XamContentClose",
+        "XamContentClosePackageFile",
+        "XamContentCopyInternal",
+        "XamContentCreate",
+        "XamContentCreateAndMountPackage",
+        "XamContentCreateEnumeratorInternal",
+        "XamContentCreateEx",
+        "XamContentCreateInternal",
+        "XamContentDelete",
+        "XamContentDeleteInternal",
+        "XamContentDeviceCheckUpdates",
+        "XamContentDismountAndClosePackage",
+        "XamContentDuplicateFileHandle",
+        "XamContentExistsOnDeviceInternal",
+        "XamContentFlushPackage",
+        "XamContentGetAttributesInternal",
+        "XamContentGetDeviceData",
+        "XamContentGetDeviceSerialNumber",
+        "XamContentGetDeviceVolumePath",
+        "XamContentGetHeaderInternal",
+        "XamContentGetLocalizedDeviceData",
+        "XamContentGetLocalizedString",
+        "XamContentGetMetaDataInternal",
+        "XamContentGetMountedPackageByRootName",
+        "XamContentGetOnlineCreator",
+        "XamContentInstall",
+        "XamContentInstallInternal",
+        "XamContentIsGameInstalledToHDD",
+        "XamContentLaunchImage",
+        "XamContentLaunchImageFromFileInternal",
+        "XamContentLaunchImageInternal",
+        "XamContentLaunchImageInternalEx",
+        "XamContentLockUnlockPackageHeaders",
+        "XamContentMountInstalledGame",
+        "XamContentMountPackage",
+        "XamContentMoveInternal",
+        "XamContentOpenFile",
+        "XamContentOpenFileInternal",
+        "XamContentOpenPackageFile",
+        "XamContentQueryLicenseInternal",
+        "XamContentRegisterChangeCallback",
+        "XamContentRemoveCacheDevice",
+        "XamContentResolveInternal",
+        "XamContentSetAttributes",
+        "XamContentSetMediaMetaDataInternal",
+        "XamContentSetThumbnailInternal",
+        "XamContentWritePackageHeader",
+        "XamConvertEmoticons",
+        "XamCopyFile",
+        "XamCreateEnumeratorHandle",
+        "XamCustomGetCurrentActions",
+        "XamDataCenterGetDhcpOptionResponseHostnameAndPort",
+        "XamDataCenterLog",
+        "XamDataCenterLogEvent",
+        "XamDataCenterShowForceSignInMessage",
+        "XamDbgSetBreakLevel",
+        "XamDbgSetOutputLevel",
+        "XamDeactivateCounterMeasure",
+        "XamDebugGetBackURI",
+        "XamDebugGetURISchemeCount",
+        "XamDebugGetURISchemeInfo",
+        "XamDecompressPNGToTexture",
+        "XamDeleteFile",
+        "XamDemand",
+        "XamDestroyGameTileCache",
+        "XamDevAuthSetFault",
+        "XamDevAuthSetFaultEx",
+        "XamDeviceRemap",
+        "XamDoesOmniNeedConfiguration",
+        "XamDownloadInSingleItemMode",
+        "XamDownloadMarketplaceStoresList",
+        "XamDownloadSingleItem",
+        "XamEnableInactivityProcessing",
+        "XamEnableNatalPlayback",
+        "XamEnableNuiAutomation",
+        "XamEnableOverdraw",
+        "XamEnableSystemAppInput",
+        "XamEtxFlushLogs",
+        "XamExecuteChallenge",
+        "XamExecutingOnBehalfOfTitle",
+        "XamFamilyAddParentalExemptionToList",
+        "XamFamilyGetMembers",
+        "XamFamilyIsParentalValidationRequired",
+        "XamFeatureEnableDisable",
+        "XamFeatureEnforceImageBudget",
+        "XamFeatureSetMask",
+        "XamFindHUDElementByXuiId",
+        "XamFindOrCreateInternalPassportAccount",
+        "XamFirstRunExperienceShouldRun",
+        "XamFitnessAddBodyProfileRecord",
+        "XamFitnessAddFitnessEvent",
+        "XamFitnessClearAll",
+        "XamFitnessClearBodyProfileRecords",
+        "XamFitnessContainsFitnessData",
+        "XamFitnessConvertByteMetToFloatMet",
+        "XamFitnessConvertFloatMetToByteMet",
+        "XamFitnessCreateFitnessEventEnumerator",
+        "XamFitnessGetAllBodyProfileRecords",
+        "XamFitnessGetAllTitleSummaries",
+        "XamFitnessGetCurrentBodyProfileRecord",
+        "XamFitnessGetOverallSummary",
+        "XamFitnessGetPrivacySettings",
+        "XamFitnessGetSuggestedPrivacySettings",
+        "XamFitnessGetSyncStatus",
+        "XamFitnessGetTitleSummaries",
+        "XamFitnessGetTitleSummary",
+        "XamFitnessInitialize",
+        "XamFitnessInitializeForOneUser",
+        "XamFitnessMsgTimeToSystemTime",
+        "XamFitnessSystemTimeToMsgTime",
+        "XamFitnessUnInitialize",
+        "XamFlushAgraTemperatureReport",
+        "XamFormatCurrency",
+        "XamFormatDateString",
+        "XamFormatMessage",
+        "XamFormatSystemDateString",
+        "XamFormatTimeString",
+        "XamFreeToken",
+        "XamGetActiveCounterMeasures",
+        "XamGetActiveDashAppInfo",
+        "XamGetAdaptersCollection",
+        "XamGetAppliesTo",
+        "XamGetCachedGamerTag",
+        "XamGetCachedGamerTagW",
+        "XamGetCachedTitleName",
+        "XamGetCachedTitleNameEx",
+        "XamGetClosedCaptioningSettings",
+        "XamGetClosedCaptioningState",
+        "XamGetConsoleFriendlyName",
+        "XamGetCountry",
+        "XamGetCountryFromOnlineCountry",
+        "XamGetCountryString",
+        "XamGetCurrencyFormat",
+        "XamGetCurrentDemand",
+        "XamGetCurrentSystemOnlineManifestRevision",
+        "XamGetCurrentTitleId",
+        "XamGetDashBackstackData",
+        "XamGetDashBackstackNodesCount",
+        "XamGetDashContext",
+        "XamGetDashContextEx",
+        "XamGetDefaultImage",
+        "XamGetDefaultSystemImage",
+        "XamGetDvrStorage",
+        "XamGetErrorStringFromWebService",
+        "XamGetExecutionId",
+        "XamGetGameRatings",
+        "XamGetGamerTileKeyFromGamertag",
+        "XamGetHUDElementByAutoId",
+        "XamGetHUDElementByPath",
+        "XamGetHudContext",
+        "XamGetLanguage",
+        "XamGetLanguageFromOnlineLanguage",
+        "XamGetLanguageLocaleFallbackString",
+        "XamGetLanguageLocaleString",
+        "XamGetLanguageString",
+        "XamGetLanguageTypeface",
+        "XamGetLanguageTypefacePatch",
+        "XamGetLastActiveUserData",
+        "XamGetLiveHiveValueA",
+        "XamGetLiveHiveValueDuringLogonAttemptA",
+        "XamGetLiveHiveValueDuringLogonAttemptExA",
+        "XamGetLiveHiveValueW",
+        "XamGetLocale",
+        "XamGetLocaleDateFormat",
+        "XamGetLocaleEx",
+        "XamGetLocaleFromOnlineCountry",
+        "XamGetLocaleString",
+        "XamGetLocaleTimeFormat",
+        "XamGetModernPresence",
+        "XamGetModernPresenceImageUrl",
+        "XamGetModernPresenceWorkspaceSize",
+        "XamGetOnlineCountryFeatures",
+        "XamGetOnlineCountryFromLocale",
+        "XamGetOnlineCountryString",
+        "XamGetOnlineLanguageAndCountry",
+        "XamGetOnlineLanguageAndCountryString",
+        "XamGetOnlineLanguageString",
+        "XamGetOnlineSchema",
+        "XamGetPasscodeKeyFromVirtualKey",
+        "XamGetPrivateEnumStructureFromHandle",
+        "XamGetRootObj",
+        "XamGetSTSTokenCache",
+        "XamGetSecurityViolationsDetected",
+        "XamGetServiceEndpoint",
+        "XamGetSingleModernPresence",
+        "XamGetStagingMode",
+        "XamGetStoreFront",
+        "XamGetTLSConfig",
+        "XamGetToken",
+        "XamGetUserBalance",
+        "XamGetUserInMemoryWindowsLiveCreds",
+        "XamGetUserNeedTFA",
+        "XamGetUserPresetWindowsLiveCreds",
+        "XamGetUserShowMessengerFriends",
+        "XamGetWCNConfigFile",
+        "XamGetXSTSTokenExpiryPeriodMS",
+        "XamGetXTweakManager",
+        "XamHudGetUserIndex",
+        "XamHudSetUserIndex",
+        "XamInactivityEnablePowerDown",
+        "XamInactivityGetInactivityInterruptTime",
+        "XamInactivityGetLastActivityTime",
+        "XamInactivitySetDetectionTaskPeriod",
+        "XamInactivitySetInactivityInterruptTime",
+        "XamInitializeGameTileCache",
+        "XamInputControl",
+        "XamInputGetCapabilitiesEx",
+        "XamInputGetDeviceStats",
+        "XamInputGetFailedConnectionOrBind",
+        "XamInputGetKeyLocks",
+        "XamInputGetKeystrokeEx",
+        "XamInputGetKeystrokeHud",
+        "XamInputGetKeystrokeHudEx",
+        "XamInputNonControllerGetRaw",
+        "XamInputNonControllerGetRawEx",
+        "XamInputNonControllerSetRaw",
+        "XamInputNonControllerSetRawEx",
+        "XamInputRawState",
+        "XamInputResetLayoutKeyboard",
+        "XamInputSendStayAliveRequest",
+        "XamInputSendXenonButtonPress",
+        "XamInputSetKeyLocks",
+        "XamInputSetKeyboardTranslationHud",
+        "XamInputSetLayoutKeyboard",
+        "XamInputSetMinMaxAuthDelay",
+        "XamInputSetTextMessengerIndicator",
+        "XamInputToggleKeyLocks",
+        "XamInstrumentationDebugConfig",
+        "XamInstrumentationGetSourceConfig",
+        "XamInstrumentationLogEvent",
+        "XamInstrumentationLogEventEx",
+        "XamIptvGetServiceName",
+        "XamIptvUninstall",
+        "XamIsAnySecurityViolationDetected",
+        "XamIsBackgroundSceneInTransition",
+        "XamIsCSVDrainageSupported",
+        "XamIsCounterMeasureActivated",
+        "XamIsCurrentTitleDash",
+        "XamIsCurrentTitleDatacenterClient",
+        "XamIsCurrentTitleDatacenterDash",
+        "XamIsCurrentTitleIptv",
+        "XamIsDataCenterMode",
+        "XamIsDvrRecording",
+        "XamIsGuideDisabled",
+        "XamIsIptvEnabled",
+        "XamIsMessageBoxActive",
+        "XamIsNatalPlaybackEnabled",
+        "XamIsNetworkCaptivePortal",
+        "XamIsNuiAutomationEnabled",
+        "XamIsNuiUIActive",
+        "XamIsOnPrivateNetwork",
+        "XamIsOptionalMediaUpdateInstalled",
+        "XamIsScreenSaverActive",
+        "XamIsSecurityViolationDetected",
+        "XamIsSysUiInvokedByTitle",
+        "XamIsSysUiInvokedByXenonButton",
+        "XamIsSystemExperienceTitleId",
+        "XamIsSystemTitleId",
+        "XamIsUIThread",
+        "XamIsUserUsingMetricSystem",
+        "XamIsXbox1TitleId",
+        "XamKinectGetHardwareType",
+        "XamLaunchAvatarEditor",
+        "XamLaunchURI",
+        "XamLiveBaseConfigureInMemoryMockResponse",
+        "XamLoadExtraAVCodecs2",
+        "XamLoadSysApp",
+        "XamLoaderGetClearCache",
+        "XamLoaderGetCurrentTitleD3DVersion",
+        "XamLoaderGetGameInfo",
+        "XamLoaderGetLogonTitle",
+        "XamLoaderGetMediaInfo",
+        "XamLoaderGetMediaInfoEx",
+        "XamLoaderGetPriorTitleId",
+        "XamLoaderGetState",
+        "XamLoaderIsKinectUIPreferredForLogonTitle",
+        "XamLoaderIsTitleTerminatePending",
+        "XamLoaderLaunchTitleForReason",
+        "XamLoaderLaunchTitleOnDvd",
+        "XamLoaderRebootToDash",
+        "XamLoaderRebootToServerDash",
+        "XamLoaderRegisterLaunchRequestCallback",
+        "XamLoaderSetClearCache",
+        "XamLoaderSetGameInfo",
+        "XamLoaderSetSpindleSpeed",
+        "XamLoaderShouldConfirmReboot",
+        "XamLocateTitle",
+        "XamLogLocalizationEtx",
+        "XamLookupCommonStringByIndex",
+        "XamLrcEncryptDecryptTitleMessage",
+        "XamLrcGetInput",
+        "XamLrcGetInputWithSeek",
+        "XamLrcKeyboardApplyTextChange",
+        "XamLrcKeyboardGetInput",
+        "XamLrcKeyboardGetRequiredBufferSize",
+        "XamLrcKeyboardRegister",
+        "XamLrcKeyboardUnregister",
+        "XamLrcKeyboardUpdateText",
+        "XamLrcKeyboardValidateTextChange",
+        "XamLrcLogError",
+        "XamLrcLogSessionSummary",
+        "XamLrcSetMediaState",
+        "XamLrcSetTitlePort",
+        "XamLrcVerifyClientId",
+        "XamMarkInternalAccountTrustedOnConsole",
+        "XamMarketplaceAcquireFreeContent",
+        "XamMediaVerificationClose",
+        "XamMediaVerificationCreate",
+        "XamMediaVerificationFailedBlocks",
+        "XamMediaVerificationInject",
+        "XamMediaVerificationVerify",
+        "XamMoveFile",
+        "XamMuteSound",
+        "XamNatalDeviceAudioCalibrate",
+        "XamNavigate",
+        "XamNavigateBack",
+        "XamNetworkStatusAddAddress",
+        "XamNetworkStatusGetInformation",
+        "XamNetworkStorageAppLauncherLaunchIfRunning",
+        "XamNetworkStorageCheckOutTitle",
+        "XamNetworkStorageCreateCacheOnDevice",
+        "XamNetworkStorageDeleteCacheOnDevice",
+        "XamNetworkStorageDeviceHasCacheFile",
+        "XamNetworkStorageGetBackingDevice",
+        "XamNetworkStorageGetLastSyncTime",
+        "XamNetworkStorageGetNetworkDevice",
+        "XamNetworkStorageGetStatus",
+        "XamNetworkStorageGetTitleProperties",
+        "XamNetworkStorageGetUserLastError",
+        "XamNetworkStorageGetUserNetworkSyncTime",
+        "XamNetworkStorageGetUserProperties",
+        "XamNetworkStorageHasUserEnabledStorage",
+        "XamNetworkStorageIsCheckingSyncStates",
+        "XamNetworkStorageIsEnabledInLiveHive",
+        "XamNetworkStorageIsSupportedContentType",
+        "XamNetworkStorageIsTitleExempt",
+        "XamNetworkStorageIsUserInSync",
+        "XamNetworkStorageLockFile",
+        "XamNetworkStorageOnSigninChanged",
+        "XamNetworkStorageOnUserSyncChange",
+        "XamNetworkStorageSetTestMock",
+        "XamNetworkStorageSetTitleProperties",
+        "XamNetworkStorageSetUserInSync",
+        "XamNetworkStorageShouldHideFromTitle",
+        "XamNetworkStorageSignInTestMock",
+        "XamNetworkStorageUserHasPrivilege",
+        "XamNetworkStorageUserNeedsToSync",
+        "XamNotifyCreateListenerInternal",
+        "XamNotifyCreateListenerRangeInternal",
+        "XamNotifyDelayUIInternal",
+        "XamNuiCameraAdjustTilt",
+        "XamNuiCameraElevationAutoTilt",
+        "XamNuiCameraElevationGetAngle",
+        "XamNuiCameraElevationReverseAutoTilt",
+        "XamNuiCameraElevationSetAngle",
+        "XamNuiCameraElevationSetCallback",
+        "XamNuiCameraElevationStopMovement",
+        "XamNuiCameraGetTiltControllerType",
+        "XamNuiCameraRememberFloor",
+        "XamNuiCameraSetFlags",
+        "XamNuiCameraTiltGetStatus",
+        "XamNuiCameraTiltReportStatus",
+        "XamNuiCameraTiltSetCallback",
+        "XamNuiEnableChatMic",
+        "XamNuiGetCameraIntrinsics",
+        "XamNuiGetDepthCalibration",
+        "XamNuiGetDeviceSerialNumber",
+        "XamNuiGetDeviceStatus",
+        "XamNuiGetFanRate",
+        "XamNuiGetLoadedDepthCalibration",
+        "XamNuiGetSupportString",
+        "XamNuiGetSystemGestureControl",
+        "XamNuiGetTrueColorInfo",
+        "XamNuiHudEnableInputFilter",
+        "XamNuiHudGetEngagedEnrollmentIndex",
+        "XamNuiHudGetEngagedTrackingID",
+        "XamNuiHudGetInitializeFlags",
+        "XamNuiHudGetVersions",
+        "XamNuiHudInterpretFrame",
+        "XamNuiHudIsEnabled",
+        "XamNuiHudSetEngagedTrackingID",
+        "XamNuiIdentityAbort",
+        "XamNuiIdentityEnrollForSignIn",
+        "XamNuiIdentityGetColorTexture",
+        "XamNuiIdentityGetEnrollmentInfo",
+        "XamNuiIdentityGetQualityFlags",
+        "XamNuiIdentityGetQualityFlagsMessage",
+        "XamNuiIdentityGetSessionId",
+        "XamNuiIdentityIdentifyWithBiometric",
+        "XamNuiIdentityUnenroll",
+        "XamNuiIsChatMicEnabled",
+        "XamNuiIsDeviceReady",
+        "XamNuiNatalCameraUpdateComplete",
+        "XamNuiNatalCameraUpdateStarting",
+        "XamNuiPlayerEngagementUpdate",
+        "XamNuiSetForceDeviceOff",
+        "XamNuiSkeletonGetBestSkeletonIndex",
+        "XamNuiSkeletonScoreUpdate",
+        "XamNuiStoreDepthCalibration",
+        "XamOfflineTimerForceQuery",
+        "XamOfflineTimerGetContractData",
+        "XamOfflineTimerGetData",
+        "XamOfflineTimerGetTimeRemaining",
+        "XamOfflineTimerInitialize",
+        "XamOfflineTimerIsEnabled",
+        "XamOfflineTimerIsRunning",
+        "XamOfflineTimerResume",
+        "XamOfflineTimerSetData",
+        "XamOfflineTimerShutdown",
+        "XamOfflineTimerSuspend",
+        "XamOverrideHudOpenType",
+        "XamPackageManagerDeleteExtendedPartition",
+        "XamPackageManagerFindPackageContainingIndexedXEX",
+        "XamPackageManagerGetAuthoritativeManifestVersion",
+        "XamPackageManagerGetExperienceMode",
+        "XamPackageManagerGetFeatureRequiresUpdateStrings",
+        "XamPackageManagerGetFilePathW",
+        "XamPackageManagerGetFileSize",
+        "XamPackageManagerHasExtendedPartition",
+        "XamPackageManagerReinitialize",
+        "XamParseGamerTileKey",
+        "XamPartyAddLocalUsers",
+        "XamPartyAutomationInprocCall",
+        "XamPartyCreate",
+        "XamPartyGetAccessLevel",
+        "XamPartyGetBandwidth",
+        "XamPartyGetFormation",
+        "XamPartyGetInfo",
+        "XamPartyGetInfoEx",
+        "XamPartyGetJoinable",
+        "XamPartyGetNetworkCounters",
+        "XamPartyGetRoutingTable",
+        "XamPartyGetState",
+        "XamPartyGetUserList",
+        "XamPartyGetUserListInternal",
+        "XamPartyIsCoordinator",
+        "XamPartyJoin",
+        "XamPartyJoinEx",
+        "XamPartyKickUser",
+        "XamPartyLeave",
+        "XamPartyOverrideNatType",
+        "XamPartyRemoveLocalUsers",
+        "XamPartySendGameInvites",
+        "XamPartySendInvite",
+        "XamPartySendInviteDeprecated",
+        "XamPartySetConnectivityGraph",
+        "XamPartySetCustomData",
+        "XamPartySetJoinable",
+        "XamPartySetTestDelay",
+        "XamPartySetTestFlags",
+        "XamPixSetDirtyCounters",
+        "XamPlayTimerForceNotification",
+        "XamPlayTimerFormatDurationString",
+        "XamPlayTimerGetData",
+        "XamPlayTimerGetNextResetDate",
+        "XamPlayTimerGetTimeRemaining",
+        "XamPlayTimerIsEnabled",
+        "XamPlayTimerIsRunning",
+        "XamPlayTimerRefreshResetDate",
+        "XamPlayTimerResume",
+        "XamPlayTimerSetData",
+        "XamPlayTimerSuspend",
+        "XamPlayTimerUpdateTimeRemaining",
+        "XamPlayToCancelGetRequest",
+        "XamPlayToCompleteRequest",
+        "XamPlayToGetRequest",
+        "XamPlayToRegister",
+        "XamPlayToReportPlaybackState",
+        "XamPlayToUnregister",
+        "XamPmdIdentify",
+        "XamPmdReadReport",
+        "XamPmdSendCommand",
+        "XamPngDecode",
+        "XamPngEncode",
+        "XamPngEncodeEx",
+        "XamPrepareGamerTiles",
+        "XamProfileClose",
+        "XamProfileControlPec",
+        "XamProfileCreate",
+        "XamProfileCreateEnumerator",
+        "XamProfileDelete",
+        "XamProfileEnumerate",
+        "XamProfileFindAccount",
+        "XamProfileGetCachedWindowsLiveEmail",
+        "XamProfileGetCreationStatus",
+        "XamProfileGetLastSync",
+        "XamProfileGetLiveLegalLocale",
+        "XamProfileGetLocalTitleCount",
+        "XamProfileIsSaveWindowsLiveCredsEnabled",
+        "XamProfileLoadAccountInfo",
+        "XamProfileLoadWindowsLiveCredentials",
+        "XamProfileOpen",
+        "XamProfileRecoverTitle",
+        "XamProfileRenameAccount",
+        "XamProfileSaveAccountInfo",
+        "XamProfileSaveWindowsLiveCredentials",
+        "XamProfileSetCachedWindowsLiveEmail",
+        "XamProfileSetSaveWindowsLiveCredsEnabled",
+        "XamPushBackURI",
+        "XamQueryLiveHiveA",
+        "XamQueryLiveHiveW",
+        "XamQueryTimeZoneInformation",
+        "XamRamDriveCreate",
+        "XamRamDriveDestroy",
+        "XamReadBiometricData",
+        "XamReadGameTileImage",
+        "XamReadImage",
+        "XamReadString",
+        "XamReadStrings",
+        "XamReadTile",
+        "XamReadTileEx",
+        "XamReadTileToTexture",
+        "XamReadTileToTextureEx",
+        "XamRegisterSMCNotification",
+        "XamRegisterScreenSaverCallback",
+        "XamRegisterSysApp",
+        "XamReleaseCameraPreviewStuff",
+        "XamReloadSysApp",
+        "XamReminderClearCache",
+        "XamReminderClearItems",
+        "XamReminderGetItems",
+        "XamReminderGetModifiedTime",
+        "XamReminderGetNextItem",
+        "XamReminderItemAdd",
+        "XamReminderItemRemove",
+        "XamRenderCameraPreviewStuff",
+        "XamReportKinectSettingsChangedEvent",
+        "XamReportTLSConnect",
+        "XamRequestToken",
+        "XamResetInactivity",
+        "XamResolveURI",
+        "XamRestartTitleLoadAfterUpdate",
+        "XamResumeUpdaterUI",
+        "XamSendMessageToLoadedApps",
+        "XamSessionCreateHandle",
+        "XamSessionRefObjByHandle",
+        "XamSetActiveDashAppInfo",
+        "XamSetAutomation",
+        "XamSetClosedCaptioningState",
+        "XamSetConsoleFriendlyName",
+        "XamSetCountry",
+        "XamSetCurrentTitleDash",
+        "XamSetDashBackstackData",
+        "XamSetDashContext",
+        "XamSetDashContextEx",
+        "XamSetDvrStorage",
+        "XamSetHudContext",
+        "XamSetInactivityTime",
+        "XamSetInactivityTimeFromConfig",
+        "XamSetLastActiveUserData",
+        "XamSetPowerMode",
+        "XamSetProfileReadTestHook",
+        "XamSetSecurityViolationDetected",
+        "XamSetStagingMode",
+        "XamSetTimeZoneInformation",
+        "XamSetUserNeedTFA",
+        "XamSetUserPresetWindowsLiveCreds",
+        "XamSetUserShowMessengerFriends",
+        "XamSetupCameraPreviewStuff",
+        "XamSetupTexture",
+        "XamShouldThrottleAccountInfoCall",
+        "XamShowAchievementDetailsUI",
+        "XamShowAchievementsUIEx",
+        "XamShowAndWaitForMessageBoxEx",
+        "XamShowAvatarAwardGamesUI",
+        "XamShowAvatarAwardsUI",
+        "XamShowAvatarMiniCreatorUI",
+        "XamShowBadDiscErrorUI",
+        "XamShowBeaconsUI",
+        "XamShowBrandedKeyboardUI",
+        "XamShowChangeGamerTileUI",
+        "XamShowCommunitySessionsUI",
+        "XamShowComplaintUI",
+        "XamShowCreateProfileUI",
+        "XamShowCreateProfileUIEx",
+        "XamShowCsvTransitionUI",
+        "XamShowCustomMessageComposeUI",
+        "XamShowCustomPlayerListUI",
+        "XamShowDirectAcquireUI",
+        "XamShowDirtyDiscErrorUI",
+        "XamShowEditProfileUI",
+        "XamShowFirstRunWelcomeUI",
+        "XamShowFitnessBodyProfileUI",
+        "XamShowFitnessClearUI",
+        "XamShowFitnessWarnAboutPrivacyUI",
+        "XamShowFitnessWarnAboutTimeUI",
+        "XamShowFofUI",
+        "XamShowForcedNameChangeUI",
+        "XamShowFriendRequestUI",
+        "XamShowFriendsUIp",
+        "XamShowGameInviteUI",
+        "XamShowGameVoiceChannelUI",
+        "XamShowGamerCardUIForXUID",
+        "XamShowGamerCardUIForXUIDp",
+        "XamShowGamesUI",
+        "XamShowGenericOnlineAppUI",
+        "XamShowGoldUpgradeUI",
+        "XamShowGraduateUserUI",
+        "XamShowGuideUI",
+        "XamShowJoinPartyUI",
+        "XamShowJoinSessionByIdInProgressUI",
+        "XamShowJoinSessionInProgressUI",
+        "XamShowKeyboardUIMessenger",
+        "XamShowLiveSignupUI",
+        "XamShowLiveUpsellUI",
+        "XamShowLiveUpsellUIEx",
+        "XamShowMarketplaceDownloadItemsUI",
+        "XamShowMarketplaceGetOrderReceipts",
+        "XamShowMarketplacePurchaseOrderUI",
+        "XamShowMarketplacePurchaseOrderUIEx",
+        "XamShowMarketplaceUIEx",
+        "XamShowMessageBox",
+        "XamShowMessageBoxUIEx",
+        "XamShowMessageComposeUI",
+        "XamShowMessagesUI",
+        "XamShowMessagesUIEx",
+        "XamShowMessengerUI",
+        "XamShowMultiplayerUpgradeUI",
+        "XamShowNetworkStorageSyncUI",
+        "XamShowNuiAchievementsUI",
+        "XamShowNuiCommunitySessionsUI",
+        "XamShowNuiControllerRequiredUI",
+        "XamShowNuiDeviceSelectorUI",
+        "XamShowNuiDirtyDiscErrorUI",
+        "XamShowNuiFriendRequestUI",
+        "XamShowNuiFriendsUI",
+        "XamShowNuiGameInviteUI",
+        "XamShowNuiGamerCardUIForXUID",
+        "XamShowNuiGamesUI",
+        "XamShowNuiGuideUI",
+        "XamShowNuiHardwareRequiredUI",
+        "XamShowNuiJoinSessionInProgressUI",
+        "XamShowNuiMarketplaceDownloadItemsUI",
+        "XamShowNuiMarketplaceUI",
+        "XamShowNuiMessageBoxUI",
+        "XamShowNuiMessagesUI",
+        "XamShowNuiPartyUI",
+        "XamShowNuiSigninUI",
+        "XamShowNuiTroubleshooterUI",
+        "XamShowNuiVideoRichPresenceUI",
+        "XamShowOptionalMediaUpdateRequiredUI",
+        "XamShowOptionalMediaUpdateRequiredUIEx",
+        "XamShowOptionsUI",
+        "XamShowPamUI",
+        "XamShowPartyInviteUI",
+        "XamShowPartyJoinInProgressUI",
+        "XamShowPartyUI",
+        "XamShowPasscodeVerifyUI",
+        "XamShowPasscodeVerifyUIEx",
+        "XamShowPaymentOptionsUI",
+        "XamShowPersonalizationUI",
+        "XamShowPlayerReviewUI",
+        "XamShowPlayersUI",
+        "XamShowPrivateChatInviteUI",
+        "XamShowQuickChatUI",
+        "XamShowQuickChatUIp",
+        "XamShowQuickLaunchUI",
+        "XamShowRecentMessageUI",
+        "XamShowRecentMessageUIEx",
+        "XamShowReputationUI",
+        "XamShowSigninUIEx",
+        "XamShowSigninUIp",
+        "XamShowSignupCreditCardUI",
+        "XamShowSocialPostUI",
+        "XamShowStorePickerUI",
+        "XamShowTFAUI",
+        "XamShowTermsOfUseUI",
+        "XamShowUpdaterUI",
+        "XamShowVideoChatInviteUI",
+        "XamShowVideoRichPresenceUI",
+        "XamShowVoiceMailUI",
+        "XamShowVoiceSettingsUI",
+        "XamShowWhatsOnUI",
+        "XamShowWordRegisterUI",
+        "XamShutdown",
+        "XamSwapCancel",
+        "XamSwapDisc",
+        "XamSysUiDisableAutoClose",
+        "XamSystemUpdateInstallLocal",
+        "XamSystemUpdaterLogon",
+        "XamTaskCancel",
+        "XamTaskCancelWaitAndCloseWaitTask",
+        "XamTaskCloseHandle",
+        "XamTaskCreateQueue",
+        "XamTaskCreateQueueEx",
+        "XamTaskGetAttributes",
+        "XamTaskGetCompletionStatus",
+        "XamTaskGetCurrentTask",
+        "XamTaskGetStatus",
+        "XamTaskModify",
+        "XamTaskQueryProperty",
+        "XamTaskReschedule",
+        "XamTaskSchedule",
+        "XamTaskSetCancelSubTasks",
+        "XamTaskShouldExit",
+        "XamTaskWaitOnCompletion",
+        "XamTerminateTitleForUpdate",
+        "XamTestShowNuiTroubleshooterUI",
+        "XamUIThreadDisableFontPatching",
+        "XamUIThreadEnableFontPatching",
+        "XamUniSortCmpString",
+        "XamUnloadExtraAVCodecs2",
+        "XamUnloadSysApp",
+        "XamUnregisterSysApp",
+        "XamUpdateAllocateExtenderBuffer",
+        "XamUpdateAttachExtenderInstance",
+        "XamUpdateChainPass3FromPass2",
+        "XamUpdateEtxLogUpdateTaskFailure",
+        "XamUpdateEtxLogUpdateTaskStart",
+        "XamUpdateEtxLogUpdateTaskSuccess",
+        "XamUpdateFinish",
+        "XamUpdateGetBaseSystemVersion",
+        "XamUpdateGetChainMarker",
+        "XamUpdateGetCurrentSystemVersion",
+        "XamUpdateGetData",
+        "XamUpdateGetExtenderInstance",
+        "XamUpdateGetProgress",
+        "XamUpdateGetTitleUpdateSizeThreshold",
+        "XamUpdateStart",
+        "XamUserAddRecentPlayer",
+        "XamUserAllowedToPostToSocialNetwork",
+        "XamUserContentRestrictionCheckAccess",
+        "XamUserContentRestrictionGetFlags",
+        "XamUserContentRestrictionGetRating",
+        "XamUserCreateAvatarAssetEnumerator",
+        "XamUserCreatePlayerEnumerator",
+        "XamUserCreateTitlesPlayedEnumerator",
+        "XamUserFlushLogonQueue",
+        "XamUserGetAge",
+        "XamUserGetAgeGroup",
+        "XamUserGetDeviceContext",
+        "XamUserGetDeviceId",
+        "XamUserGetOnlineCountryFromXUID",
+        "XamUserGetOnlineLanguageFromXUID",
+        "XamUserGetOnlineXUIDFromOfflineXUID",
+        "XamUserGetReportingInfo",
+        "XamUserGetSubscriptionType",
+        "XamUserGetUserTenure",
+        "XamUserGetUsersMissingAvatars",
+        "XamUserGetXUIDForTFA",
+        "XamUserInvalidateProfileSetting",
+        "XamUserIsLogonPreviewModeEnabled",
+        "XamUserIsPartialProfile",
+        "XamUserIsUnsafeProgrammingAllowed",
+        "XamUserLockLogonPreviewMode",
+        "XamUserLogon",
+        "XamUserLogonEx",
+        "XamUserLookupDevice",
+        "XamUserNuiBind",
+        "XamUserNuiEnableBiometric",
+        "XamUserNuiGetEnrollmentIndex",
+        "XamUserNuiGetUserIndex",
+        "XamUserNuiGetUserIndexForBind",
+        "XamUserNuiGetUserIndexForSignin",
+        "XamUserNuiIsBiometricEnabled",
+        "XamUserNuiUnbind",
+        "XamUserOverrideBindingCallbacks",
+        "XamUserOverrideDeviceBindings",
+        "XamUserOverrideGlobalState",
+        "XamUserOverrideUserInfo",
+        "XamUserPrefetchProfileSettings",
+        "XamUserProfileSync",
+        "XamUserReadProfileSettingsEx",
+        "XamUserReadUserPreference",
+        "XamUserResetSubscriptionType",
+        "XamUserUnlockLogonPreviewMode",
+        "XamUserUpdateRecentPlayer",
+        "XamUserValidateAvatarManifest",
+        "XamUserWriteUserPreference",
+        "XamValidateCountry",
+        "XamVerifyPasscode",
+        "XamVerifyXSignerSignature",
+        "XamVoiceCreate",
+        "XamVoiceDisableMicArray",
+        "XamVoiceGetBatteryStatus",
+        "XamVoiceGetDirectionalData",
+        "XamVoiceGetMicArrayAudio",
+        "XamVoiceGetMicArrayAudioEx",
+        "XamVoiceGetMicArrayFilenameDesc",
+        "XamVoiceGetMicArrayStatus",
+        "XamVoiceGetMicArrayUnderrunStatus",
+        "XamVoiceIsActiveProcess",
+        "XamVoiceMuteMicArray",
+        "XamVoiceRecordUserPrivileges",
+        "XamVoiceSetAudioCaptureRoutine",
+        "XamVoiceSetMicArrayBeamAngle",
+        "XamVoiceSetMicArrayIdleUsers",
+        "XamVoiceSubmitPacket",
+        "XamWaitForNSAL",
+        "XamWebInstrumentationCreateReport",
+        "XamWebInstrumentationCreateSampledReport",
+        "XamWebInstrumentationDestroyReport",
+        "XamWebInstrumentationGetURL",
+        "XamWebInstrumentationGetURLEx",
+        "XamWebInstrumentationSendReport",
+        "XamWebInstrumentationSetUserVar",
+        "XamWebInstrumentationSetUserVarNoEscape",
+        "XamWriteBiometricData",
+        "XamWriteGamerTile",
+        "XamWriteGamerTileEx",
+        "XamWriteTile",
+        "XamXStudioRequest",
+        "XamXgiBlobTrackerSetMockInfo",
+        "XamXlfsInitializeUploadQueue",
+        "XamXlfsInitializeUploadQueueWithTestHooks",
+        "XamXlfsMountUploadQueueInstance",
+        "XamXlfsNotifyContentDeletion",
+        "XamXlfsUninitializeUploadQueue",
+        "XamXlfsUnmountUploadQueueInstance",
+        "XamXtwManagerDecrement",
+        "XamXtwManagerDeleteDataFile",
+        "XamXtwManagerGetDataFilePath",
+        "XamXtwManagerGetId",
+        "XamXtwManagerGetValue",
+        "XamXtwManagerGetVariableCount",
+        "XamXtwManagerIncrement",
+        "XamXtwManagerLoad",
+        "XamXtwManagerResetAll",
+        "XamXtwManagerResetValue",
+        "XamXtwManagerSave",
+        "XamXtwManagerSetValue",
+        "XampCallXAccountTransitionStoredValuePointsToCurrency",
+        "XampDemandUpdateCheckOnlineManifestChanged",
+        "XampDemandUpdateGetAttributes",
+        "XampDemandUpdateGetExtendedAttributes",
+        "XampDemandUpdateGetInstance",
+        "XampDemandUpdateGetManifestLocalPath",
+        "XampDemandUpdateIsRefreshTestFlagSet",
+        "XampDemandUpdateRefreshManifest",
+        "XampDemandUpdateRefreshManifestDuringLogon",
+        "XampDemandUpdateRunCacheCleaner",
+        "XampDemandUpdateSetRefreshTestFlags",
+        "XampFitnessLetFireAndForgetsCatchUpInternal",
+        "XampHeapGetCount",
+        "XampHeapGetInfo",
+        "XampKioskIsSimulationMode",
+        "XampKioskSetTestMock",
+        "XampSetMockCallXAccountTransitionStoredValuePointsToCurrency",
+        "XampSetOmnitureCallbackFunction",
+        "XampSetSamplingRandomValue",
+        "XampSystemInput",
+        "XampWebInstrumentationSetProfileCounts",
+        "XampXAuthGetTitleBuffer",
+        "XampXAuthIsLocalSocketAllowed",
+        "XampXAuthShutdown",
+        "XampXAuthStartup",
+        "XapiDirectoryInformationToFindData",
+        "XapiFormatObjectAttributes",
+        "XapiFormatTimeOut",
+        "XapipCreateThread",
+        "XapipGetLocale",
+        "XdfCacheItem",
+        "XdfCancelRequest",
+        "XdfGetExpectedDownloadSize",
+        "XdfGetItem",
+        "XdfInitialize",
+        "XdfLaunchNewImageFromCache",
+        "XdfLoadXex",
+        "XdfLoadXexFromCache",
+        "XdfResumeDelayedItem",
+        "XdfShutdown",
+        "XeCryptAesCbc",
+        "XeCryptAesCbcDecrypt",
+        "XeCryptAesCbcEncrypt",
+        "XeCryptAesCbcMac",
+        "XeCryptAesCreateKeySchedule",
+        "XeCryptAesCtr",
+        "XeCryptAesDecryptOne",
+        "XeCryptAesDmMac",
+        "XeCryptAesEcb",
+        "XeCryptAesEncryptOne",
+        "XeCryptAesKey",
+        "XeCryptBnDw_Copy",
+        "XeCryptBnDw_SwapLeBe",
+        "XeCryptBnDw_Zero",
+        "XeCryptBnQwNeCompare",
+        "XeCryptBnQw_Copy",
+        "XeCryptBnQw_SwapDwQw",
+        "XeCryptBnQw_SwapDwQwLeBe",
+        "XeCryptBnQw_SwapLeBe",
+        "XeCryptBnQw_Zero",
+        "XeCryptSha224Init",
+        "XeCryptSha256",
+        "XeCryptSha256Final",
+        "XeCryptSha256Init",
+        "XeCryptSha256Update",
+        "XeCryptSha384",
+        "XeCryptSha384Final",
+        "XeCryptSha384Init",
+        "XeCryptSha384Update",
+        "XeCryptSha512",
+        "XeCryptSha512Final",
+        "XeCryptSha512Init",
+        "XeCryptSha512Update",
+        "XeKeysAesCbc",
+        "XeKeysAesCbcUsingKey",
+        "XeKeysConsolePrivateKeySign",
+        "XeKeysConsoleSignatureVerification",
+        "XeKeysDes2Cbc",
+        "XeKeysDes2CbcUsingKey",
+        "XeKeysDesCbc",
+        "XeKeysDesCbcUsingKey",
+        "XeKeysDvdAuthAP25GetTableVersion",
+        "XeKeysDvdAuthAP25InstallTable",
+        "XeKeysDvdAuthExActivate",
+        "XeKeysDvdAuthExInstall",
+        "XeKeysDvdAuthExSave",
+        "XeKeysExGetKey",
+        "XeKeysExSaveKeyVault",
+        "XeKeysExSetKey",
+        "XeKeysExecute",
+        "XeKeysFcrtLoad",
+        "XeKeysFcrtSave",
+        "XeKeysFcrtSet",
+        "XeKeysGeneratePrivateKey",
+        "XeKeysGenerateRandomKey",
+        "XeKeysGetConsoleCertificate",
+        "XeKeysGetConsoleID",
+        "XeKeysGetConsoleType",
+        "XeKeysGetDigest",
+        "XeKeysGetFactoryChallenge",
+        "XeKeysGetKey",
+        "XeKeysGetKeyProperties",
+        "XeKeysGetMediaID",
+        "XeKeysGetProtectedFlag",
+        "XeKeysGetStatus",
+        "XeKeysGetTruncatedSecondaryConsoleId",
+        "XeKeysGetUpdateSequence",
+        "XeKeysGetVersions",
+        "XeKeysHmacSha",
+        "XeKeysHmacShaUsingKey",
+        "XeKeysInitializeFuses",
+        "XeKeysLoadKeyVault",
+        "XeKeysLockSystemUpdate",
+        "XeKeysObfuscate",
+        "XeKeysObfuscateEx",
+        "XeKeysObscureKey",
+        "XeKeysQwNeRsaPrvCrypt",
+        "XeKeysRevokeIsDeviceRevoked",
+        "XeKeysRevokeSaveSettings",
+        "XeKeysRevokeUpdateDynamic",
+        "XeKeysSaveBootLoader",
+        "XeKeysSaveBootLoaderEx",
+        "XeKeysSaveKeyVault",
+        "XeKeysSaveSystemUpdate",
+        "XeKeysSecurityGetActivated",
+        "XeKeysSecurityGetDetected",
+        "XeKeysSecurityInitialize",
+        "XeKeysSecurityLoadSettings",
+        "XeKeysSecuritySaveSettings",
+        "XeKeysSecuritySetActivated",
+        "XeKeysSecuritySetDetected",
+        "XeKeysSecuritySetStat",
+        "XeKeysSetFactoryResponse",
+        "XeKeysSetKey",
+        "XeKeysSetProtectedFlag",
+        "XeKeysSetRevocationList",
+        "XeKeysUnObfuscate",
+        "XeKeysUnObfuscateEx",
+        "XeKeysVerifyPIRSSignature",
+        "XeKeysVerifyRSASignature",
+        "XexActivationGetNonce",
+        "XexActivationSetLicense",
+        "XexActivationVerifyOwnership",
+        "XexCommitCodeBuffer",
+        "XexDisableVerboseDbgPrint",
+        "XexGetModuleImportVersions",
+        "XexGetModuleSection",
+        "XexImportTraceEnable",
+        "XexLoadExecutable",
+        "XexLoadImage",
+        "XexLoadImageFromMemory",
+        "XexLoadImageHeaders",
+        "XexPcToFileHeader",
+        "XexRegisterPatchDescriptor",
+        "XexRegisterUsermodeModule",
+        "XexReserveCodeBuffer",
+        "XexSendDeferredNotifications",
+        "XexSetExecutablePrivilege",
+        "XexSetLastKdcTime",
+        "XexShimDisable",
+        "XexShimEnable",
+        "XexShimEntryDisable",
+        "XexShimEntryEnable",
+        "XexShimEntryRegister",
+        "XexShimLock",
+        "XexStartExecutable",
+        "XexTitleHash",
+        "XexTitleHashClose",
+        "XexTitleHashContinue",
+        "XexTitleHashOpen",
+        "XexTransformImageKey",
+        "XexUnloadImage",
+        "XexUnloadImageAndExitThread",
+        "XexUnloadTitleModules",
+        "XexVerifyImageHeaders",
+        "XnpGetXwppMemoryLogSnapshot",
+        "XnpGetXwppRuntimeFilter",
+        "XuiAlloc",
+        "XuiControlSetItemAssociation",
+        "XuiCopyString",
+        "XuiDefault_EmptyString",
+        "XuiDefault_False",
+        "XuiDefault_IntegerZero",
+        "XuiDefault_True",
+        "XuiFree",
+        "XuiRealloc",
+        "__C_specific_handler",
+        "_scprintf",
+        "_scwprintf",
+        "_snprintf",
+        "_snwprintf",
+        "_vscprintf",
+        "_vscwprintf",
+        "_vsnprintf",
+        "_vsnwprintf",
+        "lstrcatA",
+        "lstrcatW",
+        "lstrcpyA",
+        "lstrcpyW",
+        "lstrcpynA",
+        "lstrcpynW",
+        "lstrlenA",
+        "lstrlenW",
+        "sprintf",
+        "swprintf",
+        "vsprintf",
+        "vswprintf",
+        "wsprintfA",
+        "wsprintfW",
         "ExAllocatePool",
         "ExAllocatePoolWithTag",
         "ExAllocatePoolTypeWithTag",
@@ -947,6 +3579,8 @@ enum Hle {
 #include <sys/stat.h>
 #include <limits.h>
 #include <dirent.h>
+#include <strings.h>
+#include <sys/statvfs.h>
 
 #define HLE_ARG(n) ((n) < 8 ? (uint32_t)ctx->r[3 + (n)] \
     : PPC_LOAD32(base, (uint32_t)ctx->r[1] + 0x50 + ((n) - 8) * 8))
@@ -1066,6 +3700,8 @@ typedef struct HleObject {
     void *dir; /* DIR* for NtQueryDirectoryFile */
     uint32_t io_key, io_ctx, io_status, io_info;
     int io_pending;
+    uint8_t *enum_items; /* host buffer of BE items (enumerators) */
+    int enum_count, enum_index, enum_item_size;
 } HleObject;
 #define HLE_MAX_OBJECTS 1024
 static HleObject *hle_objects[HLE_MAX_OBJECTS];
@@ -3900,10 +6536,12 @@ static uint32_t hle_empty_enumerator(PPCContext *ctx, uint8_t *base,
                                          handle);
     return 0;
 }
+static uint32_t hle_content_enumerator(PPCContext *ctx,
+                                       uint8_t *base);
 HLE_IMPL(XamContentCreateEnumerator) {
-    /* (user, device, type, flags, buffer_size, items*, handle*) */
-    if (HLE_ARG(5)) PPC_STORE32(base, HLE_ARG(5), 0);
-    HLE_RET(hle_empty_enumerator(ctx, base, 6, -1));
+    /* (user, device, type, flags, items_per, buffer_size*, handle*)
+     * Real list from Content/<type> header sidecars. */
+    HLE_RET(hle_content_enumerator(ctx, base));
 }
 HLE_IMPL(XamContentCreateDeviceEnumerator) {
     HLE_RET(hle_empty_enumerator(ctx, base, 3, 2));
@@ -3915,11 +6553,29 @@ HLE_IMPL(XamUserCreateStatsEnumerator) {
     HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
 }
 HLE_IMPL(XamEnumerate) {
-    /* (handle, flags, buffer, size, items*, overlapped*) */
-    if (HLE_ARG(4)) PPC_STORE32(base, HLE_ARG(4), 0);
-    hle_complete_overlapped(base, HLE_ARG(5),
-                            HLE_ERR_NO_MORE_FILES);
-    HLE_RET(HLE_ERR_NO_MORE_FILES);
+    /* (handle, flags, buffer, size, items*, overlapped*)
+     * Copies up to size/item_size items; empty enumerators (the
+     * documented empty-store policy) report NO_MORE_FILES. */
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    uint32_t copied = 0;
+    if (o && o->enum_items && o->enum_item_size > 0
+        && HLE_ARG(2) && HLE_ARG(3) >= (uint32_t)o->enum_item_size) {
+        uint32_t room = HLE_ARG(3) / (uint32_t)o->enum_item_size;
+        while (copied < room && o->enum_index < o->enum_count) {
+            memcpy(base + HLE_ARG(2)
+                       + copied * (uint32_t)o->enum_item_size,
+                   o->enum_items
+                       + (size_t)o->enum_index
+                             * (size_t)o->enum_item_size,
+                   (size_t)o->enum_item_size);
+            o->enum_index++;
+            copied++;
+        }
+    }
+    if (HLE_ARG(4)) PPC_STORE32(base, HLE_ARG(4), copied);
+    uint32_t result = copied ? 0 : HLE_ERR_NO_MORE_FILES;
+    hle_complete_overlapped(base, HLE_ARG(5), result);
+    HLE_RET(result);
 }
 HLE_IMPL(XamContentGetDeviceName) {
     /* (device, buffer wide, size_chars) */
@@ -4034,6 +6690,4275 @@ HLE_IMPL(NetDll_XNetRandom) {
 HLE_IMPL(NetDll_XNetGetEthernetLinkStatus) { HLE_RET(0); }
 HLE_IMPL(NetDll_XNetGetOpt) { HLE_RET(-1); }
 HLE_IMPL(NetDll_XNetSetOpt) { HLE_RET(-1); }
+
+
+/* ---- HLE finish batch -------------------------------------------
+ * Goal: Deadpool's remaining loud stubs. Full ordinal tables now
+ * name every import; this batch implements the families honestly:
+ * real work where semantics are known (content saves on disk,
+ * Win32 layer, IRP objects, AES/SHA-2, printf, XMA/XAudio silent
+ * pipeline), documented errors where the subsystem does not exist
+ * in the guest (no Live/sockets -> offline errors, no guide UI ->
+ * ERROR_CANCELLED, no Kinect/avatar/party/voice/network-storage
+ * -> ERROR_NOT_SUPPORTED / not-connected). Never fake success for
+ * a subsystem that is not there. Unknown/complex crypto (RSA, DH,
+ * ECC, DES, GCM, XeKeys console keys) and D3DDevice_* (D3D not
+ * built; Deadpool's D3D is static PM4) stay loud on purpose. */
+#define HLE_ERR_NOT_SUPPORTED 50u
+#define HLE_GRP(name, code) HLE_IMPL(name) { HLE_RET(code); }
+#define HLE_GRP_WSA(name) HLE_IMPL(name) { \
+    hle_wsa_error = 10050u; /* WSAENETDOWN: no network stack */ \
+    HLE_RET(-1); }
+static _Thread_local uint32_t hle_last_error;
+static uint32_t hle_dash_context, hle_hud_context;
+static uint32_t hle_inactivity_ms, hle_clear_cache;
+static uint32_t hle_feature_mask, hle_fsc_cache_count = 64;
+static uint32_t hle_system_link_port;
+static uint32_t hle_speaker_config = 1; /* stereo */
+static uint32_t hle_voice_volume_bits = 0x3F800000u; /* 1.0f */
+static int hle_ptr_ok(uint32_t p) {
+    return p >= 0x10000u && p < 0xF0000000u;
+}
+static void hle_mkdir_p(char *path) {
+    char *p;
+    for (p = path + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(path, 0755); *p = '/'; }
+    }
+    mkdir(path, 0755);
+}
+static void hle_rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+                continue;
+            char child[1024];
+            snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+            hle_rm_rf(child);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+static const char *hle_game_root(void) {
+    const char *root = getenv("APPLEX360_GAME_DIR");
+    return root && *root ? root : ".";
+}
+
+/* ---- content saves: real folders under <game>/Content ----------
+ * XCONTENT_DATA (0x134): DeviceID@0, ContentType@4,
+ * DisplayName wchar[128]@8 BE, FileName char[42]@0x108.
+ * One folder per item: Content/<type 8-hex>/<FileName>/, header
+ * sidecar Content/<type>/<FileName>.header for enumeration.
+ * Root name mounts via the symbolic-link table, so guest
+ * "root:\file" Nt I/O lands in the folder. */
+static int hle_content_paths(uint8_t *base, uint32_t data,
+                             char *dir, int cap,
+                             char *header, int hcap) {
+    if (!data) return 0;
+    uint32_t type = PPC_LOAD32(base, data + 4);
+    char name[43];
+    memcpy(name, base + data + 0x108, 42);
+    name[42] = 0;
+    if (!name[0] || strchr(name, '/') || strchr(name, '\\')
+        || strstr(name, "..")) return 0;
+    snprintf(dir, cap, "%s/Content/%08X/%s", hle_game_root(),
+             type, name);
+    snprintf(header, hcap, "%s/Content/%08X/%s.header",
+             hle_game_root(), type, name);
+    return 1;
+}
+static uint32_t hle_content_create(PPCContext *ctx, uint8_t *base,
+                                   int ex) {
+    /* (user, root_name, content_data, flags, disposition*,
+     *  license_mask*, [cache_size, content_size u64,] overlapped) */
+    char root[64], dir[1024], header[1024];
+    hle_read_ansi(base, HLE_ARG(1), root, sizeof(root));
+    if (!root[0] || !hle_content_paths(base, HLE_ARG(2), dir,
+                                       sizeof(dir), header,
+                                       sizeof(header)))
+        return 87; /* ERROR_INVALID_PARAMETER */
+    uint32_t mode = HLE_ARG(3) & 0xF;
+    struct stat st;
+    int exists = stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    if (mode == 1 && exists) return 183; /* ALREADY_EXISTS */
+    if (mode == 3 && !exists) return 2;  /* FILE_NOT_FOUND */
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", dir);
+    char *slash = strrchr(parent, '/');
+    if (slash) { *slash = 0; hle_mkdir_p(parent); }
+    if (mode == 5 && exists) hle_rm_rf(dir); /* TRUNCATE_EXISTING */
+    hle_mkdir_p(dir);
+    FILE *f = fopen(header, "wb");
+    if (f) { fwrite(base + HLE_ARG(2), 1, 0x134, f); fclose(f); }
+    if (HLE_ARG(4) && hle_ptr_ok(HLE_ARG(4)))
+        PPC_STORE32(base, HLE_ARG(4), exists && mode != 5 ? 2 : 1);
+    if (HLE_ARG(5) && hle_ptr_ok(HLE_ARG(5)))
+        PPC_STORE32(base, HLE_ARG(5), 0); /* license mask: none */
+    char linkname[80], target[1024];
+    snprintf(linkname, sizeof(linkname), "%s:\\", root);
+    snprintf(target, sizeof(target), "Content/%08X/%s/",
+             PPC_LOAD32(base, HLE_ARG(2) + 4),
+             (char *)(base + HLE_ARG(2) + 0x108));
+    hle_link_set(linkname, target);
+    uint32_t ov = ex ? HLE_ARG(9) : HLE_ARG(6);
+    if (hle_ptr_ok(ov)) hle_complete_overlapped(base, ov, 0);
+    return 0;
+}
+HLE_IMPL(XamContentCreate) { HLE_RET(hle_content_create(ctx, base, 0)); }
+HLE_IMPL(XamContentCreateEx) { HLE_RET(hle_content_create(ctx, base, 1)); }
+HLE_IMPL(XamContentClose) {
+    char root[64], linkname[80];
+    hle_read_ansi(base, HLE_ARG(0), root, sizeof(root));
+    snprintf(linkname, sizeof(linkname), "%s:\\", root);
+    hle_link_delete(linkname);
+    HLE_RET(0);
+}
+HLE_IMPL(XamContentDelete) {
+    /* (user, content_data, overlapped) */
+    char dir[1024], header[1024];
+    if (!hle_content_paths(base, HLE_ARG(1), dir, sizeof(dir),
+                           header, sizeof(header)))
+        HLE_RET(87);
+    struct stat st;
+    int exists = stat(dir, &st) == 0;
+    hle_rm_rf(dir);
+    unlink(header);
+    if (hle_ptr_ok(HLE_ARG(2)))
+        hle_complete_overlapped(base, HLE_ARG(2), exists ? 0 : 2);
+    HLE_RET(exists ? 0 : 2);
+}
+HLE_IMPL(XamContentGetDeviceData) {
+    /* (device, XDEVICE_DATA* 0x50: id, type, total u64, free u64,
+     *  name wchar[27]@0x18) */
+    uint32_t buf = HLE_ARG(1);
+    if (!buf) HLE_RET(87);
+    memset(base + buf, 0, 0x50);
+    PPC_STORE32(base, buf, 1);
+    PPC_STORE32(base, buf + 4, 1); /* hard drive */
+    struct statvfs vfs;
+    if (statvfs(hle_game_root(), &vfs) == 0) {
+        PPC_STORE64(base, buf + 8,
+                    (uint64_t)vfs.f_blocks * vfs.f_frsize);
+        PPC_STORE64(base, buf + 16,
+                    (uint64_t)vfs.f_bavail * vfs.f_frsize);
+    }
+    hle_write_unicode(base, buf + 0x18, "Hard Drive", 10);
+    HLE_RET(0);
+}
+HLE_IMPL(XamContentOpenFile) {
+    /* Treated as open-existing content mount (documented approx). */
+    HLE_RET(hle_content_create(ctx, base, 0));
+}
+HLE_IMPL(XamContentSetAttributes) { HLE_RET(0); }
+HLE_IMPL(XamContentGetLocalizedString) { HLE_RET(2); }
+HLE_IMPL(XamContentRegisterChangeCallback) { HLE_RET(0); }
+HLE_IMPL(XamContentGetDeviceSerialNumber) {
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE64(base, HLE_ARG(1), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(XamContentIsGameInstalledToHDD) { HLE_RET(0); }
+HLE_IMPL(XamContentMountInstalledGame) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamContentQueryLicenseInternal) {
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(XamContentGetHeaderInternal) { HLE_RET(2); }
+HLE_IMPL(XamContentExistsOnDeviceInternal) { HLE_RET(0); }
+HLE_IMPL(XamContentGetLocalizedDeviceData) {
+    HLE_RET(HLE_ERR_NOT_SUPPORTED);
+}
+HLE_IMPL(XamContentGetMountedPackageByRootName) { HLE_RET(0); }
+static uint32_t hle_content_enumerator(PPCContext *ctx,
+                                       uint8_t *base) {
+    /* (user, device, type, flags, items_per, buffer_size*, handle*)
+     * Lists header sidecars for the type; items are XCONTENT_DATA
+     * 0x134 each. Buffer size out = one item. */
+    uint32_t type = HLE_ARG(2);
+    HleObject *o = hle_new_object(HLE_OBJ_ENUMERATOR);
+    if (!o) return 8;
+    o->enum_item_size = 0x134;
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/Content/%08X", hle_game_root(),
+             type);
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *e;
+        int cap = 0;
+        while ((e = readdir(d)) != NULL) {
+            size_t n = strlen(e->d_name);
+            if (n < 8 || strcmp(e->d_name + n - 7, ".header"))
+                continue;
+            char path[1200];
+            snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+            FILE *f = fopen(path, "rb");
+            if (!f) continue;
+            if (o->enum_count == cap) {
+                cap = cap ? cap * 2 : 8;
+                o->enum_items = (uint8_t *)realloc(
+                    o->enum_items, (size_t)cap * 0x134);
+            }
+            uint8_t *item = o->enum_items
+                          + (size_t)o->enum_count * 0x134;
+            memset(item, 0, 0x134);
+            if (fread(item, 1, 0x134, f) > 0) o->enum_count++;
+            fclose(f);
+        }
+        closedir(d);
+    }
+    if (HLE_ARG(5) && hle_ptr_ok(HLE_ARG(5)))
+        PPC_STORE32(base, HLE_ARG(5), 0x134);
+    if (HLE_ARG(6) && hle_ptr_ok(HLE_ARG(6)))
+        PPC_STORE32(base, HLE_ARG(6), hle_handle_for(o));
+    return 0;
+}
+
+/* ---- XeCrypt AES-128 (own implementation) -----------------------
+ * State is host-side keyed by guest state address (0x160 guest
+ * struct untouched except a magic marker). S-box generated from
+ * GF(2^8) inverse + affine transform: no table transcription. */
+typedef struct {
+    uint32_t guest_addr;
+    uint8_t rk[176];
+    int valid;
+} HleAesCtx;
+static HleAesCtx hle_aes[16];
+static uint8_t hle_aes_sbox[256], hle_aes_inv[256];
+static int hle_aes_ready;
+static uint8_t hle_gf_mul(uint8_t a, uint8_t b) {
+    uint8_t r = 0;
+    while (b) {
+        if (b & 1) r ^= a;
+        a = (a << 1) ^ ((a & 0x80) ? 0x1B : 0);
+        b >>= 1;
+    }
+    return r;
+}
+static void hle_aes_init_tables(void) {
+    if (hle_aes_ready) return;
+    int i;
+    for (i = 0; i < 256; i++) {
+        uint8_t inv = 0;
+        if (i) {
+            int j;
+            for (j = 1; j < 256; j++)
+                if (hle_gf_mul((uint8_t)i, (uint8_t)j) == 1) {
+                    inv = (uint8_t)j; break;
+                }
+        }
+        uint8_t s = inv ^ (uint8_t)((inv << 1) | (inv >> 7))
+                  ^ (uint8_t)((inv << 2) | (inv >> 6))
+                  ^ (uint8_t)((inv << 3) | (inv >> 5))
+                  ^ (uint8_t)((inv << 4) | (inv >> 4)) ^ 0x63;
+        hle_aes_sbox[i] = s;
+        hle_aes_inv[s] = (uint8_t)i;
+    }
+    hle_aes_ready = 1;
+}
+static HleAesCtx *hle_aes_ctx(uint32_t addr, int create) {
+    int i, free_slot = -1;
+    for (i = 0; i < 16; i++) {
+        if (hle_aes[i].valid && hle_aes[i].guest_addr == addr)
+            return &hle_aes[i];
+        if (!hle_aes[i].valid && free_slot < 0) free_slot = i;
+    }
+    if (!create || free_slot < 0) return NULL;
+    hle_aes[free_slot].guest_addr = addr;
+    hle_aes[free_slot].valid = 1;
+    return &hle_aes[free_slot];
+}
+static void hle_aes_expand(HleAesCtx *c, const uint8_t *key) {
+    static const uint8_t rcon[10] =
+        {1,2,4,8,16,32,64,128,27,54};
+    hle_aes_init_tables();
+    memcpy(c->rk, key, 16);
+    int i;
+    for (i = 4; i < 44; i++) {
+        uint8_t t[4];
+        memcpy(t, c->rk + (i - 1) * 4, 4);
+        if (i % 4 == 0) {
+            uint8_t x = t[0];
+            t[0] = hle_aes_sbox[t[1]] ^ rcon[i / 4 - 1];
+            t[1] = hle_aes_sbox[t[2]];
+            t[2] = hle_aes_sbox[t[3]];
+            t[3] = hle_aes_sbox[x];
+        }
+        int j;
+        for (j = 0; j < 4; j++)
+            c->rk[i * 4 + j] = c->rk[(i - 4) * 4 + j] ^ t[j];
+    }
+}
+static void hle_aes_block(HleAesCtx *c, const uint8_t *in,
+                          uint8_t *out, int encrypt) {
+    uint8_t s[16];
+    int round, i;
+    memcpy(s, in, 16);
+    if (encrypt) {
+        for (i = 0; i < 16; i++) s[i] ^= c->rk[i];
+        for (round = 1; round < 10; round++) {
+            uint8_t t[16];
+            for (i = 0; i < 16; i++) t[i] = hle_aes_sbox[s[i]];
+            /* ShiftRows: state index = col*4+row */
+            for (i = 0; i < 16; i++) {
+                int row = i % 4, col = i / 4;
+                s[col * 4 + row] = t[((col + row) % 4) * 4 + row];
+            }
+            for (i = 0; i < 4; i++) {
+                uint8_t *a = s + i * 4;
+                uint8_t x[4];
+                memcpy(x, a, 4);
+                a[0] = hle_gf_mul(x[0],2) ^ hle_gf_mul(x[1],3)
+                     ^ x[2] ^ x[3];
+                a[1] = x[0] ^ hle_gf_mul(x[1],2)
+                     ^ hle_gf_mul(x[2],3) ^ x[3];
+                a[2] = x[0] ^ x[1] ^ hle_gf_mul(x[2],2)
+                     ^ hle_gf_mul(x[3],3);
+                a[3] = hle_gf_mul(x[0],3) ^ x[1] ^ x[2]
+                     ^ hle_gf_mul(x[3],2);
+            }
+            for (i = 0; i < 16; i++) s[i] ^= c->rk[round * 16 + i];
+        }
+        uint8_t t[16];
+        for (i = 0; i < 16; i++) t[i] = hle_aes_sbox[s[i]];
+        for (i = 0; i < 16; i++) {
+            int row = i % 4, col = i / 4;
+            s[col * 4 + row] = t[((col + row) % 4) * 4 + row];
+        }
+        for (i = 0; i < 16; i++) s[i] ^= c->rk[160 + i];
+    } else {
+        for (i = 0; i < 16; i++) s[i] ^= c->rk[160 + i];
+        for (round = 9; round >= 1; round--) {
+            uint8_t t[16];
+            for (i = 0; i < 16; i++) {
+                int row = i % 4, col = i / 4;
+                t[col * 4 + row] = s[((col - row + 4) % 4) * 4 + row];
+            }
+            for (i = 0; i < 16; i++) s[i] = hle_aes_inv[t[i]];
+            for (i = 0; i < 16; i++) s[i] ^= c->rk[round * 16 + i];
+            for (i = 0; i < 4; i++) {
+                uint8_t *a = s + i * 4;
+                uint8_t x[4];
+                memcpy(x, a, 4);
+                a[0] = hle_gf_mul(x[0],14) ^ hle_gf_mul(x[1],11)
+                     ^ hle_gf_mul(x[2],13) ^ hle_gf_mul(x[3],9);
+                a[1] = hle_gf_mul(x[0],9) ^ hle_gf_mul(x[1],14)
+                     ^ hle_gf_mul(x[2],11) ^ hle_gf_mul(x[3],13);
+                a[2] = hle_gf_mul(x[0],13) ^ hle_gf_mul(x[1],9)
+                     ^ hle_gf_mul(x[2],14) ^ hle_gf_mul(x[3],11);
+                a[3] = hle_gf_mul(x[0],11) ^ hle_gf_mul(x[1],13)
+                     ^ hle_gf_mul(x[2],9) ^ hle_gf_mul(x[3],14);
+            }
+        }
+        uint8_t t[16];
+        for (i = 0; i < 16; i++) {
+            int row = i % 4, col = i / 4;
+            t[col * 4 + row] = s[((col - row + 4) % 4) * 4 + row];
+        }
+        for (i = 0; i < 16; i++) s[i] = hle_aes_inv[t[i]];
+        for (i = 0; i < 16; i++) s[i] ^= c->rk[i];
+    }
+    memcpy(out, s, 16);
+}
+HLE_IMPL(XeCryptAesKey) {
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 1);
+    if (c && HLE_ARG(1)) hle_aes_expand(c, base + HLE_ARG(1));
+    HLE_RET(0);
+}
+static void hle_aes_ecb(PPCContext *ctx, uint8_t *base, int enc) {
+    /* (state, in, out) one block; XeCryptAesEcb adds encrypt flag
+     * as arg3 in some layouts, arg2 is out either way. */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 0);
+    if (c && HLE_ARG(1) && HLE_ARG(2)) {
+        uint8_t tmp[16];
+        hle_aes_block(c, base + HLE_ARG(1), tmp, enc);
+        memcpy(base + HLE_ARG(2), tmp, 16);
+    }
+}
+HLE_IMPL(XeCryptAesEcb) {
+    hle_aes_ecb(ctx, base, HLE_ARG(3) ? 1 : 0);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesEncryptOne) { hle_aes_ecb(ctx, base, 1); HLE_RET(0); }
+HLE_IMPL(XeCryptAesDecryptOne) { hle_aes_ecb(ctx, base, 0); HLE_RET(0); }
+static void hle_aes_cbc(PPCContext *ctx, uint8_t *base, int enc,
+                        int len_arg, int out_arg, int iv_arg) {
+    /* (state, in, len, out, iv*, encrypt) */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 0);
+    uint32_t len = HLE_ARG(len_arg) & ~15u;
+    if (!c || !HLE_ARG(1) || !HLE_ARG(out_arg)) return;
+    uint8_t iv[16] = {0};
+    if (HLE_ARG(iv_arg)) memcpy(iv, base + HLE_ARG(iv_arg), 16);
+    uint32_t off;
+    for (off = 0; off < len; off += 16) {
+        uint8_t blk[16], out[16];
+        memcpy(blk, base + HLE_ARG(1) + off, 16);
+        if (enc) {
+            int i;
+            for (i = 0; i < 16; i++) blk[i] ^= iv[i];
+            hle_aes_block(c, blk, out, 1);
+            memcpy(iv, out, 16);
+        } else {
+            hle_aes_block(c, blk, out, 0);
+            int i;
+            for (i = 0; i < 16; i++) out[i] ^= iv[i];
+            memcpy(iv, blk, 16);
+        }
+        memcpy(base + HLE_ARG(out_arg) + off, out, 16);
+    }
+    if (HLE_ARG(iv_arg)) memcpy(base + HLE_ARG(iv_arg), iv, 16);
+}
+HLE_IMPL(XeCryptAesCbc) {
+    hle_aes_cbc(ctx, base, HLE_ARG(5) ? 1 : 0, 2, 3, 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesCbcEncrypt) {
+    hle_aes_cbc(ctx, base, 1, 2, 3, 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesCbcDecrypt) {
+    hle_aes_cbc(ctx, base, 0, 2, 3, 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesCreateKeySchedule) {
+    /* (key, schedule_out) approx: expand into host ctx keyed by
+     * schedule address so EncryptOne(state=schedule) works. */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(1), 1);
+    if (c && HLE_ARG(0)) hle_aes_expand(c, base + HLE_ARG(0));
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesCtr) {
+    /* (state, in, len, out, iv*) counter BE increment */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 0);
+    if (c && HLE_ARG(1) && HLE_ARG(3)) {
+        uint8_t ctr[16] = {0};
+        if (HLE_ARG(4)) memcpy(ctr, base + HLE_ARG(4), 16);
+        uint32_t off;
+        for (off = 0; off < HLE_ARG(2); off += 16) {
+            uint8_t ks[16];
+            hle_aes_block(c, ctr, ks, 1);
+            uint32_t n = HLE_ARG(2) - off > 16
+                       ? 16 : HLE_ARG(2) - off;
+            uint32_t i;
+            for (i = 0; i < n; i++)
+                base[HLE_ARG(3) + off + i]
+                    = base[HLE_ARG(1) + off + i] ^ ks[i];
+            for (i = 16; i-- > 0;) if (++ctr[i]) break;
+        }
+        if (HLE_ARG(4)) memcpy(base + HLE_ARG(4), ctr, 16);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesCbcMac) {
+    /* (state, in, len, mac_out, iv*) CBC-MAC, last block out */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 0);
+    if (c && HLE_ARG(1) && HLE_ARG(3)) {
+        uint8_t iv[16] = {0};
+        if (HLE_ARG(4)) memcpy(iv, base + HLE_ARG(4), 16);
+        uint32_t off, len = HLE_ARG(2) & ~15u;
+        for (off = 0; off < len; off += 16) {
+            uint8_t blk[16];
+            memcpy(blk, base + HLE_ARG(1) + off, 16);
+            int i;
+            for (i = 0; i < 16; i++) blk[i] ^= iv[i];
+            hle_aes_block(c, blk, iv, 1);
+        }
+        memcpy(base + HLE_ARG(3), iv, 16);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptAesDmMac) {
+    /* Davies-Meyer: H = E_H(block) xor block, chained. */
+    HleAesCtx *c = hle_aes_ctx(HLE_ARG(0), 0);
+    if (c && HLE_ARG(1) && HLE_ARG(3)) {
+        uint8_t h[16] = {0};
+        if (HLE_ARG(4)) memcpy(h, base + HLE_ARG(4), 16);
+        uint32_t off, len = HLE_ARG(2) & ~15u;
+        for (off = 0; off < len; off += 16) {
+            uint8_t blk[16], out[16];
+            memcpy(blk, base + HLE_ARG(1) + off, 16);
+            hle_aes_block(c, blk, out, 1);
+            int i;
+            for (i = 0; i < 16; i++) h[i] = out[i] ^ blk[i] ^ h[i];
+        }
+        memcpy(base + HLE_ARG(3), h, 16);
+    }
+    HLE_RET(0);
+}
+
+/* XeCrypt big-number byte helpers (real, trivial semantics) */
+HLE_IMPL(XeCryptBnDw_Copy) {
+    if (HLE_ARG(0) && HLE_ARG(1))
+        memcpy(base + HLE_ARG(0), base + HLE_ARG(1),
+               HLE_ARG(2) * 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQw_Copy) {
+    if (HLE_ARG(0) && HLE_ARG(1))
+        memcpy(base + HLE_ARG(0), base + HLE_ARG(1),
+               HLE_ARG(2) * 8);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnDw_Zero) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), 0, HLE_ARG(1) * 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQw_Zero) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), 0, HLE_ARG(1) * 8);
+    HLE_RET(0);
+}
+static void hle_bn_swap(uint8_t *base, uint32_t dst, uint32_t src,
+                        uint32_t count, int unit) {
+    if (!dst || !src) return;
+    uint8_t tmp[4096];
+    uint32_t bytes = count * (uint32_t)unit;
+    if (bytes > sizeof(tmp)) bytes = sizeof(tmp);
+    memcpy(tmp, base + src, bytes);
+    uint32_t i;
+    for (i = 0; i + (uint32_t)unit <= bytes; i += (uint32_t)unit) {
+        int j;
+        for (j = 0; j < unit; j++)
+            base[dst + i + j] = tmp[i + unit - 1 - j];
+    }
+}
+HLE_IMPL(XeCryptBnDw_SwapLeBe) {
+    hle_bn_swap(base, HLE_ARG(0), HLE_ARG(1), HLE_ARG(2), 4);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQw_SwapLeBe) {
+    hle_bn_swap(base, HLE_ARG(0), HLE_ARG(1), HLE_ARG(2), 8);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQw_SwapDwQw) {
+    /* swap dword halves inside each qword */
+    if (HLE_ARG(0) && HLE_ARG(1)) {
+        uint32_t i;
+        for (i = 0; i < HLE_ARG(2); i++) {
+            uint32_t a = PPC_LOAD32(base, HLE_ARG(1) + i * 8);
+            uint32_t b = PPC_LOAD32(base, HLE_ARG(1) + i * 8 + 4);
+            PPC_STORE32(base, HLE_ARG(0) + i * 8, b);
+            PPC_STORE32(base, HLE_ARG(0) + i * 8 + 4, a);
+        }
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQw_SwapDwQwLeBe) {
+    hle_bn_swap(base, HLE_ARG(0), HLE_ARG(1), HLE_ARG(2), 8);
+    HLE_RET(0);
+}
+HLE_IMPL(XeCryptBnQwNeCompare) {
+    /* compare qword arrays as BE numbers, return -1/0/1 approx */
+    uint32_t i, n = HLE_ARG(2);
+    for (i = 0; i < n; i++) {
+        uint64_t a = PPC_LOAD64(base, HLE_ARG(0) + i * 8);
+        uint64_t b = PPC_LOAD64(base, HLE_ARG(1) + i * 8);
+        if (a != b) HLE_RET(a > b ? 1 : 0xFFFFFFFFu);
+    }
+    HLE_RET(0);
+}
+
+/* ---- SHA-224/256/384/512 (own implementation) ------------------ */
+typedef struct {
+    uint32_t guest_addr;
+    int bits; /* 224/256/384/512 */
+    uint32_t h32[8];
+    uint64_t h64[8];
+    uint64_t total;
+    uint8_t buf[128];
+    int buflen;
+    int valid;
+} HleShaCtx;
+static HleShaCtx hle_sha[16];
+static HleShaCtx *hle_sha_ctx(uint32_t addr, int bits, int create) {
+    int i, free_slot = -1;
+    for (i = 0; i < 16; i++) {
+        if (hle_sha[i].valid && hle_sha[i].guest_addr == addr)
+            return &hle_sha[i];
+        if (!hle_sha[i].valid && free_slot < 0) free_slot = i;
+    }
+    if (!create || free_slot < 0) return NULL;
+    HleShaCtx *c = &hle_sha[free_slot];
+    memset(c, 0, sizeof(*c));
+    c->guest_addr = addr;
+    c->bits = bits;
+    c->valid = 1;
+    return c;
+}
+#define HLE_ROR32(x,n) (((x) >> (n)) | ((x) << (32 - (n))))
+#define HLE_ROR64(x,n) (((x) >> (n)) | ((x) << (64 - (n))))
+static const uint32_t hle_sha256_k[64] = {
+ 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,
+ 0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,
+ 0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,
+ 0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+ 0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,
+ 0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,
+ 0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,
+ 0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+ 0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,
+ 0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,
+ 0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+static void hle_sha256_block(HleShaCtx *c, const uint8_t *p) {
+    uint32_t w[64];
+    int i;
+    for (i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16)
+             | ((uint32_t)p[i*4+2] << 8) | p[i*4+3];
+    for (i = 16; i < 64; i++) {
+        uint32_t s0 = HLE_ROR32(w[i-15],7) ^ HLE_ROR32(w[i-15],18)
+                    ^ (w[i-15] >> 3);
+        uint32_t s1 = HLE_ROR32(w[i-2],17) ^ HLE_ROR32(w[i-2],19)
+                    ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=c->h32[0],b=c->h32[1],d=c->h32[3],e=c->h32[4];
+    uint32_t f=c->h32[5],g=c->h32[6],h=c->h32[7],cc=c->h32[2];
+    for (i = 0; i < 64; i++) {
+        uint32_t S1 = HLE_ROR32(e,6) ^ HLE_ROR32(e,11)
+                    ^ HLE_ROR32(e,25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + hle_sha256_k[i] + w[i];
+        uint32_t S0 = HLE_ROR32(a,2) ^ HLE_ROR32(a,13)
+                    ^ HLE_ROR32(a,22);
+        uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint32_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d+t1; d=cc; cc=b; b=a; a=t1+t2;
+    }
+    c->h32[0]+=a; c->h32[1]+=b; c->h32[2]+=cc; c->h32[3]+=d;
+    c->h32[4]+=e; c->h32[5]+=f; c->h32[6]+=g; c->h32[7]+=h;
+}
+static const uint64_t hle_sha512_k[80] = {
+ 0x428a2f98d728ae22ull,0x7137449123ef65cdull,0xb5c0fbcfec4d3b2full,
+ 0xe9b5dba58189dbbcull,0x3956c25bf348b538ull,0x59f111f1b605d019ull,
+ 0x923f82a4af194f9bull,0xab1c5ed5da6d8118ull,0xd807aa98a3030242ull,
+ 0x12835b0145706fbeull,0x243185be4ee4b28cull,0x550c7dc3d5ffb4e2ull,
+ 0x72be5d74f27b896full,0x80deb1fe3b1696b1ull,0x9bdc06a725c71235ull,
+ 0xc19bf174cf692694ull,0xe49b69c19ef14ad2ull,0xefbe4786384f25e3ull,
+ 0x0fc19dc68b8cd5b5ull,0x240ca1cc77ac9c65ull,0x2de92c6f592b0275ull,
+ 0x4a7484aa6ea6e483ull,0x5cb0a9dcbd41fbd4ull,0x76f988da831153b5ull,
+ 0x983e5152ee66dfabull,0xa831c66d2db43210ull,0xb00327c898fb213full,
+ 0xbf597fc7beef0ee4ull,0xc6e00bf33da88fc2ull,0xd5a79147930aa725ull,
+ 0x06ca6351e003826full,0x142929670a0e6e70ull,0x27b70a8546d22ffcull,
+ 0x2e1b21385c26c926ull,0x4d2c6dfc5ac42aedull,0x53380d139d95b3dfull,
+ 0x650a73548baf63deull,0x766a0abb3c77b2a8ull,0x81c2c92e47edaee6ull,
+ 0x92722c851482353bull,0xa2bfe8a14cf10364ull,0xa81a664bbc423001ull,
+ 0xc24b8b70d0f89791ull,0xc76c51a30654be30ull,0xd192e819d6ef5218ull,
+ 0xd69906245565a910ull,0xf40e35855771202aull,0x106aa07032bbd1b8ull,
+ 0x19a4c116b8d2d0c8ull,0x1e376c085141ab53ull,0x2748774cdf8eeb99ull,
+ 0x34b0bcb5e19b48a8ull,0x391c0cb3c5c95a63ull,0x4ed8aa4ae3418acbull,
+ 0x5b9cca4f7763e373ull,0x682e6ff3d6b2b8a3ull,0x748f82ee5defb2fcull,
+ 0x78a5636f43172f60ull,0x84c87814a1f0ab72ull,0x8cc702081a6439ecull,
+ 0x90befffa23631e28ull,0xa4506cebde82bde9ull,0xbef9a3f7b2c67915ull,
+ 0xc67178f2e372532bull,0xca273eceea26619cull,0xd186b8c721c0c207ull,
+ 0xeada7dd6cde0eb1eull,0xf57d4f7fee6ed178ull,0x06f067aa72176fbaull,
+ 0x0a637dc5a2c898a6ull,0x113f9804bef90daeull,0x1b710b35131c471bull,
+ 0x28db77f523047d84ull,0x32caab7b40c72493ull,0x3c9ebe0a15c9bebcull,
+ 0x431d67c49c100d4cull,0x4cc5d4becb3e42b6ull,0x597f299cfc657e2aull,
+ 0x5fcb6fab3ad6faecull,0x6c44198c4a475817ull};
+static void hle_sha512_block(HleShaCtx *c, const uint8_t *p) {
+    uint64_t w[80];
+    int i, j;
+    for (i = 0; i < 16; i++) {
+        w[i] = 0;
+        for (j = 0; j < 8; j++) w[i] = (w[i] << 8) | p[i*8+j];
+    }
+    for (i = 16; i < 80; i++) {
+        uint64_t s0 = HLE_ROR64(w[i-15],1) ^ HLE_ROR64(w[i-15],8)
+                    ^ (w[i-15] >> 7);
+        uint64_t s1 = HLE_ROR64(w[i-2],19) ^ HLE_ROR64(w[i-2],61)
+                    ^ (w[i-2] >> 6);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint64_t a=c->h64[0],b=c->h64[1],cc=c->h64[2],d=c->h64[3];
+    uint64_t e=c->h64[4],f=c->h64[5],g=c->h64[6],h=c->h64[7];
+    for (i = 0; i < 80; i++) {
+        uint64_t S1 = HLE_ROR64(e,14) ^ HLE_ROR64(e,18)
+                    ^ HLE_ROR64(e,41);
+        uint64_t ch = (e & f) ^ (~e & g);
+        uint64_t t1 = h + S1 + ch + hle_sha512_k[i] + w[i];
+        uint64_t S0 = HLE_ROR64(a,28) ^ HLE_ROR64(a,34)
+                    ^ HLE_ROR64(a,39);
+        uint64_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint64_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d+t1; d=cc; cc=b; b=a; a=t1+t2;
+    }
+    c->h64[0]+=a; c->h64[1]+=b; c->h64[2]+=cc; c->h64[3]+=d;
+    c->h64[4]+=e; c->h64[5]+=f; c->h64[6]+=g; c->h64[7]+=h;
+}
+static void hle_sha_init(HleShaCtx *c, int bits) {
+    c->bits = bits;
+    c->total = 0;
+    c->buflen = 0;
+    static const uint32_t iv256[8] = {0x6a09e667,0xbb67ae85,
+        0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,
+        0x5be0cd19};
+    static const uint32_t iv224[8] = {0xc1059ed8,0x367cd507,
+        0x3070dd17,0xf70e5939,0xffc00b31,0x68581511,0x64f98fa7,
+        0xbefa4fa4};
+    static const uint64_t iv512[8] = {0x6a09e667f3bcc908ull,
+        0xbb67ae8584caa73bull,0x3c6ef372fe94f82bull,
+        0xa54ff53a5f1d36f1ull,0x510e527fade682d1ull,
+        0x9b05688c2b3e6c1full,0x1f83d9abfb41bd6bull,
+        0x5be0cd19137e2179ull};
+    static const uint64_t iv384[8] = {0xcbbb9d5dc1059ed8ull,
+        0x629a292a367cd507ull,0x9159015a3070dd17ull,
+        0x152fecd8f70e5939ull,0x67332667ffc00b31ull,
+        0x8eb44a8768581511ull,0xdb0c2e0d64f98fa7ull,
+        0x47b5481dbefa4fa4ull};
+    memcpy(c->h32, bits == 224 ? iv224 : iv256, 32);
+    memcpy(c->h64, bits == 384 ? iv384 : iv512, 64);
+}
+static void hle_sha_update(HleShaCtx *c, const uint8_t *data,
+                           uint32_t len) {
+    int block = c->bits >= 384 ? 128 : 64;
+    c->total += len;
+    while (len) {
+        int take = block - c->buflen;
+        if ((uint32_t)take > len) take = (int)len;
+        memcpy(c->buf + c->buflen, data, (size_t)take);
+        c->buflen += take;
+        data += take;
+        len -= (uint32_t)take;
+        if (c->buflen == block) {
+            if (block == 128) hle_sha512_block(c, c->buf);
+            else hle_sha256_block(c, c->buf);
+            c->buflen = 0;
+        }
+    }
+}
+static void hle_sha_final(HleShaCtx *c, uint8_t *out) {
+    int block = c->bits >= 384 ? 128 : 64;
+    int lenbytes = block == 128 ? 16 : 8;
+    uint64_t bits_total = c->total * 8;
+    uint8_t pad = 0x80;
+    hle_sha_update(c, &pad, 1);
+    pad = 0;
+    while (c->buflen != block - lenbytes)
+        hle_sha_update(c, &pad, 1);
+    uint8_t lenbuf[16] = {0};
+    int i;
+    for (i = 0; i < 8; i++)
+        lenbuf[lenbytes - 1 - i] = (uint8_t)(bits_total >> (i * 8));
+    /* feed length without counting it in total again */
+    for (i = 0; i < lenbytes; i++) {
+        c->buf[c->buflen++] = lenbuf[i];
+        if (c->buflen == block) {
+            if (block == 128) hle_sha512_block(c, c->buf);
+            else hle_sha256_block(c, c->buf);
+            c->buflen = 0;
+        }
+    }
+    int outlen = c->bits / 8;
+    if (c->bits >= 384) {
+        for (i = 0; i < outlen; i++)
+            out[i] = (uint8_t)(c->h64[i / 8] >> (56 - (i % 8) * 8));
+    } else {
+        for (i = 0; i < outlen; i++)
+            out[i] = (uint8_t)(c->h32[i / 4] >> (24 - (i % 4) * 8));
+    }
+}
+#define HLE_SHA_FUNCS(bits) \
+HLE_IMPL(XeCryptSha##bits##Init) { \
+    HleShaCtx *c = hle_sha_ctx(HLE_ARG(0), bits, 1); \
+    if (c) hle_sha_init(c, bits); \
+    HLE_RET(0); \
+} \
+HLE_IMPL(XeCryptSha##bits##Update) { \
+    HleShaCtx *c = hle_sha_ctx(HLE_ARG(0), bits, 1); \
+    if (c && HLE_ARG(1)) \
+        hle_sha_update(c, base + HLE_ARG(1), HLE_ARG(2)); \
+    HLE_RET(0); \
+} \
+HLE_IMPL(XeCryptSha##bits##Final) { \
+    HleShaCtx *c = hle_sha_ctx(HLE_ARG(0), bits, 0); \
+    if (c && HLE_ARG(1)) hle_sha_final(c, base + HLE_ARG(1)); \
+    HLE_RET(0); \
+} \
+HLE_IMPL(XeCryptSha##bits) { \
+    /* one-shot (in, len, out) */ \
+    HleShaCtx tmp; \
+    memset(&tmp, 0, sizeof(tmp)); \
+    hle_sha_init(&tmp, bits); \
+    if (HLE_ARG(0)) hle_sha_update(&tmp, base + HLE_ARG(0), \
+                                   HLE_ARG(1)); \
+    if (HLE_ARG(2)) hle_sha_final(&tmp, base + HLE_ARG(2)); \
+    HLE_RET(0); \
+}
+HLE_SHA_FUNCS(256)
+HLE_SHA_FUNCS(384)
+HLE_SHA_FUNCS(512)
+/* SHA-224: Init/Update/Final exist; one-shot may not. */
+HLE_IMPL(XeCryptSha224Init) {
+    HleShaCtx *c = hle_sha_ctx(HLE_ARG(0), 224, 1);
+    if (c) hle_sha_init(c, 224);
+    HLE_RET(0);
+}
+
+/* ---- guest printf family + CRC32 --------------------------------
+ * Formatter shared by sprintf/snprintf/variants/wsprintf.
+ * Args are PPC varargs in r4.. / stack slots (HLE_ARG from a
+ * base index), or a guest va_list pointer for v* forms (array of
+ * BE words). Supports %d %i %u %x %X %o %s %c %p %f %g %e %%,
+ * width/precision/zero-pad/left-justify, l/ll length (64-bit
+ * values occupy a register pair slot approx: read HLE_ARG64). */
+static uint64_t hle_arg64(PPCContext *ctx, uint8_t *base, int i,
+                          uint32_t va) {
+    if (va) return ((uint64_t)PPC_LOAD32(base, va + i * 4) << 32)
+                 | PPC_LOAD32(base, va + i * 4 + 4);
+    return ((uint64_t)HLE_ARG(i) << 32) | HLE_ARG(i + 1);
+}
+static uint32_t hle_arg32(PPCContext *ctx, uint8_t *base, int i,
+                          uint32_t va) {
+    return va ? PPC_LOAD32(base, va + i * 4) : HLE_ARG(i);
+}
+static int hle_vformat(PPCContext *ctx, uint8_t *base, char *out,
+                       int cap, const char *fmt, int arg_base,
+                       uint32_t va, int wide) {
+    int pos = 0, argi = arg_base;
+    const char *p = fmt;
+    /* wide fmt already converted to narrow by caller */
+    (void)wide;
+    while (*p) {
+        if (*p != '%') {
+            if (pos < cap - 1) out[pos] = *p;
+            pos++; p++;
+            continue;
+        }
+        p++;
+        if (*p == '%') {
+            if (pos < cap - 1) out[pos] = '%';
+            pos++; p++;
+            continue;
+        }
+        char specbuf[32];
+        int si = 0;
+        specbuf[si++] = '%';
+        while (*p && strchr("-+ #0", *p) && si < 28)
+            specbuf[si++] = *p++;
+        if (*p == '*') { /* width from arg: skip value */
+            argi++; p++;
+        } else {
+            while (*p >= '0' && *p <= '9' && si < 28)
+                specbuf[si++] = *p++;
+        }
+        if (*p == '.') {
+            if (si < 28) specbuf[si++] = *p;
+            p++;
+            if (*p == '*') { argi++; p++; }
+            else while (*p >= '0' && *p <= '9' && si < 28)
+                specbuf[si++] = *p++;
+        }
+        int is64 = 0;
+        while (*p == 'l' || *p == 'h' || *p == 'I') {
+            if (*p == 'l') is64++;
+            p++;
+            if (p[-1] == 'I') { while (*p >= '0' && *p <= '9') p++; }
+        }
+        char spec = *p ? *p++ : 0;
+        if (!spec) break;
+        char piece[1024];
+        piece[0] = 0;
+        if (spec == 's' || spec == 'S') {
+            uint32_t v = hle_arg32(ctx, base, argi++, va);
+            char s[768];
+            s[0] = 0;
+            if (v) {
+                if (spec == 'S' || wide) {
+                    int i;
+                    for (i = 0; i < 767; i++) {
+                        uint32_t c = PPC_LOAD16(base, v + i * 2);
+                        if (!c) break;
+                        s[i] = c < 128 ? (char)c : '?';
+                        s[i + 1] = 0;
+                    }
+                } else hle_read_ansi(base, v, s, sizeof(s));
+            } else snprintf(s, sizeof(s), "(null)");
+            specbuf[si++] = 's'; specbuf[si] = 0;
+            snprintf(piece, sizeof(piece), specbuf, s);
+        } else if (spec == 'd' || spec == 'i') {
+            if (is64 >= 2 || is64 == 1) {
+                int64_t v = (int64_t)hle_arg64(ctx, base, argi, va);
+                argi += va ? 2 : 2;
+                specbuf[si++] = 'l'; specbuf[si++] = 'l';
+                specbuf[si++] = 'd'; specbuf[si] = 0;
+                snprintf(piece, sizeof(piece), specbuf,
+                         (long long)v);
+            } else {
+                int32_t v = (int32_t)hle_arg32(ctx, base, argi++, va);
+                specbuf[si++] = 'd'; specbuf[si] = 0;
+                snprintf(piece, sizeof(piece), specbuf, v);
+            }
+        } else if (spec == 'u' || spec == 'x' || spec == 'X'
+                   || spec == 'o' || spec == 'p') {
+            if (is64) {
+                uint64_t v = hle_arg64(ctx, base, argi, va);
+                argi += 2;
+                specbuf[si++] = 'l'; specbuf[si++] = 'l';
+                specbuf[si++] = spec == 'p' ? 'x' : spec;
+                specbuf[si] = 0;
+                snprintf(piece, sizeof(piece), specbuf,
+                         (unsigned long long)v);
+            } else {
+                uint32_t v = hle_arg32(ctx, base, argi++, va);
+                specbuf[si++] = spec == 'p' ? 'x' : spec;
+                specbuf[si] = 0;
+                snprintf(piece, sizeof(piece), specbuf, v);
+            }
+        } else if (spec == 'c' || spec == 'C') {
+            uint32_t v = hle_arg32(ctx, base, argi++, va);
+            piece[0] = v ? (char)v : ' ';
+            piece[1] = 0;
+        } else if (spec == 'f' || spec == 'g' || spec == 'e'
+                   || spec == 'E' || spec == 'G') {
+            /* Xenon varargs: double in FPR, shadowed in GPR pair
+             * approx — read 64-bit slot as double bits. */
+            uint64_t bits = hle_arg64(ctx, base, argi, va);
+            argi += 2;
+            double d;
+            memcpy(&d, &bits, 8);
+            specbuf[si++] = spec; specbuf[si] = 0;
+            snprintf(piece, sizeof(piece), specbuf, d);
+        } else {
+            piece[0] = spec; piece[1] = 0;
+        }
+        int n = (int)strlen(piece);
+        int i;
+        for (i = 0; i < n; i++) {
+            if (pos < cap - 1) out[pos] = piece[i];
+            pos++;
+        }
+    }
+    if (cap > 0) out[pos < cap ? pos : cap - 1] = 0;
+    return pos;
+}
+static void hle_read_fmt(uint8_t *base, uint32_t addr, char *out,
+                         int cap, int wide) {
+    if (!wide) { hle_read_ansi(base, addr, out, cap); return; }
+    int i;
+    for (i = 0; i < cap - 1; i++) {
+        uint32_t c = addr ? PPC_LOAD16(base, addr + i * 2) : 0;
+        if (!c) break;
+        out[i] = c < 128 ? (char)c : '?';
+    }
+    out[i] = 0;
+}
+static void hle_write_str(uint8_t *base, uint32_t dst,
+                          const char *s, int wide) {
+    if (!dst) return;
+    if (!wide) { memcpy(base + dst, s, strlen(s) + 1); return; }
+    int i;
+    for (i = 0; s[i]; i++)
+        PPC_STORE16(base, dst + i * 2, (uint8_t)s[i]);
+    PPC_STORE16(base, dst + i * 2, 0);
+}
+static int hle_sprintf_common(PPCContext *ctx, uint8_t *base,
+                              int bounded, int wide, int vform) {
+    /* sprintf(dst, fmt, ...) snprintf(dst, n, fmt, ...)
+     * vsprintf(dst, fmt, va) vsnprintf(dst, n, fmt, va)
+     * _scprintf(fmt, ...) _vscprintf(fmt, va) */
+    char fmt[1024];
+    static char out[8192];
+    uint32_t dst = 0;
+    int cap = (int)sizeof(out);
+    int fmt_arg, arg_base;
+    uint32_t va = 0;
+    if (bounded == 2) { /* count only */
+        fmt_arg = 0;
+        arg_base = 1;
+        if (vform) { va = HLE_ARG(1); arg_base = 0; }
+    } else if (bounded == 1) {
+        dst = HLE_ARG(0);
+        cap = (int)HLE_ARG(1);
+        if (cap > (int)sizeof(out)) cap = (int)sizeof(out);
+        if (cap < 0) cap = 0;
+        fmt_arg = 2;
+        arg_base = 3;
+        if (vform) { va = HLE_ARG(3); arg_base = 0; }
+    } else {
+        dst = HLE_ARG(0);
+        fmt_arg = 1;
+        arg_base = 2;
+        if (vform) { va = HLE_ARG(2); arg_base = 0; }
+    }
+    hle_read_fmt(base, HLE_ARG(fmt_arg), fmt, sizeof(fmt), wide);
+    int n = hle_vformat(ctx, base, out, cap > 0 ? cap : 1, fmt,
+                        arg_base, va, wide);
+    if (dst && bounded != 2) hle_write_str(base, dst, out, wide);
+    return n;
+}
+HLE_IMPL(sprintf) { HLE_RET(hle_sprintf_common(ctx, base, 0, 0, 0)); }
+HLE_IMPL(_snprintf) { HLE_RET(hle_sprintf_common(ctx, base, 1, 0, 0)); }
+HLE_IMPL(_scprintf) { HLE_RET(hle_sprintf_common(ctx, base, 2, 0, 0)); }
+HLE_IMPL(vsprintf) { HLE_RET(hle_sprintf_common(ctx, base, 0, 0, 1)); }
+HLE_IMPL(_vsnprintf) { HLE_RET(hle_sprintf_common(ctx, base, 1, 0, 1)); }
+HLE_IMPL(_vscprintf) { HLE_RET(hle_sprintf_common(ctx, base, 2, 0, 1)); }
+HLE_IMPL(swprintf) { HLE_RET(hle_sprintf_common(ctx, base, 0, 1, 0)); }
+HLE_IMPL(_snwprintf) { HLE_RET(hle_sprintf_common(ctx, base, 1, 1, 0)); }
+HLE_IMPL(_scwprintf) { HLE_RET(hle_sprintf_common(ctx, base, 2, 1, 0)); }
+HLE_IMPL(vswprintf) { HLE_RET(hle_sprintf_common(ctx, base, 0, 1, 1)); }
+HLE_IMPL(_vsnwprintf) { HLE_RET(hle_sprintf_common(ctx, base, 1, 1, 1)); }
+HLE_IMPL(_vscwprintf) { HLE_RET(hle_sprintf_common(ctx, base, 2, 1, 1)); }
+HLE_IMPL(wsprintfA) { HLE_RET(hle_sprintf_common(ctx, base, 0, 0, 0)); }
+HLE_IMPL(wsprintfW) { HLE_RET(hle_sprintf_common(ctx, base, 0, 1, 0)); }
+HLE_IMPL(XamFormatMessage) {
+    /* approx: (dst, size, fmt, ...) same head as snprintf */
+    HLE_RET(hle_sprintf_common(ctx, base, 1, 1, 0));
+}
+HLE_IMPL(RtlComputeCrc32) {
+    /* (seed, buf, len) standard CRC-32/ISO-HDLC */
+    uint32_t crc = HLE_ARG(0) ^ 0xFFFFFFFFu;
+    uint32_t i, len = HLE_ARG(2);
+    for (i = 0; i < len; i++) {
+        crc ^= base[HLE_ARG(1) + i];
+        int k;
+        for (k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int)(crc & 1));
+    }
+    HLE_RET(crc ^ 0xFFFFFFFFu);
+}
+HLE_IMPL(XamBase64Decode) {
+    /* (in, in_len, out, out_len*) approx */
+    static const char *b64 =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        "0123456789+/";
+    char in[4096];
+    hle_read_ansi(base, HLE_ARG(0), in, sizeof(in));
+    uint32_t out = HLE_ARG(2), n = 0;
+    int acc = 0, accbits = 0;
+    const char *p;
+    for (p = in; *p && *p != '='; p++) {
+        const char *q = strchr(b64, *p);
+        if (!q) continue;
+        acc = (acc << 6) | (int)(q - b64);
+        accbits += 6;
+        if (accbits >= 8) {
+            accbits -= 8;
+            if (out) base[out + n] = (uint8_t)(acc >> accbits);
+            n++;
+        }
+    }
+    if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3), n);
+    HLE_RET(0);
+}
+
+/* ---- Io IRP objects ----------------------------------------------
+ * Guest IRP block (0x80) in heap: major, device, buffer, length,
+ * offset lo/hi, event, io_status, status, info. No device drivers
+ * exist in the guest, so IoCallDriver completes the IRP with
+ * STATUS_INVALID_DEVICE_REQUEST and signals the event — the same
+ * shape a real driver stack returns for an unclaimed device. */
+#define HLE_IRP_MAGIC 0x49525021u
+static uint32_t hle_irp_alloc(uint8_t *base, uint32_t major,
+                              uint32_t device, uint32_t buffer,
+                              uint32_t length, uint32_t offset_ptr,
+                              uint32_t event, uint32_t io_status) {
+    uint32_t irp = hle_alloc(base, 0x80, HLE_IRP_MAGIC, 16);
+    if (!irp) return 0;
+    memset(base + irp, 0, 0x80);
+    PPC_STORE32(base, irp + 0, HLE_IRP_MAGIC);
+    PPC_STORE32(base, irp + 4, major);
+    PPC_STORE32(base, irp + 8, device);
+    PPC_STORE32(base, irp + 12, buffer);
+    PPC_STORE32(base, irp + 16, length);
+    if (offset_ptr) PPC_STORE64(base, irp + 24,
+                                PPC_LOAD64(base, offset_ptr));
+    PPC_STORE32(base, irp + 32, event);
+    PPC_STORE32(base, irp + 36, io_status);
+    PPC_STORE32(base, irp + 40, 0xC0000010u);
+    return irp;
+}
+static int hle_irp_valid(uint8_t *base, uint32_t irp) {
+    return irp && PPC_LOAD32(base, irp) == HLE_IRP_MAGIC;
+}
+static void hle_irp_complete(uint8_t *base, uint32_t irp) {
+    if (!hle_irp_valid(base, irp)) return;
+    uint32_t io_status = PPC_LOAD32(base, irp + 36);
+    if (io_status)
+        hle_io_status(base, io_status, PPC_LOAD32(base, irp + 40),
+                      PPC_LOAD32(base, irp + 44));
+    uint32_t event = PPC_LOAD32(base, irp + 32);
+    HleObject *o = hle_from_handle(event);
+    if (!o) o = hle_from_guest(event, 0);
+    if (o) hle_signal(o);
+}
+HLE_IMPL(IoBuildSynchronousFsdRequest) {
+    /* (major, device, buffer, length, offset*, event, io_status*) */
+    HLE_RET(hle_irp_alloc(base, HLE_ARG(0), HLE_ARG(1), HLE_ARG(2),
+                          HLE_ARG(3), HLE_ARG(4), HLE_ARG(5),
+                          HLE_ARG(6)));
+}
+HLE_IMPL(IoBuildAsynchronousFsdRequest) {
+    /* (major, device, buffer, length, offset*, io_status*) */
+    HLE_RET(hle_irp_alloc(base, HLE_ARG(0), HLE_ARG(1), HLE_ARG(2),
+                          HLE_ARG(3), HLE_ARG(4), 0, HLE_ARG(5)));
+}
+HLE_IMPL(IoBuildDeviceIoControlRequest) {
+    /* (ioctl, device, in, in_len, out, out_len, internal, event,
+     *  io_status*) */
+    HLE_RET(hle_irp_alloc(base, 0x0E, HLE_ARG(1), HLE_ARG(4),
+                          HLE_ARG(5), 0, HLE_ARG(7), HLE_ARG(8)));
+}
+HLE_IMPL(IoAllocateIrp) {
+    /* (stack_size, charge_quota) */
+    HLE_RET(hle_irp_alloc(base, 0, 0, 0, 0, 0, 0, 0));
+}
+HLE_IMPL(IoInitializeIrp) {
+    /* (irp, packet_size, stack_size) zero the block, keep magic */
+    if (HLE_ARG(0)) {
+        memset(base + HLE_ARG(0), 0, 0x80);
+        PPC_STORE32(base, HLE_ARG(0), HLE_IRP_MAGIC);
+        PPC_STORE32(base, HLE_ARG(0) + 40, 0xC0000010u);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(IoFreeIrp) {
+    if (hle_irp_valid(base, HLE_ARG(0))) hle_free(base, HLE_ARG(0));
+    HLE_RET(0);
+}
+HLE_IMPL(IoCompleteRequest) {
+    hle_irp_complete(base, HLE_ARG(0));
+    HLE_RET(0);
+}
+HLE_IMPL(IoCallDriver) {
+    /* (device, irp): no drivers -> complete invalid-device */
+    if (hle_irp_valid(base, HLE_ARG(1))) {
+        PPC_STORE32(base, HLE_ARG(1) + 40, 0xC0000010u);
+        hle_irp_complete(base, HLE_ARG(1));
+    }
+    HLE_RET(0xC0000010u /*STATUS_INVALID_DEVICE_REQUEST*/);
+}
+HLE_IMPL(IoInvalidDeviceRequest) { HLE_RET(0xC0000010u); }
+HLE_IMPL(IoCreateDevice) {
+    /* (driver, ext_size, name, type, chars, exclusive, device**) */
+    uint32_t dev = hle_alloc(base, 0x100, 0x44455621u, 16);
+    if (hle_ptr_ok(HLE_ARG(6))) PPC_STORE32(base, HLE_ARG(6), dev);
+    HLE_RET(dev ? HLE_STATUS_OK : HLE_STATUS_NO_MEMORY);
+}
+HLE_IMPL(IoDeleteDevice) { HLE_RET(0); }
+HLE_IMPL(IoDismountVolumeByFileHandle) { HLE_RET(HLE_STATUS_OK); }
+HLE_IMPL(IoQueueThreadIrp) { HLE_RET(0); }
+HLE_IMPL(IoSetIoCompletion) { HLE_RET(HLE_STATUS_OK); }
+HLE_IMPL(IoStartNextPacket) { HLE_RET(0); }
+HLE_IMPL(IoStartNextPacketByKey) { HLE_RET(0); }
+HLE_IMPL(IoStartPacket) { HLE_RET(0); }
+HLE_IMPL(IoSynchronousDeviceIoControlRequest) {
+    HLE_RET(0xC0000010u);
+}
+HLE_IMPL(IoSynchronousFsdRequest) { HLE_RET(0xC0000010u); }
+HLE_IMPL(IoAcquireDeviceObjectLock) { HLE_RET(0); }
+HLE_IMPL(IoReleaseDeviceObjectLock) { HLE_RET(0); }
+HLE_IMPL(IoAcquireCancelSpinLock) {
+    if (hle_ptr_ok(HLE_ARG(0))) base[HLE_ARG(0)] = (uint8_t)hle_irql;
+    HLE_RET(0);
+}
+HLE_IMPL(IoReleaseCancelSpinLock) { HLE_RET(0); }
+HLE_IMPL(NtCancelIoFile) {
+    hle_io_status(base, HLE_ARG(1), HLE_STATUS_OK, 0);
+    HLE_RET(HLE_STATUS_OK); /* sync IO: nothing pending */
+}
+HLE_IMPL(NtCancelIoFileEx) {
+    hle_io_status(base, HLE_ARG(2), HLE_STATUS_OK, 0);
+    HLE_RET(HLE_STATUS_OK);
+}
+
+/* ---- Ke queues / DPC / APC (host-side, synchronous) ------------- */
+typedef struct {
+    uint32_t guest_addr, routine, context, normal_routine;
+    int kind; /* 1 dpc, 2 apc */
+} HleDeferred;
+static HleDeferred hle_deferred[128];
+static HleDeferred *hle_deferred_find(uint32_t addr, int kind,
+                                      int create) {
+    int i, free_slot = -1;
+    for (i = 0; i < 128; i++) {
+        if (hle_deferred[i].guest_addr == addr && addr)
+            return &hle_deferred[i];
+        if (!hle_deferred[i].guest_addr && free_slot < 0)
+            free_slot = i;
+    }
+    if (!create || free_slot < 0) return NULL;
+    hle_deferred[free_slot].guest_addr = addr;
+    hle_deferred[free_slot].kind = kind;
+    return &hle_deferred[free_slot];
+}
+HLE_IMPL(KeInitializeDpc) {
+    HleDeferred *d = hle_deferred_find(HLE_ARG(0), 1, 1);
+    if (d) { d->routine = HLE_ARG(1); d->context = HLE_ARG(2); }
+    HLE_RET(0);
+}
+HLE_IMPL(KeInsertQueueDpc) {
+    /* Synchronous DPC: run routine(context, arg1, arg2) now.
+     * Documented: no IRQL/DPC-level deferral in this HLE. */
+    HleDeferred *d = hle_deferred_find(HLE_ARG(0), 1, 0);
+    if (d && d->routine) {
+        uint64_t saved[3] = {ctx->r[3], ctx->r[4], ctx->r[5]};
+        ctx->r[3] = d->context;
+        ctx->r[4] = HLE_ARG(1);
+        ctx->r[5] = HLE_ARG(2);
+        ppc_call_indirect(ctx, base, d->routine);
+        ctx->r[3] = saved[0]; ctx->r[4] = saved[1];
+        ctx->r[5] = saved[2];
+    }
+    HLE_RET(1);
+}
+HLE_IMPL(KeRemoveQueueDpc) { HLE_RET(0); }
+HLE_IMPL(KeInitializeApc) {
+    /* (apc, thread, env, kernel_routine, rundown, normal, mode,
+     *  context) */
+    HleDeferred *d = hle_deferred_find(HLE_ARG(0), 2, 1);
+    if (d) {
+        d->routine = HLE_ARG(3);
+        d->normal_routine = HLE_ARG(5);
+        d->context = HLE_ARG(7);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeInsertQueueApc) {
+    HleDeferred *d = hle_deferred_find(HLE_ARG(0), 2, 0);
+    if (d && d->normal_routine) {
+        uint64_t saved[3] = {ctx->r[3], ctx->r[4], ctx->r[5]};
+        ctx->r[3] = d->context;
+        ctx->r[4] = HLE_ARG(1);
+        ctx->r[5] = HLE_ARG(2);
+        ppc_call_indirect(ctx, base, d->normal_routine);
+        ctx->r[3] = saved[0]; ctx->r[4] = saved[1];
+        ctx->r[5] = saved[2];
+    }
+    HLE_RET(1);
+}
+HLE_IMPL(KeRemoveQueueApc) { HLE_RET(0); }
+HLE_IMPL(KeCallAndBlockOnDpcRoutine) {
+    /* (routine, arg) run inline */
+    if (HLE_ARG(0)) {
+        uint64_t s3 = ctx->r[3];
+        ctx->r[3] = HLE_ARG(1);
+        ppc_call_indirect(ctx, base, HLE_ARG(0));
+        uint32_t r = (uint32_t)ctx->r[3];
+        ctx->r[3] = s3;
+        HLE_RET(r);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeCallAndWaitForDpcRoutine) {
+    if (HLE_ARG(0)) {
+        uint64_t s3 = ctx->r[3];
+        ctx->r[3] = HLE_ARG(1);
+        ppc_call_indirect(ctx, base, HLE_ARG(0));
+        uint32_t r = (uint32_t)ctx->r[3];
+        ctx->r[3] = s3;
+        HLE_RET(r);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeExecuteOnProtectedStack) {
+    if (HLE_ARG(0)) {
+        uint64_t s3 = ctx->r[3];
+        ctx->r[3] = HLE_ARG(1);
+        ppc_call_indirect(ctx, base, HLE_ARG(0));
+        uint32_t r = (uint32_t)ctx->r[3];
+        ctx->r[3] = s3;
+        HLE_RET(r);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeIpiGenericCall) {
+    if (HLE_ARG(0)) {
+        uint64_t s3 = ctx->r[3];
+        ctx->r[3] = HLE_ARG(1);
+        ppc_call_indirect(ctx, base, HLE_ARG(0));
+        uint32_t r = (uint32_t)ctx->r[3];
+        ctx->r[3] = s3;
+        HLE_RET(r);
+    }
+    HLE_RET(0);
+}
+/* KQUEUE: guest list head at queue+8 (flink/blink BE words in
+ * each entry). Insert appends, Remove pops head. */
+HLE_IMPL(KeInitializeQueue) {
+    if (HLE_ARG(0)) {
+        PPC_STORE32(base, HLE_ARG(0) + 8, HLE_ARG(0) + 8);
+        PPC_STORE32(base, HLE_ARG(0) + 12, HLE_ARG(0) + 8);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeInsertQueue) {
+    uint32_t q = HLE_ARG(0), entry = HLE_ARG(1);
+    if (q && entry) {
+        uint32_t tail = PPC_LOAD32(base, q + 12);
+        PPC_STORE32(base, entry, q + 8);
+        PPC_STORE32(base, entry + 4, tail);
+        PPC_STORE32(base, tail, entry);
+        PPC_STORE32(base, q + 12, entry);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeInsertHeadQueue) {
+    uint32_t q = HLE_ARG(0), entry = HLE_ARG(1);
+    if (q && entry) {
+        uint32_t head = PPC_LOAD32(base, q + 8);
+        PPC_STORE32(base, entry, head);
+        PPC_STORE32(base, entry + 4, q + 8);
+        PPC_STORE32(base, head + 4, entry);
+        PPC_STORE32(base, q + 8, entry);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(KeRemoveQueue) {
+    uint32_t q = HLE_ARG(0);
+    if (!q) HLE_RET(0);
+    uint32_t head = PPC_LOAD32(base, q + 8);
+    if (!head || head == q + 8) HLE_RET(0); /* empty: no wait */
+    uint32_t next = PPC_LOAD32(base, head);
+    PPC_STORE32(base, q + 8, next);
+    PPC_STORE32(base, next + 4, q + 8);
+    HLE_RET(head);
+}
+HLE_IMPL(KeRundownQueue) { HLE_RET(0); }
+HLE_IMPL(KeInitializeDeviceQueue) { HLE_RET(0); }
+HLE_IMPL(KeInsertDeviceQueue) { HLE_RET(1); }
+HLE_IMPL(KeInsertByKeyDeviceQueue) { HLE_RET(1); }
+HLE_IMPL(KeRemoveDeviceQueue) { HLE_RET(0); }
+HLE_IMPL(KeRemoveByKeyDeviceQueue) { HLE_RET(0); }
+HLE_IMPL(KeRemoveEntryDeviceQueue) { HLE_RET(0); }
+HLE_IMPL(KeInitializeInterrupt) { HLE_RET(HLE_STATUS_OK); }
+HLE_IMPL(KeConnectInterrupt) { HLE_RET(0); }
+HLE_IMPL(KeDisconnectInterrupt) { HLE_RET(0); }
+HLE_IMPL(KeBugCheck) {
+    fprintf(stderr, "[applex360] KeBugCheck(0x%x) — halting\n",
+            HLE_ARG(0));
+    exit(1);
+    HLE_RET(0);
+}
+HLE_IMPL(KeBugCheckEx) {
+    fprintf(stderr, "[applex360] KeBugCheckEx(0x%x) — halting\n",
+            HLE_ARG(0));
+    exit(1);
+    HLE_RET(0);
+}
+HLE_IMPL(KeRaiseIrqlToDpcLevel) {
+    int old = hle_irql;
+    hle_irql = 2;
+    HLE_RET(old);
+}
+HLE_IMPL(KeSuspendThread) { HLE_RET(0); }
+HLE_IMPL(NtSuspendThread) {
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(HLE_STATUS_OK); /* recorded only: host threads run on */
+}
+HLE_IMPL(KeQueryBackgroundProcessors) { HLE_RET(0); }
+HLE_IMPL(KeSetBackgroundProcessors) { HLE_RET(0); }
+
+/* ---- Mm / Nt / Ob / Rtl / Ex misc ------------------------------- */
+HLE_IMPL(MmDoubleMapMemory) { HLE_RET(HLE_ARG(0)); }
+HLE_IMPL(MmUnmapMemory) { HLE_RET(0); }
+HLE_IMPL(MmMapIoSpace) { HLE_RET(HLE_ARG(0)); }
+HLE_IMPL(MmUnmapIoSpace) { HLE_RET(0); }
+HLE_IMPL(MmLockAndMapSegmentArray) { HLE_RET(0); }
+HLE_IMPL(MmUnlockAndUnmapSegmentArray) { HLE_RET(0); }
+HLE_IMPL(MmLockUnlockBufferPages) { HLE_RET(0); }
+HLE_IMPL(MmPersistPhysicalMemoryAllocation) { HLE_RET(0); }
+HLE_IMPL(MmSplitPhysicalMemoryAllocation) { HLE_RET(0); }
+HLE_IMPL(MmQueryStatistics) {
+    /* approx: total/available physical pages (4K) at head */
+    if (HLE_ARG(0)) {
+        memset(base + HLE_ARG(0), 0, 64);
+        PPC_STORE32(base, HLE_ARG(0), 131072);      /* 512MB */
+        PPC_STORE32(base, HLE_ARG(0) + 4, 65536);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(MmDbgReadCheck) { HLE_RET(1); }
+HLE_IMPL(MmDbgWriteCheck) { HLE_RET(1); }
+HLE_IMPL(MmDbgReleaseAddress) { HLE_RET(0); }
+HLE_IMPL(MmGetPoolPagesType) { HLE_RET(0); }
+HLE_IMPL(MmResetLowestAvailablePages) { HLE_RET(0); }
+HLE_IMPL(NtAllocateEncryptedMemory) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0), 0x454E4352u, 4096));
+}
+HLE_IMPL(NtFreeEncryptedMemory) {
+    hle_free(base, HLE_ARG(0));
+    HLE_RET(0);
+}
+HLE_IMPL(NtQueryDirectoryObject) {
+    HLE_RET(HLE_STATUS_NOT_FOUND);
+}
+HLE_IMPL(ObOpenObjectByName) { HLE_RET(HLE_STATUS_NOT_FOUND); }
+HLE_IMPL(ObReferenceObjectByName) { HLE_RET(HLE_STATUS_NOT_FOUND); }
+HLE_IMPL(RtlCaptureContext) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), 0, 0x2CC);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlCaptureStackBackTrace) { HLE_RET(0); }
+HLE_IMPL(RtlCompareUtf8ToUnicode) {
+    /* approx: (utf8, utf8_len, unicode, unicode_chars) */
+    uint32_t i, n = HLE_ARG(1), m = HLE_ARG(3);
+    uint32_t len = n < m ? n : m;
+    for (i = 0; i < len; i++) {
+        uint32_t a = base[HLE_ARG(0) + i];
+        uint32_t b = PPC_LOAD16(base, HLE_ARG(2) + i * 2);
+        if (a != b) HLE_RET(a > b ? 1 : 0xFFFFFFFFu);
+    }
+    HLE_RET(n == m ? 0 : (n > m ? 1 : 0xFFFFFFFFu));
+}
+HLE_IMPL(RtlGetCallersAddress) {
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE32(base, HLE_ARG(0), 0);
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlImageXexHeaderField) { HLE_RET(0); }
+HLE_IMPL(RtlLookupFunctionEntry) { HLE_RET(0); }
+HLE_IMPL(RtlImageDirectoryEntryToData) { HLE_RET(0); }
+HLE_IMPL(RtlImageNtHeader) {
+    uint32_t p = HLE_ARG(0);
+    HLE_RET(p && base[p] == 'M' && base[p + 1] == 'Z' ? p : 0);
+}
+HLE_IMPL(RtlRaiseException) {
+    fprintf(stderr, "[applex360] RtlRaiseException — aborting\n");
+    abort();
+    HLE_RET(0);
+}
+HLE_IMPL(RtlRaiseStatus) {
+    fprintf(stderr, "[applex360] RtlRaiseStatus(0x%x) — aborting\n",
+            HLE_ARG(0));
+    abort();
+    HLE_RET(0);
+}
+HLE_IMPL(RtlRip) {
+    fprintf(stderr, "[applex360] RtlRip — aborting\n");
+    abort();
+    HLE_RET(0);
+}
+HLE_IMPL(RtlUnwind) { HLE_RET(0); }
+HLE_IMPL(RtlUnwind2) { HLE_RET(0); }
+HLE_IMPL(RtlSetVectoredExceptionHandler) { HLE_RET(0); }
+HLE_IMPL(RtlClearVectoredExceptionHandler) { HLE_RET(0); }
+HLE_IMPL(ExSetBetaFeaturesEnabled) { HLE_RET(0); }
+HLE_IMPL(ExIsBetaFeatureEnabled) { HLE_RET(0); }
+HLE_IMPL(ExReadModifyWriteXConfigSettingUlong) {
+    uint32_t key = 0xC0000000u | (HLE_ARG(0) << 16)
+                 | (HLE_ARG(1) & 0xFFFF);
+    HleKV *kv = hle_kv_find(key, 1);
+    uint32_t old = kv && kv->len >= 4 ? *(uint32_t *)kv->data : 0;
+    if (kv) {
+        kv->len = 4;
+        *(uint32_t *)kv->data = (old & ~HLE_ARG(3)) | HLE_ARG(2);
+    }
+    HLE_RET(old);
+}
+HLE_IMPL(ExRegisterXConfigNotification) { HLE_RET(0); }
+HLE_IMPL(ExInitializeAlarm) { HLE_RET(0); }
+HLE_IMPL(ExSetAlarm) { HLE_RET(0); }
+HLE_IMPL(ExCancelAlarm) { HLE_RET(0); }
+HLE_IMPL(ExTryToAcquireReadWriteLockExclusive) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    HLE_RET(o && pthread_mutex_trylock(&o->mutex) == 0 ? 1 : 0);
+}
+HLE_IMPL(ExTryToAcquireReadWriteLockShared) {
+    HleObject *o = hle_cs(HLE_ARG(0), 1);
+    HLE_RET(o && pthread_mutex_trylock(&o->mutex) == 0 ? 1 : 0);
+}
+HLE_IMPL(ExExpansionInstall) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(ExExpansionCall) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(ExFreeDebugPool) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(ExDebugMonitorService) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(FscGetCacheElementCount) { HLE_RET(hle_fsc_cache_count); }
+HLE_IMPL(FscSetCacheElementCount) {
+    hle_fsc_cache_count = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(DbgLoadImageSymbols) { HLE_RET(0); }
+HLE_IMPL(DbgUnLoadImageSymbols) { HLE_RET(0); }
+HLE_IMPL(DmPrintData) { HLE_RET(0); }
+
+/* ---- XMA / XAudio: silent pipeline, no decode -------------------
+ * Contexts/buffers are real bookkeeping; submitted frames are
+ * dropped (silence). No fake decode: guest hears nothing until a
+ * real XMA decoder + audio output land. */
+typedef struct {
+    uint32_t guest_addr;
+    int enabled;
+    uint32_t in_buf[2], in_valid[2], in_read_off;
+    uint32_t out_read_off, out_valid;
+    uint32_t loop_data;
+} HleXmaCtx;
+static HleXmaCtx hle_xma[32];
+static HleXmaCtx *hle_xma_ctx(uint32_t addr, int create) {
+    int i, free_slot = -1;
+    for (i = 0; i < 32; i++) {
+        if (hle_xma[i].guest_addr == addr && addr)
+            return &hle_xma[i];
+        if (!hle_xma[i].guest_addr && free_slot < 0) free_slot = i;
+    }
+    if (!create || free_slot < 0) return NULL;
+    memset(&hle_xma[free_slot], 0, sizeof(HleXmaCtx));
+    hle_xma[free_slot].guest_addr = addr;
+    return &hle_xma[free_slot];
+}
+HLE_IMPL(XMACreateContext) {
+    /* (context**) approx */
+    uint32_t addr = hle_alloc(base, 0x100, 0x584D4121u, 16);
+    if (addr) hle_xma_ctx(addr, 1);
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE32(base, HLE_ARG(0), addr);
+    HLE_RET(addr ? 0 : 8);
+}
+HLE_IMPL(XMAInitializeContext) {
+    hle_xma_ctx(HLE_ARG(0), 1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAReleaseContext) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    if (c) c->guest_addr = 0;
+    HLE_RET(0);
+}
+HLE_IMPL(XMAEnableContext) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->enabled = 1;
+    HLE_RET(0);
+}
+HLE_IMPL(XMADisableContext) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    if (c) c->enabled = 0;
+    HLE_RET(0);
+}
+HLE_IMPL(XMAGetOutputBufferWriteOffset) { HLE_RET(0); }
+HLE_IMPL(XMASetOutputBufferReadOffset) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->out_read_off = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAGetOutputBufferReadOffset) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    HLE_RET(c ? c->out_read_off : 0);
+}
+HLE_IMPL(XMASetOutputBufferValid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->out_valid = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAIsOutputBufferValid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    HLE_RET(c ? c->out_valid : 0);
+}
+HLE_IMPL(XMASetInputBuffer0Valid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->in_valid[0] = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAIsInputBuffer0Valid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    HLE_RET(c ? c->in_valid[0] : 0);
+}
+HLE_IMPL(XMASetInputBuffer1Valid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->in_valid[1] = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAIsInputBuffer1Valid) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    HLE_RET(c ? c->in_valid[1] : 0);
+}
+HLE_IMPL(XMASetInputBuffer0) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->in_buf[0] = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMASetInputBuffer1) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->in_buf[1] = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAGetPacketMetadata) {
+    if (hle_ptr_ok(HLE_ARG(1))) memset(base + HLE_ARG(1), 0, 32);
+    HLE_RET(0);
+}
+HLE_IMPL(XMABlockWhileInUse) { HLE_RET(0); }
+HLE_IMPL(XMASetLoopData) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->loop_data = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMASetInputBufferReadOffset) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 1);
+    if (c) c->in_read_off = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XMAGetInputBufferReadOffset) {
+    HleXmaCtx *c = hle_xma_ctx(HLE_ARG(0), 0);
+    HLE_RET(c ? c->in_read_off : 0);
+}
+HLE_IMPL(XAudioRenderDriverInitialize) { HLE_RET(0); }
+HLE_IMPL(XAudioRegisterRenderDriverClient) { HLE_RET(0); }
+HLE_IMPL(XAudioUnregisterRenderDriverClient) { HLE_RET(0); }
+HLE_IMPL(XAudioSubmitRenderDriverFrame) { HLE_RET(0); }
+HLE_IMPL(XAudioRenderDriverLock) { HLE_RET(0); }
+HLE_IMPL(XAudioGetVoiceCategoryVolumeChangeMask) { HLE_RET(0); }
+HLE_IMPL(XAudioGetVoiceCategoryVolume) {
+    if (hle_ptr_ok(HLE_ARG(1)))
+        PPC_STORE32(base, HLE_ARG(1), hle_voice_volume_bits);
+    HLE_RET(0);
+}
+HLE_IMPL(XAudioSetVoiceCategoryVolume) {
+    hle_voice_volume_bits = HLE_ARG(1);
+    HLE_RET(0);
+}
+HLE_IMPL(XAudioBeginDigitalBypassMode) { HLE_RET(0); }
+HLE_IMPL(XAudioEndDigitalBypassMode) { HLE_RET(0); }
+HLE_IMPL(XAudioSubmitDigitalPacket) { HLE_RET(0); }
+HLE_IMPL(XAudioQueryDriverPerformance) {
+    if (hle_ptr_ok(HLE_ARG(0))) memset(base + HLE_ARG(0), 0, 32);
+    HLE_RET(0);
+}
+HLE_IMPL(XAudioGetRenderDriverThread) { HLE_RET(0); }
+HLE_IMPL(XAudioGetSpeakerConfig) { HLE_RET(hle_speaker_config); }
+HLE_IMPL(XAudioSetSpeakerConfig) {
+    hle_speaker_config = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(XAudioOverrideSpeakerConfig) {
+    hle_speaker_config = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(XAudioSuspendRenderDriverClients) { HLE_RET(0); }
+HLE_IMPL(XAudioRegisterRenderDriverMECClient) { HLE_RET(0); }
+HLE_IMPL(XAudioUnregisterRenderDriverMECClient) { HLE_RET(0); }
+HLE_IMPL(XAudioCaptureRenderDriverFrame) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XAudioGetRenderDriverTic) { HLE_RET(0); }
+HLE_IMPL(XAudioEnableDucker) { HLE_RET(0); }
+HLE_IMPL(XAudioSetDuckerLevel) { HLE_RET(0); }
+HLE_IMPL(XAudioIsDuckerEnabled) { HLE_RET(0); }
+HLE_IMPL(XAudioGetDuckerLevel) { HLE_RET(0); }
+HLE_IMPL(XAudioGetDuckerThreshold) { HLE_RET(0); }
+HLE_IMPL(XAudioSetDuckerThreshold) { HLE_RET(0); }
+HLE_IMPL(XAudioGetDuckerAttackTime) { HLE_RET(0); }
+HLE_IMPL(XAudioSetDuckerAttackTime) { HLE_RET(0); }
+HLE_IMPL(XAudioGetDuckerReleaseTime) { HLE_RET(0); }
+HLE_IMPL(XAudioSetDuckerReleaseTime) { HLE_RET(0); }
+HLE_IMPL(XAudioGetDuckerHoldTime) { HLE_RET(0); }
+HLE_IMPL(XAudioSetDuckerHoldTime) { HLE_RET(0); }
+HLE_IMPL(XAudioGetUnderrunCount) { HLE_RET(0); }
+HLE_IMPL(XAudioSetProcessFrameCallback) { HLE_RET(0); }
+
+/* ---- xam Win32 layer (real, on host files/objects) -------------- */
+static uint32_t hle_win32_open(PPCContext *ctx, uint8_t *base,
+                               int create_always) {
+    /* CreateFileA(name, access, share, sec, disposition, flags,
+     * template) */
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    if (!guest[0]) { hle_last_error = 2; return 0xFFFFFFFFu; }
+    hle_map_path(guest, path, sizeof(path));
+    uint32_t access = HLE_ARG(1);
+    int flags = (access & 0x40000000u)
+              ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY)
+              : O_RDONLY;
+    uint32_t disp = create_always ? HLE_ARG(4) : 3;
+    /* CREATE_NEW=1 CREATE_ALWAYS=2 OPEN_EXISTING=3 OPEN_ALWAYS=4
+     * TRUNCATE_EXISTING=5 */
+    if (disp == 1) flags |= O_CREAT | O_EXCL;
+    else if (disp == 2) flags |= O_CREAT | O_TRUNC;
+    else if (disp == 4) flags |= O_CREAT;
+    else if (disp == 5) flags |= O_TRUNC;
+    int fd = open(path, flags, 0644);
+    if (fd < 0) {
+        hle_last_error = errno == ENOENT ? 2 : 5;
+        return 0xFFFFFFFFu;
+    }
+    HleObject *o = hle_new_object(HLE_OBJ_FILE);
+    if (!o) { close(fd); return 0xFFFFFFFFu; }
+    o->fd = fd;
+    snprintf(o->path, sizeof(o->path), "%.511s", path);
+    hle_last_error = 0;
+    return hle_handle_for(o);
+}
+HLE_IMPL(CreateFileA) { HLE_RET(hle_win32_open(ctx, base, 1)); }
+HLE_IMPL(CloseHandle) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) { hle_last_error = 6; HLE_RET(0); }
+    if (o->kind == HLE_OBJ_FILE && o->fd >= 0) close(o->fd);
+    o->fd = -1;
+    if (o->dir) { closedir((DIR *)o->dir); o->dir = NULL; }
+    free(o->enum_items);
+    o->enum_items = NULL;
+    /* drop handle slot */
+    uint32_t slot = (HLE_ARG(0) - 0xF8000000u) / 4u;
+    pthread_mutex_lock(&hle_lock);
+    if (slot < HLE_MAX_OBJECTS && hle_objects[slot] == o)
+        hle_objects[slot] = NULL;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(1);
+}
+HLE_IMPL(ReadFile) {
+    /* (handle, buf, bytes, read*, overlapped) */
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || o->fd < 0) { hle_last_error = 6; HLE_RET(0); }
+    ssize_t n = pread(o->fd, base + HLE_ARG(1), HLE_ARG(2),
+                      (off_t)o->file_pos);
+    if (n < 0) { hle_last_error = 5; HLE_RET(0); }
+    o->file_pos += (uint64_t)n;
+    if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3),
+                                            (uint32_t)n);
+    HLE_RET(1);
+}
+HLE_IMPL(WriteFile) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || o->fd < 0) { hle_last_error = 6; HLE_RET(0); }
+    ssize_t n = pwrite(o->fd, base + HLE_ARG(1), HLE_ARG(2),
+                       (off_t)o->file_pos);
+    if (n < 0) { hle_last_error = 5; HLE_RET(0); }
+    o->file_pos += (uint64_t)n;
+    if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3),
+                                            (uint32_t)n);
+    HLE_RET(1);
+}
+HLE_IMPL(FlushFileBuffers) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (o && o->fd >= 0) fsync(o->fd);
+    HLE_RET(o ? 1 : 0);
+}
+HLE_IMPL(SetFilePointer) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || o->fd < 0) HLE_RET(0xFFFFFFFFu);
+    int64_t dist = (int32_t)HLE_ARG(1);
+    if (hle_ptr_ok(HLE_ARG(2)))
+        dist |= (int64_t)(int32_t)PPC_LOAD32(base, HLE_ARG(2)) << 32;
+    int whence = HLE_ARG(3) == 1 ? SEEK_CUR
+               : HLE_ARG(3) == 2 ? SEEK_END : SEEK_SET;
+    off_t pos = lseek(o->fd, (off_t)dist, whence);
+    if (pos < 0) HLE_RET(0xFFFFFFFFu);
+    o->file_pos = (uint64_t)pos;
+    if (hle_ptr_ok(HLE_ARG(2)))
+        PPC_STORE32(base, HLE_ARG(2), (uint32_t)(pos >> 32));
+    HLE_RET((uint32_t)pos);
+}
+HLE_IMPL(SetFilePointerEx) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || o->fd < 0) HLE_RET(0);
+    int64_t dist = (int64_t)(((uint64_t)HLE_ARG(1) << 32)
+                             | HLE_ARG(2));
+    int whence = HLE_ARG(4) == 1 ? SEEK_CUR
+               : HLE_ARG(4) == 2 ? SEEK_END : SEEK_SET;
+    off_t pos = lseek(o->fd, (off_t)dist, whence);
+    if (pos < 0) HLE_RET(0);
+    o->file_pos = (uint64_t)pos;
+    if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE64(base, HLE_ARG(3),
+                                            (uint64_t)pos);
+    HLE_RET(1);
+}
+HLE_IMPL(GetFileSize) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    struct stat st;
+    if (!o || o->fd < 0 || fstat(o->fd, &st) != 0)
+        HLE_RET(0xFFFFFFFFu);
+    if (hle_ptr_ok(HLE_ARG(1)))
+        PPC_STORE32(base, HLE_ARG(1), (uint32_t)(st.st_size >> 32));
+    HLE_RET((uint32_t)st.st_size);
+}
+HLE_IMPL(GetFileSizeEx) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    struct stat st;
+    if (!o || o->fd < 0 || fstat(o->fd, &st) != 0) HLE_RET(0);
+    if (hle_ptr_ok(HLE_ARG(1)))
+        PPC_STORE64(base, HLE_ARG(1), (uint64_t)st.st_size);
+    HLE_RET(1);
+}
+HLE_IMPL(SetEndOfFile) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    HLE_RET(o && o->fd >= 0
+            && ftruncate(o->fd, (off_t)o->file_pos) == 0 ? 1 : 0);
+}
+HLE_IMPL(CreateDirectoryA) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    HLE_RET(mkdir(path, 0755) == 0 ? 1 : 0);
+}
+HLE_IMPL(RtlRemoveDirectory) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    HLE_RET(rmdir(path) == 0 ? 1 : 0);
+}
+HLE_IMPL(DeleteFileA) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    HLE_RET(unlink(path) == 0 ? 1 : 0);
+}
+HLE_IMPL(CopyFileA) {
+    char g1[512], g2[512], p1[1024], p2[1024];
+    hle_read_ansi(base, HLE_ARG(0), g1, sizeof(g1));
+    hle_read_ansi(base, HLE_ARG(1), g2, sizeof(g2));
+    hle_map_path(g1, p1, sizeof(p1));
+    hle_map_path(g2, p2, sizeof(p2));
+    if (HLE_ARG(2) && access(p2, F_OK) == 0) HLE_RET(0);
+    FILE *in = fopen(p1, "rb");
+    if (!in) HLE_RET(0);
+    FILE *out = fopen(p2, "wb");
+    if (!out) { fclose(in); HLE_RET(0); }
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+        fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+    HLE_RET(1);
+}
+HLE_IMPL(XamCopyFile) {
+    /* approx same head as CopyFileA */
+    char g1[512], g2[512], p1[1024], p2[1024];
+    hle_read_ansi(base, HLE_ARG(0), g1, sizeof(g1));
+    hle_read_ansi(base, HLE_ARG(1), g2, sizeof(g2));
+    hle_map_path(g1, p1, sizeof(p1));
+    hle_map_path(g2, p2, sizeof(p2));
+    FILE *in = fopen(p1, "rb");
+    if (!in) HLE_RET(2);
+    FILE *out = fopen(p2, "wb");
+    if (!out) { fclose(in); HLE_RET(5); }
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+        fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+    HLE_RET(0);
+}
+HLE_IMPL(XamMoveFile) {
+    char g1[512], g2[512], p1[1024], p2[1024];
+    hle_read_ansi(base, HLE_ARG(0), g1, sizeof(g1));
+    hle_read_ansi(base, HLE_ARG(1), g2, sizeof(g2));
+    hle_map_path(g1, p1, sizeof(p1));
+    hle_map_path(g2, p2, sizeof(p2));
+    HLE_RET(rename(p1, p2) == 0 ? 0 : 2);
+}
+HLE_IMPL(XamDeleteFile) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    HLE_RET(unlink(path) == 0 ? 0 : 2);
+}
+static void hle_find_data(uint8_t *base, uint32_t buf,
+                          const char *dirpath, const char *name) {
+    /* WIN32_FIND_DATAA approx: attrs@0, times@4..27, size@28/32,
+     * name char[260]@44 */
+    memset(base + buf, 0, 320);
+    char full[1200];
+    snprintf(full, sizeof(full), "%s/%s", dirpath, name);
+    struct stat st;
+    if (stat(full, &st) == 0) {
+        PPC_STORE32(base, buf, S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+        PPC_STORE32(base, buf + 28, (uint32_t)(st.st_size >> 32));
+        PPC_STORE32(base, buf + 32, (uint32_t)st.st_size);
+    }
+    snprintf((char *)(base + buf + 44), 260, "%s", name);
+}
+static uint32_t hle_find_first(PPCContext *ctx, uint8_t *base,
+                               uint32_t name_arg, uint32_t data_arg) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(name_arg), guest, sizeof(guest));
+    /* strip trailing wildcard segment */
+    char *star = strrchr(guest, '*');
+    if (star) {
+        char *slash = strrchr(guest, '\\');
+        if (!slash) slash = strrchr(guest, '/');
+        if (slash) slash[1] = 0;
+        else guest[0] = 0;
+    }
+    hle_map_path(guest[0] ? guest : "game:\\", path, sizeof(path));
+    DIR *d = opendir(path);
+    if (!d) { hle_last_error = 2; return 0xFFFFFFFFu; }
+    HleObject *o = hle_new_object(HLE_OBJ_DIRECTORY);
+    if (!o) { closedir(d); return 0xFFFFFFFFu; }
+    o->dir = d;
+    snprintf(o->path, sizeof(o->path), "%.511s", path);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (hle_ptr_ok(HLE_ARG(data_arg)))
+            hle_find_data(base, HLE_ARG(data_arg), path, e->d_name);
+        return hle_handle_for(o);
+    }
+    closedir(d);
+    hle_last_error = 2;
+    return 0xFFFFFFFFu;
+}
+HLE_IMPL(FindFirstFileA) { HLE_RET(hle_find_first(ctx, base, 0, 1)); }
+HLE_IMPL(RtlFindFirstFile) { HLE_RET(hle_find_first(ctx, base, 0, 1)); }
+static uint32_t hle_find_next(PPCContext *ctx, uint8_t *base) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || !o->dir) { hle_last_error = 6; return 0; }
+    struct dirent *e;
+    while ((e = readdir((DIR *)o->dir)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        if (hle_ptr_ok(HLE_ARG(1)))
+            hle_find_data(base, HLE_ARG(1), o->path, e->d_name);
+        return 1;
+    }
+    hle_last_error = 18; /* ERROR_NO_MORE_FILES (win32) */
+    return 0;
+}
+HLE_IMPL(FindNextFileA) { HLE_RET(hle_find_next(ctx, base)); }
+HLE_IMPL(RtlFindNextFile) { HLE_RET(hle_find_next(ctx, base)); }
+HLE_IMPL(GetFileAttributesA) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0) HLE_RET(0xFFFFFFFFu);
+    HLE_RET(S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+}
+HLE_IMPL(GetFileAttributesExA) {
+    char guest[512], path[1024];
+    hle_read_ansi(base, HLE_ARG(0), guest, sizeof(guest));
+    hle_map_path(guest, path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0) HLE_RET(0);
+    if (hle_ptr_ok(HLE_ARG(2))) {
+        uint32_t buf = HLE_ARG(2);
+        memset(base + buf, 0, 36);
+        PPC_STORE32(base, buf, S_ISDIR(st.st_mode) ? 0x10 : 0x20);
+        uint64_t t = ((uint64_t)st.st_mtime + 11644473600ull)
+                   * 10000000ull;
+        PPC_STORE64(base, buf + 4, t);
+        PPC_STORE64(base, buf + 12, t);
+        PPC_STORE64(base, buf + 20, t);
+        PPC_STORE32(base, buf + 28, (uint32_t)(st.st_size >> 32));
+        PPC_STORE32(base, buf + 32, (uint32_t)st.st_size);
+    }
+    HLE_RET(1);
+}
+HLE_IMPL(GetDiskFreeSpaceExA) {
+    struct statvfs vfs;
+    if (statvfs(hle_game_root(), &vfs) != 0) HLE_RET(0);
+    if (hle_ptr_ok(HLE_ARG(1)))
+        PPC_STORE64(base, HLE_ARG(1),
+                    (uint64_t)vfs.f_bavail * vfs.f_frsize);
+    if (hle_ptr_ok(HLE_ARG(2)))
+        PPC_STORE64(base, HLE_ARG(2),
+                    (uint64_t)vfs.f_blocks * vfs.f_frsize);
+    if (hle_ptr_ok(HLE_ARG(3)))
+        PPC_STORE64(base, HLE_ARG(3),
+                    (uint64_t)vfs.f_bfree * vfs.f_frsize);
+    HLE_RET(1);
+}
+HLE_IMPL(GetModuleHandleA) {
+    char name[128];
+    hle_read_ansi(base, HLE_ARG(0), name, sizeof(name));
+    if (!HLE_ARG(0) || !name[0]) HLE_RET(0x82000000u);
+    if (strcasestr(name, "xboxkrnl")) HLE_RET(0xF9000001u);
+    if (strcasestr(name, "xam")) HLE_RET(0xF9000002u);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlGetModuleFileName) {
+    /* approx (buf, size) */
+    if (hle_ptr_ok(HLE_ARG(0)) && HLE_ARG(1) > 16)
+        memcpy(base + HLE_ARG(0), "game:\\default.xex", 18);
+    HLE_RET(17);
+}
+HLE_IMPL(CreateEventA) {
+    HleObject *o = hle_new_object(HLE_OBJ_EVENT);
+    if (!o) HLE_RET(0);
+    o->manual = HLE_ARG(1) ? 1 : 0;
+    o->signaled = HLE_ARG(2) ? 1 : 0;
+    HLE_RET(hle_handle_for(o));
+}
+HLE_IMPL(CreateMutexA) {
+    HleObject *o = hle_new_object(HLE_OBJ_MUTANT);
+    if (!o) HLE_RET(0);
+    o->count = HLE_ARG(1) ? 1 : 0;
+    HLE_RET(hle_handle_for(o));
+}
+HLE_IMPL(OpenMutexA) { HLE_RET(0); }
+HLE_IMPL(ReleaseMutex) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->count = 0;
+    pthread_cond_broadcast(&o->cond);
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(1);
+}
+HLE_IMPL(SetEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(0);
+    hle_signal(o);
+    HLE_RET(1);
+}
+HLE_IMPL(ResetEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->signaled = 0;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(1);
+}
+HLE_IMPL(WaitForSingleObject) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(0xFFFFFFFFu);
+    uint32_t ms = HLE_ARG(1);
+    int rc = hle_wait_object(o, ms == 0xFFFFFFFFu ? 0
+                             : -(int64_t)ms * 10000, ms != 0xFFFFFFFFu);
+    HLE_RET(rc ? 0x102u /*WAIT_TIMEOUT*/ : 0);
+}
+HLE_IMPL(WaitForSingleObjectEx) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) o = hle_from_guest(HLE_ARG(0), 0);
+    if (!o) HLE_RET(0xFFFFFFFFu);
+    uint32_t ms = HLE_ARG(1);
+    int rc = hle_wait_object(o, ms == 0xFFFFFFFFu ? 0
+                             : -(int64_t)ms * 10000, ms != 0xFFFFFFFFu);
+    HLE_RET(rc ? 0x102u : 0);
+}
+HLE_IMPL(DuplicateHandle) {
+    /* (src_proc, src, dst_proc, dst*, access, inherit, options) */
+    HleObject *o = hle_from_handle(HLE_ARG(1));
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->refcount++;
+    pthread_mutex_unlock(&hle_lock);
+    if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3),
+                                            HLE_ARG(1));
+    HLE_RET(1);
+}
+HLE_IMPL(GetTickCount) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    HLE_RET((uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
+}
+HLE_IMPL(GetLastError) { HLE_RET(hle_last_error); }
+HLE_IMPL(SetLastError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(RtlGetLastError) { HLE_RET(hle_last_error); }
+HLE_IMPL(RtlSetLastError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(RtlSetLastNTError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(Sleep) {
+    struct timespec ts = { HLE_ARG(0) / 1000,
+                           (HLE_ARG(0) % 1000) * 1000000 };
+    nanosleep(&ts, NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(SleepEx) {
+    struct timespec ts = { HLE_ARG(0) / 1000,
+                           (HLE_ARG(0) % 1000) * 1000000 };
+    nanosleep(&ts, NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlSleep) {
+    struct timespec ts = { HLE_ARG(0) / 1000,
+                           (HLE_ARG(0) % 1000) * 1000000 };
+    nanosleep(&ts, NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(QueryPerformanceCounter) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ticks = (uint64_t)ts.tv_sec * 49875000ull
+                   + (uint64_t)ts.tv_nsec * 49875ull / 1000000ull;
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE64(base, HLE_ARG(0), ticks);
+    HLE_RET(1);
+}
+HLE_IMPL(QueryPerformanceFrequency) {
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE64(base, HLE_ARG(0),
+                                            49875000ull);
+    HLE_RET(1);
+}
+HLE_IMPL(LocalAlloc) {
+    HLE_RET(hle_alloc(base, HLE_ARG(1), 0x4C4F4341u, 16));
+}
+HLE_IMPL(LocalFree) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(GetProcessHeap) { HLE_RET(0xF9000010u); }
+HLE_IMPL(RtlCreateHeap) { HLE_RET(0xF9000010u); }
+HLE_IMPL(RtlDestroyHeap) { HLE_RET(1); }
+HLE_IMPL(RtlAllocateHeap) {
+    /* (heap, flags, size) */
+    uint32_t addr = hle_alloc(base, HLE_ARG(2), 0x48454150u, 16);
+    if (addr && (HLE_ARG(1) & 8)) memset(base + addr, 0, HLE_ARG(2));
+    HLE_RET(addr);
+}
+HLE_IMPL(RtlAllocateHeapSlowly) {
+    HLE_RET(hle_alloc(base, HLE_ARG(2), 0x48454150u, 16));
+}
+HLE_IMPL(RtlReAllocateHeap) {
+    /* (heap, flags, ptr, size) */
+    uint32_t old_size = hle_alloc_size(base, HLE_ARG(2));
+    uint32_t addr = hle_alloc(base, HLE_ARG(3), 0x48454150u, 16);
+    if (addr && HLE_ARG(2)) {
+        memcpy(base + addr, base + HLE_ARG(2),
+               old_size < HLE_ARG(3) ? old_size : HLE_ARG(3));
+        hle_free(base, HLE_ARG(2));
+    }
+    HLE_RET(addr);
+}
+HLE_IMPL(RtlFreeHeap) { hle_free(base, HLE_ARG(2)); HLE_RET(1); }
+HLE_IMPL(RtlFreeHeapSlowly) { hle_free(base, HLE_ARG(2)); HLE_RET(1); }
+HLE_IMPL(RtlSizeHeap) { HLE_RET(hle_alloc_size(base, HLE_ARG(2))); }
+HLE_IMPL(RtlZeroHeap) { HLE_RET(0); }
+HLE_IMPL(RtlWalkHeap) { HLE_RET(0); }
+HLE_IMPL(RtlDebugWalkHeap) { HLE_RET(0); }
+HLE_IMPL(RtlLockHeap) { HLE_RET(1); }
+HLE_IMPL(RtlUnlockHeap) { HLE_RET(1); }
+HLE_IMPL(RtlValidateHeap) { HLE_RET(1); }
+HLE_IMPL(RtlCompactHeap) { HLE_RET(0); }
+HLE_IMPL(RtlDebugCompactHeap) { HLE_RET(0); }
+HLE_IMPL(RtlGetAttributesOnHeapAlloc) { HLE_RET(0); }
+HLE_IMPL(RtlSetAttributesOnHeapAlloc) { HLE_RET(0); }
+HLE_IMPL(XMemAlloc) {
+    /* (size, flags) flags low bits encode alignment log2 approx */
+    HLE_RET(hle_alloc(base, HLE_ARG(0), 0x584D454Du, 16));
+}
+HLE_IMPL(XMemFree) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(XMemSize) { HLE_RET(hle_alloc_size(base, HLE_ARG(0))); }
+HLE_IMPL(XMemSet) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), (int)HLE_ARG(1),
+                           HLE_ARG(2));
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(XMemCpy) {
+    if (HLE_ARG(0) && HLE_ARG(1))
+        memmove(base + HLE_ARG(0), base + HLE_ARG(1), HLE_ARG(2));
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(XMemCpyStreaming) {
+    if (HLE_ARG(0) && HLE_ARG(1))
+        memmove(base + HLE_ARG(0), base + HLE_ARG(1), HLE_ARG(2));
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(XuiAlloc) { HLE_RET(hle_alloc(base, HLE_ARG(0), 0x58554921u, 16)); }
+HLE_IMPL(XuiFree) { hle_free(base, HLE_ARG(0)); HLE_RET(0); }
+HLE_IMPL(XuiRealloc) {
+    uint32_t old_size = hle_alloc_size(base, HLE_ARG(0));
+    uint32_t addr = hle_alloc(base, HLE_ARG(1), 0x58554921u, 16);
+    if (addr && HLE_ARG(0)) {
+        memcpy(base + addr, base + HLE_ARG(0),
+               old_size < HLE_ARG(1) ? old_size : HLE_ARG(1));
+        hle_free(base, HLE_ARG(0));
+    }
+    HLE_RET(addr);
+}
+HLE_IMPL(XuiCopyString) {
+    /* approx (dst, src) wide copy, returns dst */
+    if (HLE_ARG(0) && HLE_ARG(1)) {
+        int i;
+        for (i = 0; i < 4096; i++) {
+            uint32_t c = PPC_LOAD16(base, HLE_ARG(1) + i * 2);
+            PPC_STORE16(base, HLE_ARG(0) + i * 2, c);
+            if (!c) break;
+        }
+    }
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(XuiDefault_False) { HLE_RET(0); }
+HLE_IMPL(XuiDefault_True) { HLE_RET(1); }
+HLE_IMPL(XuiDefault_IntegerZero) { HLE_RET(0); }
+HLE_IMPL(XuiDefault_EmptyString) {
+    static uint32_t empty;
+    if (!empty) empty = hle_alloc(base, 4, 0x58554921u, 16);
+    HLE_RET(empty);
+}
+
+/* ---- strings / time / thread (Win32 + Rtl) ---------------------- */
+HLE_IMPL(lstrlenA) { HLE_RET(hle_guest_strlen(base, HLE_ARG(0), 0x7FFFFFFF)); }
+HLE_IMPL(lstrlenW) {
+    int n = 0;
+    if (HLE_ARG(0))
+        while (PPC_LOAD16(base, HLE_ARG(0) + n * 2)) n++;
+    HLE_RET(n);
+}
+HLE_IMPL(lstrcpyA) {
+    char s[4096];
+    hle_read_ansi(base, HLE_ARG(1), s, sizeof(s));
+    if (HLE_ARG(0)) memcpy(base + HLE_ARG(0), s, strlen(s) + 1);
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(lstrcpynA) {
+    char s[4096];
+    hle_read_ansi(base, HLE_ARG(1), s, sizeof(s));
+    uint32_t n = HLE_ARG(2);
+    if (HLE_ARG(0) && n) {
+        uint32_t len = (uint32_t)strlen(s);
+        if (len >= n) len = n - 1;
+        memcpy(base + HLE_ARG(0), s, len);
+        base[HLE_ARG(0) + len] = 0;
+    }
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(lstrcatA) {
+    char s[2048];
+    hle_read_ansi(base, HLE_ARG(1), s, sizeof(s));
+    if (HLE_ARG(0)) {
+        uint32_t len = hle_guest_strlen(base, HLE_ARG(0), 4096);
+        memcpy(base + HLE_ARG(0) + len, s, strlen(s) + 1);
+    }
+    HLE_RET(HLE_ARG(0));
+}
+static void hle_wide_copy(uint8_t *base, uint32_t dst, uint32_t src,
+                          int max_chars, int append) {
+    if (!dst || !src) return;
+    int pos = 0;
+    if (append)
+        while (PPC_LOAD16(base, dst + pos * 2)) pos++;
+    int i;
+    for (i = 0; max_chars < 0 || i < max_chars - 1; i++) {
+        uint32_t c = PPC_LOAD16(base, src + i * 2);
+        PPC_STORE16(base, dst + (pos + i) * 2, c);
+        if (!c) return;
+    }
+    PPC_STORE16(base, dst + (pos + i) * 2, 0);
+}
+HLE_IMPL(lstrcpyW) {
+    hle_wide_copy(base, HLE_ARG(0), HLE_ARG(1), -1, 0);
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(lstrcpynW) {
+    hle_wide_copy(base, HLE_ARG(0), HLE_ARG(1), (int)HLE_ARG(2), 0);
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(lstrcatW) {
+    hle_wide_copy(base, HLE_ARG(0), HLE_ARG(1), -1, 1);
+    HLE_RET(HLE_ARG(0));
+}
+HLE_IMPL(MultiByteToWideChar) {
+    /* (cp, flags, src, src_len, dst, dst_chars) ASCII approx */
+    char s[4096];
+    hle_read_ansi(base, HLE_ARG(2), s, sizeof(s));
+    int len = (int)strlen(s);
+    if (HLE_ARG(3) != 0xFFFFFFFFu && (int)HLE_ARG(3) < len)
+        len = (int)HLE_ARG(3);
+    if (HLE_ARG(4) && HLE_ARG(5)) {
+        int n = len < (int)HLE_ARG(5) ? len : (int)HLE_ARG(5);
+        int i;
+        for (i = 0; i < n; i++)
+            PPC_STORE16(base, HLE_ARG(4) + i * 2, (uint8_t)s[i]);
+        if (HLE_ARG(3) == 0xFFFFFFFFu && n < (int)HLE_ARG(5))
+            PPC_STORE16(base, HLE_ARG(4) + n * 2, 0);
+    }
+    HLE_RET(len + (HLE_ARG(3) == 0xFFFFFFFFu ? 1 : 0));
+}
+HLE_IMPL(WideCharToMultiByte) {
+    /* (cp, flags, src, src_chars, dst, dst_bytes, ...) */
+    int chars = 0;
+    if (HLE_ARG(2))
+        while (chars < 4095
+               && PPC_LOAD16(base, HLE_ARG(2) + chars * 2)) chars++;
+    int len = chars;
+    if (HLE_ARG(3) != 0xFFFFFFFFu && (int)HLE_ARG(3) < len)
+        len = (int)HLE_ARG(3);
+    if (HLE_ARG(4) && HLE_ARG(5)) {
+        int n = len < (int)HLE_ARG(5) ? len : (int)HLE_ARG(5);
+        int i;
+        for (i = 0; i < n; i++) {
+            uint32_t c = PPC_LOAD16(base, HLE_ARG(2) + i * 2);
+            base[HLE_ARG(4) + i] = c < 128 ? (uint8_t)c : '?';
+        }
+        if (HLE_ARG(3) == 0xFFFFFFFFu && n < (int)HLE_ARG(5))
+            base[HLE_ARG(4) + n] = 0;
+    }
+    HLE_RET(len + (HLE_ARG(3) == 0xFFFFFFFFu ? 1 : 0));
+}
+HLE_IMPL(IsBadReadPtr) {
+    HLE_RET(HLE_ARG(0) >= 0x10000u ? 0 : 1);
+}
+HLE_IMPL(IsBadWritePtr) {
+    HLE_RET(HLE_ARG(0) >= 0x10000u ? 0 : 1);
+}
+HLE_IMPL(OutputDebugStringA) {
+    char s[512];
+    hle_read_ansi(base, HLE_ARG(0), s, sizeof(s));
+    fprintf(stderr, "[guest] %s\n", s);
+    HLE_RET(0);
+}
+HLE_IMPL(OutputDebugStringW) {
+    char s[512];
+    hle_read_fmt(base, HLE_ARG(0), s, sizeof(s), 1);
+    fprintf(stderr, "[guest] %s\n", s);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlOutputDebugString) {
+    char s[512];
+    hle_read_ansi(base, HLE_ARG(0), s, sizeof(s));
+    fprintf(stderr, "[guest] %s\n", s);
+    HLE_RET(0);
+}
+HLE_IMPL(RtlDebugPrint) { HLE_RET(0); }
+HLE_IMPL(RtlDebugError) { HLE_RET(0); }
+HLE_IMPL(RtlDebugTrace) { HLE_RET(0); }
+HLE_IMPL(RtlDebugEntry) { HLE_RET(0); }
+HLE_IMPL(RtlDebugExit) { HLE_RET(0); }
+HLE_IMPL(RtlDebugSetLevel) { HLE_RET(0); }
+HLE_IMPL(XDebugWarning) { HLE_RET(0); }
+HLE_IMPL(XDebugWarning_) { HLE_RET(0); }
+HLE_IMPL(XDebugError) { HLE_RET(0); }
+HLE_IMPL(DebugBreak) {
+    fprintf(stderr, "[applex360] DebugBreak (continuing)\n");
+    HLE_RET(0);
+}
+HLE_IMPL(RaiseException) {
+    fprintf(stderr, "[applex360] RaiseException(0x%x) — aborting\n",
+            HLE_ARG(0));
+    abort();
+    HLE_RET(0);
+}
+HLE_IMPL(UnhandledExceptionFilter) { HLE_RET(0); }
+HLE_IMPL(SetUnhandledExceptionFilter) { HLE_RET(0); }
+HLE_IMPL(RtlUniform) {
+    /* (seed*) xorshift */
+    uint32_t seed = hle_ptr_ok(HLE_ARG(0))
+                  ? PPC_LOAD32(base, HLE_ARG(0)) : 0x12345678u;
+    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE32(base, HLE_ARG(0), seed);
+    HLE_RET(seed);
+}
+HLE_IMPL(RtlRandom) {
+    uint32_t seed = hle_ptr_ok(HLE_ARG(0))
+                  ? PPC_LOAD32(base, HLE_ARG(0)) : 0x12345678u;
+    seed = seed * 214013u + 2531011u;
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE32(base, HLE_ARG(0), seed);
+    HLE_RET((seed >> 16) & 0x7FFF);
+}
+static void hle_system_time(uint8_t *base, uint32_t buf, int local) {
+    time_t now = time(NULL);
+    struct tm tmv;
+    if (local) localtime_r(&now, &tmv);
+    else gmtime_r(&now, &tmv);
+    if (!buf) return;
+    PPC_STORE16(base, buf + 0, (uint16_t)(tmv.tm_year + 1900));
+    PPC_STORE16(base, buf + 2, (uint16_t)(tmv.tm_mon + 1));
+    PPC_STORE16(base, buf + 4, (uint16_t)tmv.tm_wday);
+    PPC_STORE16(base, buf + 6, (uint16_t)tmv.tm_mday);
+    PPC_STORE16(base, buf + 8, (uint16_t)tmv.tm_hour);
+    PPC_STORE16(base, buf + 10, (uint16_t)tmv.tm_min);
+    PPC_STORE16(base, buf + 12, (uint16_t)tmv.tm_sec);
+    PPC_STORE16(base, buf + 14, 0);
+}
+HLE_IMPL(GetSystemTime) { hle_system_time(base, HLE_ARG(0), 0); HLE_RET(0); }
+HLE_IMPL(GetLocalTime) { hle_system_time(base, HLE_ARG(0), 1); HLE_RET(0); }
+HLE_IMPL(GetSystemTimeAsFileTime) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t v = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull
+               + (uint64_t)ts.tv_nsec / 100;
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE64(base, HLE_ARG(0), v);
+    HLE_RET(0);
+}
+HLE_IMPL(SystemTimeToFileTime) {
+    if (!HLE_ARG(0) || !HLE_ARG(1)) HLE_RET(0);
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = PPC_LOAD16(base, HLE_ARG(0)) - 1900;
+    tmv.tm_mon = PPC_LOAD16(base, HLE_ARG(0) + 2) - 1;
+    tmv.tm_mday = PPC_LOAD16(base, HLE_ARG(0) + 6);
+    tmv.tm_hour = PPC_LOAD16(base, HLE_ARG(0) + 8);
+    tmv.tm_min = PPC_LOAD16(base, HLE_ARG(0) + 10);
+    tmv.tm_sec = PPC_LOAD16(base, HLE_ARG(0) + 12);
+    time_t t = timegm(&tmv);
+    uint64_t v = ((uint64_t)t + 11644473600ull) * 10000000ull;
+    PPC_STORE64(base, HLE_ARG(1), v);
+    HLE_RET(1);
+}
+HLE_IMPL(FileTimeToSystemTime) {
+    if (!HLE_ARG(0) || !HLE_ARG(1)) HLE_RET(0);
+    uint64_t v = PPC_LOAD64(base, HLE_ARG(0));
+    time_t t = (time_t)(v / 10000000ull - 11644473600ull);
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    uint32_t buf = HLE_ARG(1);
+    PPC_STORE16(base, buf + 0, (uint16_t)(tmv.tm_year + 1900));
+    PPC_STORE16(base, buf + 2, (uint16_t)(tmv.tm_mon + 1));
+    PPC_STORE16(base, buf + 4, (uint16_t)tmv.tm_wday);
+    PPC_STORE16(base, buf + 6, (uint16_t)tmv.tm_mday);
+    PPC_STORE16(base, buf + 8, (uint16_t)tmv.tm_hour);
+    PPC_STORE16(base, buf + 10, (uint16_t)tmv.tm_min);
+    PPC_STORE16(base, buf + 12, (uint16_t)tmv.tm_sec);
+    PPC_STORE16(base, buf + 14,
+                (uint16_t)((v % 10000000ull) / 10000ull));
+    HLE_RET(1);
+}
+HLE_IMPL(FileTimeToLocalFileTime) {
+    if (HLE_ARG(0) && HLE_ARG(1))
+        PPC_STORE64(base, HLE_ARG(1), PPC_LOAD64(base, HLE_ARG(0)));
+    HLE_RET(1);
+}
+HLE_IMPL(CompareFileTime) {
+    uint64_t a = HLE_ARG(0) ? PPC_LOAD64(base, HLE_ARG(0)) : 0;
+    uint64_t b = HLE_ARG(1) ? PPC_LOAD64(base, HLE_ARG(1)) : 0;
+    HLE_RET(a == b ? 0 : a > b ? 1 : 0xFFFFFFFFu);
+}
+HLE_IMPL(SetFileTime) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o || !o->path[0]) HLE_RET(0);
+    uint32_t ft = HLE_ARG(3) ? HLE_ARG(3) : HLE_ARG(1);
+    if (ft) {
+        uint64_t v = PPC_LOAD64(base, ft);
+        struct timespec ts[2];
+        ts[0].tv_sec = ts[1].tv_sec
+            = (time_t)(v / 10000000ull - 11644473600ull);
+        ts[0].tv_nsec = ts[1].tv_nsec = 0;
+        utimensat(AT_FDCWD, o->path, ts, 0);
+    }
+    HLE_RET(1);
+}
+HLE_IMPL(GetTimeZoneInformation) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), 0, 172);
+    HLE_RET(0); /* TIME_ZONE_ID_UNKNOWN, UTC policy */
+}
+HLE_IMPL(XamQueryTimeZoneInformation) {
+    if (HLE_ARG(0)) memset(base + HLE_ARG(0), 0, 172);
+    HLE_RET(0);
+}
+HLE_IMPL(XamSetTimeZoneInformation) { HLE_RET(0); }
+HLE_IMPL(CreateThread) {
+    /* (sec, stack, start, param, flags, id*) */
+    HleObject *o = hle_new_object(HLE_OBJ_THREAD);
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->thread_id = hle_next_thread_id++;
+    pthread_mutex_unlock(&hle_lock);
+    HleThreadStart *s = (HleThreadStart *)calloc(1, sizeof(*s));
+    s->base = base; s->startup = 0; s->entry = HLE_ARG(2);
+    s->context = HLE_ARG(3); s->stack_size = HLE_ARG(1);
+    s->object = o;
+    uint32_t handle = hle_handle_for(o);
+    if (HLE_ARG(4) & 4) { /* CREATE_SUSPENDED */
+        o->file_pos = (uint64_t)(uintptr_t)s;
+    } else if (pthread_create(&o->thread, NULL, hle_thread_main,
+                              s) == 0) {
+        pthread_detach(o->thread);
+    }
+    if (hle_ptr_ok(HLE_ARG(5))) PPC_STORE32(base, HLE_ARG(5),
+                                            o->thread_id);
+    HLE_RET(handle);
+}
+HLE_IMPL(XapipCreateThread) {
+    /* approx same head as CreateThread */
+    HleObject *o = hle_new_object(HLE_OBJ_THREAD);
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->thread_id = hle_next_thread_id++;
+    pthread_mutex_unlock(&hle_lock);
+    HleThreadStart *s = (HleThreadStart *)calloc(1, sizeof(*s));
+    s->base = base; s->entry = HLE_ARG(2); s->context = HLE_ARG(3);
+    s->stack_size = HLE_ARG(1); s->object = o;
+    uint32_t handle = hle_handle_for(o);
+    if (pthread_create(&o->thread, NULL, hle_thread_main, s) == 0)
+        pthread_detach(o->thread);
+    HLE_RET(handle);
+}
+HLE_IMPL(ResumeThread) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (o && o->kind == HLE_OBJ_THREAD && o->file_pos) {
+        HleThreadStart *s = (HleThreadStart *)(uintptr_t)o->file_pos;
+        o->file_pos = 0;
+        if (pthread_create(&o->thread, NULL, hle_thread_main, s) == 0)
+            pthread_detach(o->thread);
+        HLE_RET(1);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(ExitThread) {
+    pthread_exit(NULL);
+    HLE_RET(0);
+}
+HLE_IMPL(GetCurrentThreadId) {
+    HLE_RET((uint32_t)(uintptr_t)pthread_self() & 0xFFFF);
+}
+HLE_IMPL(XRegisterThreadNotifyRoutine) { HLE_RET(0); }
+HLE_IMPL(XGetOverlappedResult) {
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE32(base, HLE_ARG(1), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(XGetOverlappedExtendedError) { HLE_RET(0); }
+HLE_IMPL(GetOverlappedResult) {
+    if (hle_ptr_ok(HLE_ARG(2))) PPC_STORE32(base, HLE_ARG(2), 0);
+    HLE_RET(1);
+}
+HLE_IMPL(XapiFormatTimeOut) { HLE_RET(0); }
+HLE_IMPL(XapiDirectoryInformationToFindData) { HLE_RET(0); }
+HLE_IMPL(XapiFormatObjectAttributes) { HLE_RET(0); }
+HLE_IMPL(CreateWaitableTimerA) {
+    HleObject *o = hle_new_object(HLE_OBJ_TIMER);
+    HLE_RET(o ? hle_handle_for(o) : 0);
+}
+HLE_IMPL(SetWaitableTimer) { HLE_RET(1); }
+HLE_IMPL(CancelWaitableTimer) { HLE_RET(1); }
+
+/* ---- XAM local misc ---------------------------------------------- */
+HLE_IMPL(XamInputRawState) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputGetDeviceStats) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputGetKeystrokeEx) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputGetKeystrokeHud) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputGetKeystrokeHudEx) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamEnableSystemAppInput) { HLE_RET(0); }
+HLE_IMPL(XamInputSetLayoutKeyboard) { HLE_RET(0); }
+HLE_IMPL(XamInputToggleKeyLocks) { HLE_RET(0); }
+HLE_IMPL(XamInputResetLayoutKeyboard) { HLE_RET(0); }
+HLE_IMPL(XamInputSetKeyboardTranslationHud) { HLE_RET(0); }
+HLE_IMPL(XamInputSendStayAliveRequest) { HLE_RET(0); }
+HLE_IMPL(XamInputSetTextMessengerIndicator) { HLE_RET(0); }
+HLE_IMPL(XamInputSetKeyLocks) { HLE_RET(0); }
+HLE_IMPL(XamInputGetKeyLocks) { HLE_RET(0); }
+HLE_IMPL(XamInputGetCapabilitiesEx) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputNonControllerGetRaw) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputNonControllerSetRaw) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputNonControllerGetRawEx) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputNonControllerSetRawEx) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamInputSendXenonButtonPress) { HLE_RET(0); }
+HLE_IMPL(XamInputGetFailedConnectionOrBind) { HLE_RET(0); }
+HLE_IMPL(XamInputSetMinMaxAuthDelay) { HLE_RET(0); }
+HLE_IMPL(XamSetInactivityTime) { hle_inactivity_ms = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamEnableInactivityProcessing) { HLE_RET(0); }
+HLE_IMPL(XamResetInactivity) { HLE_RET(0); }
+HLE_IMPL(XamSetInactivityTimeFromConfig) { HLE_RET(0); }
+HLE_IMPL(XamLoaderGetMediaInfo) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderGetMediaInfoEx) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderGetGameInfo) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderSetGameInfo) { HLE_RET(0); }
+HLE_IMPL(XamLoaderLaunchTitleOnDvd) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderSetSpindleSpeed) { HLE_RET(0); }
+HLE_IMPL(XamLoaderIsTitleTerminatePending) { HLE_RET(0); }
+HLE_IMPL(XamLoaderGetPriorTitleId) { HLE_RET(0); }
+HLE_IMPL(XamLoaderGetClearCache) { HLE_RET(hle_clear_cache); }
+HLE_IMPL(XamLoaderSetClearCache) { hle_clear_cache = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamLoaderGetCurrentTitleD3DVersion) { HLE_RET(9); }
+HLE_IMPL(XamLoaderGetState) { HLE_RET(0); }
+HLE_IMPL(XamLoaderShouldConfirmReboot) { HLE_RET(0); }
+HLE_IMPL(XamLoaderRebootToDash) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderLaunchTitleForReason) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLoaderIsKinectUIPreferredForLogonTitle) { HLE_RET(0); }
+HLE_IMPL(XamLoaderGetLogonTitle) { HLE_RET(0); }
+HLE_IMPL(XamLoaderRegisterLaunchRequestCallback) { HLE_RET(0); }
+HLE_IMPL(XamIsSystemTitleId) { HLE_RET(0); }
+HLE_IMPL(XamIsXbox1TitleId) { HLE_RET(0); }
+HLE_IMPL(XamIsCurrentTitleDash) { HLE_RET(0); }
+HLE_IMPL(XamGetCurrentTitleId) { HLE_RET(0x415608ECu); }
+HLE_IMPL(XamSetCurrentTitleDash) { HLE_RET(0); }
+HLE_IMPL(XamGetExecutionId) {
+    if (hle_ptr_ok(HLE_ARG(0))) {
+        memset(base + HLE_ARG(0), 0, 24);
+        PPC_STORE32(base, HLE_ARG(0), 0x415608ECu);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XamGetGameRatings) {
+    if (hle_ptr_ok(HLE_ARG(0))) memset(base + HLE_ARG(0), 0, 64);
+    HLE_RET(0);
+}
+HLE_IMPL(XamTaskCreateQueue) {
+    HleObject *o = hle_new_object(HLE_OBJ_DIRECTORY);
+    HLE_RET(o ? hle_handle_for(o) : 0);
+}
+HLE_IMPL(XamTaskCreateQueueEx) {
+    HleObject *o = hle_new_object(HLE_OBJ_DIRECTORY);
+    HLE_RET(o ? hle_handle_for(o) : 0);
+}
+HLE_IMPL(XamTaskSchedule) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamTaskReschedule) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamTaskCloseHandle) { HLE_RET(0); }
+HLE_IMPL(XamTaskCancel) { HLE_RET(0); }
+HLE_IMPL(XamTaskShouldExit) { HLE_RET(0); }
+HLE_IMPL(XamTaskWaitOnCompletion) { HLE_RET(0); }
+HLE_IMPL(XamTaskModify) { HLE_RET(0); }
+HLE_IMPL(XamTaskGetCurrentTask) { HLE_RET(0); }
+HLE_IMPL(XamTaskGetAttributes) { HLE_RET(0); }
+HLE_IMPL(XamTaskGetStatus) { HLE_RET(0); }
+HLE_IMPL(XamTaskQueryProperty) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamTaskSetCancelSubTasks) { HLE_RET(0); }
+HLE_IMPL(XamTaskGetCompletionStatus) { HLE_RET(0); }
+HLE_IMPL(XamTaskCancelWaitAndCloseWaitTask) { HLE_RET(0); }
+HLE_IMPL(XamExecutingOnBehalfOfTitle) { HLE_RET(1); }
+HLE_IMPL(XamGetRootObj) { HLE_RET(0); }
+HLE_IMPL(XamDevAuthSetFault) { HLE_RET(0); }
+HLE_IMPL(XamDevAuthSetFaultEx) { HLE_RET(0); }
+HLE_IMPL(XamGetDefaultSystemImage) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetDefaultImage) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetWCNConfigFile) { HLE_RET(2); }
+HLE_IMPL(XamSetPowerMode) { HLE_RET(0); }
+HLE_IMPL(XamExecuteChallenge) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetOnlineSchema) { HLE_RET(0); }
+HLE_IMPL(XamSetDashContext) { hle_dash_context = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamGetDashContext) { HLE_RET(hle_dash_context); }
+HLE_IMPL(XamSetDashContextEx) { hle_dash_context = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamGetDashContextEx) { HLE_RET(hle_dash_context); }
+HLE_IMPL(XamSetHudContext) { hle_hud_context = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamGetHudContext) { HLE_RET(hle_hud_context); }
+HLE_IMPL(XamAllocHeapFreeSpace) { HLE_RET(0x1000000u); }
+HLE_IMPL(XamMuteSound) { HLE_RET(0); }
+HLE_IMPL(XCustomGetBannerImage) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XCustomSetAction) { HLE_RET(0); }
+HLE_IMPL(XCustomGetLastActionPress) { HLE_RET(0); }
+HLE_IMPL(XCustomSetDynamicActions) { HLE_RET(0); }
+HLE_IMPL(XCustomBroadcastActionEvent) { HLE_RET(0); }
+HLE_IMPL(XCustomGetLastActionPressEx) { HLE_RET(0); }
+HLE_IMPL(XCustomRegisterDynamicActions) { HLE_RET(0); }
+HLE_IMPL(XCustomUnregisterDynamicActions) { HLE_RET(0); }
+HLE_IMPL(XCustomGetCurrentGamercard) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XCustomBroadcastGamercardEvent) { HLE_RET(0); }
+HLE_IMPL(XamCustomGetCurrentActions) { HLE_RET(0); }
+HLE_IMPL(XamDbgSetOutputLevel) { HLE_RET(0); }
+HLE_IMPL(XamDbgSetBreakLevel) { HLE_RET(0); }
+HLE_IMPL(XamUniSortCmpString) {
+    /* approx wide compare */
+    uint32_t a = HLE_ARG(0), b = HLE_ARG(1);
+    int i;
+    for (i = 0; i < 1024; i++) {
+        uint32_t ca = a ? PPC_LOAD16(base, a + i * 2) : 0;
+        uint32_t cb = b ? PPC_LOAD16(base, b + i * 2) : 0;
+        if (ca != cb) HLE_RET(ca > cb ? 1 : 0xFFFFFFFFu);
+        if (!ca) break;
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(XamFormatTimeString) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamFormatDateString) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetLocaleDateFormat) { HLE_RET(0); }
+HLE_IMPL(XamAllocMountIPTVHeap) { HLE_RET(0); }
+HLE_IMPL(XamAllocUnmountIPTVHeap) { HLE_RET(0); }
+HLE_IMPL(XamAllocFreeIPTVHeap) { HLE_RET(0); }
+HLE_IMPL(XamDeviceRemap) { HLE_RET(0); }
+HLE_IMPL(XMsgInProcessCall) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XMsgSystemProcessCall) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XMsgAcquireAsyncMessageFromOverlapped) { HLE_RET(0); }
+HLE_IMPL(XMsgReleaseAsyncMessageToOverlapped) { HLE_RET(0); }
+HLE_IMPL(XMsgStartIORequestEx) {
+    if (hle_ptr_ok(HLE_ARG(2)))
+        hle_complete_overlapped(base, HLE_ARG(2), 0);
+    HLE_RET(0);
+}
+HLE_IMPL(XMsgProcessRequest) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamAppAllocateInterappWorkspace) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0) ? HLE_ARG(0) : 65536,
+                      0x4941524Bu, 16));
+}
+HLE_IMPL(XamAppAllocateInterappWorkspaceEx) {
+    HLE_RET(hle_alloc(base, HLE_ARG(0) ? HLE_ARG(0) : 65536,
+                      0x4941524Bu, 16));
+}
+HLE_IMPL(XamAppGetInterappWorkspace) { HLE_RET(0); }
+HLE_IMPL(XamAppFreeInterappWorkspace) {
+    hle_free(base, HLE_ARG(0));
+    HLE_RET(0);
+}
+HLE_IMPL(XamFeatureEnforceImageBudget) { HLE_RET(0); }
+HLE_IMPL(XamFeatureSetMask) { hle_feature_mask = HLE_ARG(0); HLE_RET(0); }
+HLE_IMPL(XamFeatureEnableDisable) { HLE_RET(0); }
+HLE_IMPL(XuiControlSetItemAssociation) { HLE_RET(0); }
+HLE_IMPL(XamUserValidateAvatarManifest) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUserGetDeviceContext) { HLE_RET(0); }
+HLE_IMPL(XamUserLookupDevice) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamUserLogon) { HLE_RET(0); }
+HLE_IMPL(XamUserLogonEx) { HLE_RET(0); }
+HLE_IMPL(XamLookupCommonStringByIndex) { HLE_RET(0); }
+HLE_IMPL(XamUserGetOnlineCountryFromXUID) { HLE_RET(0); }
+HLE_IMPL(XamUserGetOnlineLanguageFromXUID) { HLE_RET(0); }
+HLE_IMPL(XamUserProfileSync) { HLE_RET(0); }
+HLE_IMPL(XamUserFlushLogonQueue) { HLE_RET(0); }
+HLE_IMPL(XamSetUserShowMessengerFriends) { HLE_RET(0); }
+HLE_IMPL(XamGetUserShowMessengerFriends) { HLE_RET(0); }
+HLE_IMPL(XamUserReadProfileSettingsEx) { HLE_RET(2); }
+HLE_IMPL(XamSystemUpdaterLogon) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUserGetUsersMissingAvatars) { HLE_RET(0); }
+HLE_IMPL(XamUserPrefetchProfileSettings) { HLE_RET(0); }
+HLE_IMPL(XamUserInvalidateProfileSetting) { HLE_RET(0); }
+HLE_IMPL(XamUserGetAge) { HLE_RET(25); }
+HLE_IMPL(XamUserGetAgeGroup) { HLE_RET(3); }
+HLE_IMPL(XamUserGetUserTenure) { HLE_RET(0); }
+HLE_IMPL(XamUserGetSubscriptionType) { HLE_RET(0); }
+HLE_IMPL(XamUserResetSubscriptionType) { HLE_RET(0); }
+HLE_IMPL(XamUserAddRecentPlayer) { HLE_RET(0); }
+HLE_IMPL(XamUserUpdateRecentPlayer) { HLE_RET(0); }
+HLE_IMPL(XamUserCreatePlayerEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
+}
+HLE_IMPL(XamUserCreateTitlesPlayedEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
+}
+HLE_IMPL(XamUserCreateAvatarAssetEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
+}
+HLE_IMPL(XFriendsCreateEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
+}
+HLE_IMPL(XamProfileCreateEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 3, 2));
+}
+HLE_IMPL(XamContentAggregateCreateEnumerator) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 5, 4));
+}
+HLE_IMPL(XamCreateEnumeratorHandle) {
+    HLE_RET(hle_empty_enumerator(ctx, base, 3, 2));
+}
+HLE_IMPL(XamGetPrivateEnumStructureFromHandle) { HLE_RET(0); }
+HLE_IMPL(XamProfileCreate) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileEnumerate) { HLE_RET(HLE_ERR_NO_MORE_FILES); }
+HLE_IMPL(XamProfileDelete) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileGetCreationStatus) { HLE_RET(0); }
+HLE_IMPL(XamProfileFindAccount) { HLE_RET(2); }
+HLE_IMPL(XamProfileRenameAccount) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileOpen) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileClose) { HLE_RET(0); }
+HLE_IMPL(XamProfileSaveAccountInfo) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileLoadAccountInfo) { HLE_RET(2); }
+HLE_IMPL(XamProfileRecoverTitle) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamProfileSaveWindowsLiveCredentials) {
+    HLE_RET(HLE_ERR_NOT_SUPPORTED);
+}
+HLE_IMPL(XamProfileLoadWindowsLiveCredentials) { HLE_RET(2); }
+HLE_IMPL(XamProfileIsSaveWindowsLiveCredsEnabled) { HLE_RET(0); }
+HLE_IMPL(XamProfileSetSaveWindowsLiveCredsEnabled) { HLE_RET(0); }
+HLE_IMPL(XamSetProfileReadTestHook) { HLE_RET(0); }
+HLE_IMPL(XamProfileGetLastSync) { HLE_RET(0); }
+HLE_IMPL(XamProfileControlPec) { HLE_RET(0); }
+HLE_IMPL(XamProfileGetLiveLegalLocale) { HLE_RET(0); }
+HLE_IMPL(XamProfileGetLocalTitleCount) { HLE_RET(0); }
+HLE_IMPL(XamAppLoad) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamAppUnloadSelf) { HLE_RET(0); }
+HLE_IMPL(XamAppUnloadStack) { HLE_RET(0); }
+HLE_IMPL(XamSendMessageToLoadedApps) { HLE_RET(0); }
+HLE_IMPL(XamAppRequestLoad) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamAppRequestLoadEx) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamAppUnrequestLoad) { HLE_RET(0); }
+HLE_IMPL(XamNavigate) { HLE_RET(0); }
+HLE_IMPL(XamNavigateBack) { HLE_RET(0); }
+HLE_IMPL(XamRegisterSysApp) { HLE_RET(0); }
+HLE_IMPL(XamUnregisterSysApp) { HLE_RET(0); }
+HLE_IMPL(XamAppReinitialize) { HLE_RET(0); }
+HLE_IMPL(XamLoadSysApp) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUnloadSysApp) { HLE_RET(0); }
+HLE_IMPL(XamReloadSysApp) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamAppLoadPass2SysApps) { HLE_RET(0); }
+HLE_IMPL(XamAppSetTestOption) { HLE_RET(0); }
+HLE_IMPL(XamAppReportError) { HLE_RET(0); }
+HLE_IMPL(XamAppGetSessionId) { HLE_RET(0); }
+
+/* ---- Vd / Hal / Xex / XGet misc --------------------------------- */
+HLE_IMPL(VdEnableClosedCaption) { HLE_RET(0); }
+HLE_IMPL(VdGenerateGPUCSCCoefficients) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(VdGetClosedCaptionReadyStatus) { HLE_RET(0); }
+HLE_IMPL(VdReadWriteHSIOCalibrationFlag) { HLE_RET(0); }
+HLE_IMPL(VdRegisterXamGraphicsNotification) {
+    hle_graphics_notify_cb = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(VdSendClosedCaptionData) { HLE_RET(0); }
+HLE_IMPL(VdReadEEDIDBlock) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(VdEnumerateVideoModes) {
+    /* approx: one 720p mode written, count returned */
+    if (hle_ptr_ok(HLE_ARG(0))) {
+        PPC_STORE32(base, HLE_ARG(0), 1280);
+        PPC_STORE32(base, HLE_ARG(0) + 4, 720);
+        PPC_STORE32(base, HLE_ARG(0) + 8, 60);
+    }
+    HLE_RET(1);
+}
+HLE_IMPL(VdEnableHDCP) { HLE_RET(0); }
+HLE_IMPL(VdRegisterHDCPNotification) { HLE_RET(0); }
+HLE_IMPL(VdGetDisplayDiscoveryData) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(VdStartDisplayDiscovery) { HLE_RET(0); }
+HLE_IMPL(VdSetHDCPRevocationList) { HLE_RET(0); }
+HLE_IMPL(VdEnableWMAProOverHDMI) { HLE_RET(0); }
+HLE_IMPL(VdQueryRealVideoMode) {
+    if (hle_ptr_ok(HLE_ARG(0))) {
+        PPC_STORE32(base, HLE_ARG(0), 1280);
+        PPC_STORE32(base, HLE_ARG(0) + 4, 720);
+        PPC_STORE32(base, HLE_ARG(0) + 8, 0);
+        PPC_STORE32(base, HLE_ARG(0) + 12, 1);
+        PPC_STORE32(base, HLE_ARG(0) + 16, 1);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(VdSetCGMSState) { HLE_RET(0); }
+HLE_IMPL(VdSetSCMSState) { HLE_RET(0); }
+HLE_IMPL(VdGetOption) { HLE_RET(0); }
+HLE_IMPL(VdSetOption) { HLE_RET(0); }
+HLE_IMPL(VdQueryVideoCapabilities) { HLE_RET(0); }
+HLE_IMPL(VdGet3dVideoFormat) { HLE_RET(0); }
+HLE_IMPL(VdGetWSS2Data) { HLE_RET(0); }
+HLE_IMPL(VdSet3dVideoFormat) { HLE_RET(0); }
+HLE_IMPL(VdSetWSS2Data) { HLE_RET(0); }
+HLE_IMPL(VdSetStudioRGBMode) { HLE_RET(0); }
+HLE_IMPL(HalGetCurrentAVPack) { HLE_RET(0); }
+HLE_IMPL(HalGpioControl) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalOpenCloseODDTray) { HLE_RET(0); }
+HLE_IMPL(HalReadWritePCISpace) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalRegisterPowerDownNotification) { HLE_RET(0); }
+HLE_IMPL(HalRegisterSMCNotification) { HLE_RET(0); }
+HLE_IMPL(HalSendSMCMessage) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalSetAudioEnable) { HLE_RET(0); }
+HLE_IMPL(HalIsExecutingPowerDownDpc) { HLE_RET(0); }
+HLE_IMPL(HalGetPowerUpCause) { HLE_RET(0); }
+HLE_IMPL(HalRegisterPowerDownCallback) { HLE_RET(0); }
+HLE_IMPL(HalRegisterHdDvdRomNotification) { HLE_RET(0); }
+HLE_IMPL(HalRegisterBackgroundModeTransitionCallback) { HLE_RET(0); }
+HLE_IMPL(HalRegisterXamPowerDownCallback) { HLE_RET(0); }
+HLE_IMPL(HalGetMemoryInformation) {
+    if (hle_ptr_ok(HLE_ARG(0))) {
+        memset(base + HLE_ARG(0), 0, 32);
+        PPC_STORE32(base, HLE_ARG(0), 512 * 1024 * 1024u);
+    }
+    HLE_RET(0);
+}
+HLE_IMPL(HalClampUnclampOutputDACs) { HLE_RET(0); }
+HLE_IMPL(HalPowerDownToBackgroundMode) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalNotifyAddRemoveBackgroundTask) { HLE_RET(0); }
+HLE_IMPL(HalCallBackgroundModeNotificationRoutines) { HLE_RET(0); }
+HLE_IMPL(HalNotifyBackgroundModeTransitionComplete) { HLE_RET(0); }
+HLE_IMPL(HalFinalizePowerLossRecovery) { HLE_RET(0); }
+HLE_IMPL(HalSetPowerLossRecovery) { HLE_RET(0); }
+HLE_IMPL(HalReadArgonEeprom) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalWriteArgonEeprom) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(HalGetNotedArgonErrors) { HLE_RET(0); }
+HLE_IMPL(HalConfigureVeDevice) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexGetModuleSection) { HLE_RET(HLE_STATUS_NOT_FOUND); }
+HLE_IMPL(XexLoadExecutable) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexLoadImage) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexLoadImageFromMemory) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexLoadImageHeaders) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexPcToFileHeader) { HLE_RET(0); }
+HLE_IMPL(XexRegisterPatchDescriptor) { HLE_RET(0); }
+HLE_IMPL(XexSendDeferredNotifications) { HLE_RET(0); }
+HLE_IMPL(XexStartExecutable) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexUnloadImage) { HLE_RET(0); }
+HLE_IMPL(XexUnloadImageAndExitThread) { pthread_exit(NULL); HLE_RET(0); }
+HLE_IMPL(XexUnloadTitleModules) { HLE_RET(0); }
+HLE_IMPL(XexVerifyImageHeaders) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexTransformImageKey) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexGetModuleImportVersions) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexActivationGetNonce) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexActivationSetLicense) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexActivationVerifyOwnership) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexDisableVerboseDbgPrint) { HLE_RET(0); }
+HLE_IMPL(XexImportTraceEnable) { HLE_RET(0); }
+HLE_IMPL(XexSetExecutablePrivilege) { HLE_RET(0); }
+HLE_IMPL(XexSetLastKdcTime) { HLE_RET(0); }
+HLE_IMPL(XexShimDisable) { HLE_RET(0); }
+HLE_IMPL(XexShimEnable) { HLE_RET(0); }
+HLE_IMPL(XexShimEntryDisable) { HLE_RET(0); }
+HLE_IMPL(XexShimEntryEnable) { HLE_RET(0); }
+HLE_IMPL(XexShimEntryRegister) { HLE_RET(0); }
+HLE_IMPL(XexShimLock) { HLE_RET(0); }
+HLE_IMPL(XexTitleHash) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexTitleHashClose) { HLE_RET(0); }
+HLE_IMPL(XexTitleHashContinue) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexTitleHashOpen) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexReserveCodeBuffer) { HLE_RET(0); }
+HLE_IMPL(XexCommitCodeBuffer) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XexRegisterUsermodeModule) { HLE_RET(0); }
+HLE_IMPL(KiApcNormalRoutineNop) { HLE_RET(0); }
+HLE_IMPL(KiApcNormalRoutineNop_) { HLE_RET(0); }
+HLE_IMPL(XGetAVPack) { HLE_RET(0); }
+HLE_IMPL(XGetGameRegion) { HLE_RET(1); }
+HLE_IMPL(XGetLanguage) { HLE_RET(1); }
+HLE_IMPL(XamGetLanguage) { HLE_RET(1); }
+HLE_IMPL(XapipGetLocale) { HLE_RET(0); }
+HLE_IMPL(XGetVideoFlags) { HLE_RET(0x00010000u); }
+HLE_IMPL(XGetVideoStandard) { HLE_RET(1); }
+HLE_IMPL(XGetVideoCapabilities) { HLE_RET(0); }
+HLE_IMPL(XGetDisplaySize) {
+    if (hle_ptr_ok(HLE_ARG(0))) PPC_STORE32(base, HLE_ARG(0), 1280);
+    if (hle_ptr_ok(HLE_ARG(1))) PPC_STORE32(base, HLE_ARG(1), 720);
+    HLE_RET(0);
+}
+HLE_IMPL(XamGetLocale) { HLE_RET(0); }
+HLE_IMPL(XamGetLocaleEx) { HLE_RET(0); }
+HLE_IMPL(XTLGetLanguageV2) { HLE_RET(1); }
+HLE_IMPL(XTLGetLocaleV1) { HLE_RET(0); }
+HLE_IMPL(XamGetCountry) { HLE_RET(0); }
+HLE_IMPL(XamSetCountry) { HLE_RET(0); }
+HLE_IMPL(XamIsUserUsingMetricSystem) { HLE_RET(1); }
+HLE_IMPL(XamGetConsoleFriendlyName) {
+    if (hle_ptr_ok(HLE_ARG(0)) && HLE_ARG(1) > 9)
+        hle_write_unicode(base, HLE_ARG(0), "AppleX360", 9);
+    HLE_RET(0);
+}
+HLE_IMPL(XamSetConsoleFriendlyName) { HLE_RET(0); }
+HLE_IMPL(XNotifyBroadcast) { HLE_RET(0); }
+HLE_IMPL(XNotifyRegisterArea) { HLE_RET(0); }
+HLE_IMPL(XamNotifyCreateListenerInternal) {
+    HleObject *o = hle_new_object(HLE_OBJ_EVENT);
+    if (hle_ptr_ok(HLE_ARG(1)) && o)
+        PPC_STORE32(base, HLE_ARG(1), hle_handle_for(o));
+    HLE_RET(0);
+}
+HLE_IMPL(XamNotifyCreateListenerRangeInternal) {
+    HleObject *o = hle_new_object(HLE_OBJ_EVENT);
+    if (hle_ptr_ok(HLE_ARG(2)) && o)
+        PPC_STORE32(base, HLE_ARG(2), hle_handle_for(o));
+    HLE_RET(0);
+}
+HLE_IMPL(XNotifyQueueUIEx) { HLE_RET(0); }
+HLE_IMPL(XamNotifyDelayUIInternal) { HLE_RET(0); }
+HLE_IMPL(XamShutdown) {
+    fprintf(stderr, "[applex360] XamShutdown — exit\n");
+    exit(0);
+    HLE_RET(0);
+}
+HLE_IMPL(XamAllocDevkitHeapAvailable) { HLE_RET(0); }
+HLE_IMPL(XamIsSysUiInvokedByXenonButton) { HLE_RET(0); }
+HLE_IMPL(XamIsSysUiInvokedByTitle) { HLE_RET(0); }
+HLE_IMPL(XamSysUiDisableAutoClose) { HLE_RET(0); }
+HLE_IMPL(XamIsMessageBoxActive) { HLE_RET(0); }
+HLE_IMPL(XamIsBackgroundSceneInTransition) { HLE_RET(0); }
+HLE_IMPL(XamIsGuideDisabled) { HLE_RET(0); }
+HLE_IMPL(XamOverrideHudOpenType) { HLE_RET(0); }
+HLE_IMPL(XamHudGetUserIndex) { HLE_RET(0); }
+HLE_IMPL(XamHudSetUserIndex) { HLE_RET(0); }
+HLE_IMPL(XamReadTile) { HLE_RET(2); }
+HLE_IMPL(XamWriteGamerTile) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamWriteTile) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamReadImage) { HLE_RET(2); }
+HLE_IMPL(XamDecompressPNGToTexture) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamReadTileToTexture) { HLE_RET(2); }
+HLE_IMPL(XamReadString) { HLE_RET(2); }
+HLE_IMPL(XamPrepareGamerTiles) { HLE_RET(0); }
+HLE_IMPL(XamClearTitle) { HLE_RET(0); }
+HLE_IMPL(XamReadStrings) { HLE_RET(2); }
+HLE_IMPL(XamWriteGamerTileEx) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamReadTileEx) { HLE_RET(2); }
+HLE_IMPL(XamReadTileToTextureEx) { HLE_RET(2); }
+HLE_IMPL(XamParseGamerTileKey) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamInitializeGameTileCache) { HLE_RET(0); }
+HLE_IMPL(XamDestroyGameTileCache) { HLE_RET(0); }
+HLE_IMPL(XamReadGameTileImage) { HLE_RET(2); }
+HLE_IMPL(XamPngEncode) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamPngDecode) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamPngEncodeEx) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamCacheIntegrityCheck) { HLE_RET(0); }
+HLE_IMPL(XamCacheStoreFile) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamCacheFetchFile) { HLE_RET(2); }
+HLE_IMPL(XamCacheOpenFile) { HLE_RET(2); }
+HLE_IMPL(XamCacheCloseFile) { HLE_RET(0); }
+HLE_IMPL(XamGetCachedTitleName) { HLE_RET(2); }
+HLE_IMPL(XamCacheReset) { HLE_RET(0); }
+HLE_IMPL(XamGetCachedGamerTag) { HLE_RET(2); }
+HLE_IMPL(XamGetCachedGamerTagW) { HLE_RET(2); }
+HLE_IMPL(XamCacheDeleteFile) { HLE_RET(2); }
+HLE_IMPL(XamCacheRenameFile) { HLE_RET(2); }
+HLE_IMPL(XamCacheStoreFileByString) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamCacheFetchFileByString) { HLE_RET(2); }
+HLE_IMPL(XamCacheDeleteFileByString) { HLE_RET(2); }
+HLE_IMPL(XamGetCachedTitleNameEx) { HLE_RET(2); }
+HLE_IMPL(XamUpdateStart) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUpdateGetProgress) { HLE_RET(0); }
+HLE_IMPL(XamUpdateFinish) { HLE_RET(0); }
+HLE_IMPL(XamUpdateGetExtenderInstance) { HLE_RET(0); }
+HLE_IMPL(XamUpdateAttachExtenderInstance) { HLE_RET(0); }
+HLE_IMPL(XamUpdateAllocateExtenderBuffer) { HLE_RET(0); }
+HLE_IMPL(XamRestartTitleLoadAfterUpdate) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUIThreadDisableFontPatching) { HLE_RET(0); }
+HLE_IMPL(XamUIThreadEnableFontPatching) { HLE_RET(0); }
+HLE_IMPL(XamUpdateGetBaseSystemVersion) { HLE_RET((2u << 28) | (21173u << 8)); }
+HLE_IMPL(XamUpdateGetCurrentSystemVersion) { HLE_RET((2u << 28) | (21173u << 8)); }
+HLE_IMPL(XamTerminateTitleForUpdate) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamSystemUpdateInstallLocal) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUpdateChainPass3FromPass2) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUpdateGetData) { HLE_RET(2); }
+HLE_IMPL(XamUpdateGetTitleUpdateSizeThreshold) { HLE_RET(0); }
+HLE_IMPL(XamResumeUpdaterUI) { HLE_RET(HLE_ERR_CANCELLED); }
+HLE_IMPL(XamIsOptionalMediaUpdateInstalled) { HLE_RET(0); }
+HLE_IMPL(XamVerifyPasscode) { HLE_RET(0); }
+HLE_IMPL(XamIsNuiUIActive) { HLE_RET(0); }
+HLE_IMPL(PIXBeginCapture) { HLE_RET(0); }
+HLE_IMPL(PIXEndCapture) { HLE_RET(0); }
+HLE_IMPL(PIXAddCounter) { HLE_RET(0); }
+HLE_IMPL(PIXGetGPUSlot) { HLE_RET(0); }
+HLE_IMPL(GamerCardStartup) { HLE_RET(0); }
+HLE_IMPL(GamerCardCleanup) { HLE_RET(0); }
+HLE_IMPL(GamerCardRegisterControls) { HLE_RET(0); }
+HLE_IMPL(GamerCardUnregisterControls) { HLE_RET(0); }
+HLE_IMPL(XamSetAutomation) { HLE_RET(0); }
+HLE_IMPL(XAutomationpBindController) { HLE_RET(0); }
+HLE_IMPL(XAutomationpUnbindController) { HLE_RET(0); }
+HLE_IMPL(XAutomationpInputXenonButton) { HLE_RET(0); }
+HLE_IMPL(XAutomationpInputPress) { HLE_RET(0); }
+HLE_IMPL(XAutomationpInputSetState) { HLE_RET(0); }
+HLE_IMPL(XamEnableOverdraw) { HLE_RET(0); }
+HLE_IMPL(XampSystemInput) { HLE_RET(0); }
+HLE_IMPL(XamInputControl) { HLE_RET(0); }
+HLE_IMPL(GetCodecVersion) { HLE_RET(0); }
+HLE_IMPL(XMPRegisterCodec) { HLE_RET(0); }
+HLE_IMPL(XamLoadExtraAVCodecs2) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamUnloadExtraAVCodecs2) { HLE_RET(0); }
+HLE_IMPL(XamSwapDisc) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamSwapCancel) { HLE_RET(0); }
+HLE_IMPL(XamRamDriveCreate) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamRamDriveDestroy) { HLE_RET(0); }
+HLE_IMPL(XamIsScreenSaverActive) { HLE_RET(0); }
+HLE_IMPL(XamRegisterScreenSaverCallback) { HLE_RET(0); }
+HLE_IMPL(XamRegisterSMCNotification) { HLE_RET(0); }
+HLE_IMPL(XamSetLastActiveUserData) { HLE_RET(0); }
+HLE_IMPL(XamGetLastActiveUserData) { HLE_RET(0); }
+HLE_IMPL(XamSetActiveDashAppInfo) { HLE_RET(0); }
+HLE_IMPL(XamGetActiveDashAppInfo) { HLE_RET(0); }
+HLE_IMPL(XamSetDashBackstackData) { HLE_RET(0); }
+HLE_IMPL(XamGetDashBackstackData) { HLE_RET(0); }
+HLE_IMPL(XamGetDashBackstackNodesCount) { HLE_RET(0); }
+HLE_IMPL(XamDoesOmniNeedConfiguration) { HLE_RET(0); }
+HLE_IMPL(XamFirstRunExperienceShouldRun) { HLE_RET(0); }
+HLE_IMPL(XamShouldThrottleAccountInfoCall) { HLE_RET(0); }
+HLE_IMPL(XamIsUIThread) { HLE_RET(0); }
+HLE_IMPL(XamDebugGetURISchemeCount) { HLE_RET(0); }
+HLE_IMPL(XamDebugGetURISchemeInfo) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetOnlineCountryFromLocale) { HLE_RET(0); }
+HLE_IMPL(XTestOnlineIsConnectedToLive) { HLE_RET(0); }
+HLE_IMPL(XamGetCurrentDemand) { HLE_RET(0); }
+HLE_IMPL(XamCompleteDemand) { HLE_RET(0); }
+HLE_IMPL(XamDemand) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBeginDemand) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamFormatSystemDateString) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamDebugGetBackURI) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamIsCurrentTitleIptv) { HLE_RET(0); }
+HLE_IMPL(XamIsIptvEnabled) { HLE_RET(0); }
+HLE_IMPL(XamIsDvrRecording) { HLE_RET(0); }
+HLE_IMPL(XamIptvUninstall) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetDvrStorage) { HLE_RET(0); }
+HLE_IMPL(XamSetDvrStorage) { HLE_RET(0); }
+HLE_IMPL(XamIptvGetServiceName) { HLE_RET(2); }
+HLE_IMPL(XamGetClosedCaptioningState) { HLE_RET(0); }
+HLE_IMPL(XamGetClosedCaptioningSettings) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamSetClosedCaptioningState) { HLE_RET(0); }
+HLE_IMPL(XamGetErrorStringFromWebService) { HLE_RET(2); }
+HLE_IMPL(XamGetModernPresenceWorkspaceSize) { HLE_RET(0); }
+HLE_IMPL(XamGetModernPresence) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetSingleModernPresence) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetModernPresenceImageUrl) { HLE_RET(2); }
+HLE_IMPL(XGetSSLCertBypassEnabled) { HLE_RET(0); }
+HLE_IMPL(XamIsNetworkCaptivePortal) { HLE_RET(0); }
+HLE_IMPL(XamGetCurrencyFormat) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamFormatCurrency) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamReportTLSConnect) { HLE_RET(0); }
+HLE_IMPL(XamGetXSTSTokenExpiryPeriodMS) { HLE_RET(0); }
+HLE_IMPL(XamGetUserBalance) { HLE_RET(0); }
+HLE_IMPL(XamGetTLSConfig) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamGetServiceEndpoint) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildSharedSystemResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildLegacySystemResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildGamercardResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildDynamicResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamBuildXamResourceLocator) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamSessionCreateHandle) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamSessionRefObjByHandle) { HLE_RET(0); }
+HLE_IMPL(Refresh) { HLE_RET(0); }
+HLE_IMPL(Refresh_) { HLE_RET(0); }
+HLE_IMPL(Refresh_0) { HLE_RET(0); }
+HLE_IMPL(Refresh_1) { HLE_RET(0); }
+HLE_IMPL(Destroy) { HLE_RET(0); }
+HLE_IMPL(OnReconnect) { HLE_RET(0); }
+HLE_IMPL(XamCodeCoverageFileOpen) { HLE_RET(0); }
+HLE_IMPL(XamCodeCoverageFileClose) { HLE_RET(0); }
+HLE_IMPL(XamCodeCoverageFileLseek) { HLE_RET(0); }
+HLE_IMPL(XamCodeCoverageFileRead) { HLE_RET(0); }
+HLE_IMPL(XamCodeCoverageFileWrite) { HLE_RET(0); }
+HLE_IMPL(XampHeapGetInfo) { HLE_RET(0); }
+HLE_IMPL(XampHeapGetCount) { HLE_RET(0); }
+HLE_IMPL(XamXStudioRequest) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamContentRemoveCacheDevice) { HLE_RET(0); }
+HLE_IMPL(XamContentAddCacheDevice) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamLocateTitle) { HLE_RET(2); }
+HLE_IMPL(XamUserIsPartialProfile) { HLE_RET(0); }
+HLE_IMPL(XamSetSecurityViolationDetected) { HLE_RET(0); }
+HLE_IMPL(XamIsSecurityViolationDetected) { HLE_RET(0); }
+HLE_IMPL(XamIsAnySecurityViolationDetected) { HLE_RET(0); }
+HLE_IMPL(XamGetSecurityViolationsDetected) { HLE_RET(0); }
+HLE_IMPL(XamActivateCounterMeasure) { HLE_RET(0); }
+HLE_IMPL(XamDeactivateCounterMeasure) { HLE_RET(0); }
+HLE_IMPL(XamIsCounterMeasureActivated) { HLE_RET(0); }
+HLE_IMPL(XamGetActiveCounterMeasures) { HLE_RET(0); }
+HLE_IMPL(XamPmdIdentify) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamPmdSendCommand) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamPmdReadReport) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
+HLE_IMPL(XamConvertEmoticons) { HLE_RET(0); }
+HLE_IMPL(XamGetLocaleTimeFormat) { HLE_RET(0); }
+HLE_IMPL(XamIsSystemExperienceTitleId) { HLE_RET(0); }
+HLE_IMPL(XamIsCurrentTitleDatacenterClient) { HLE_RET(0); }
+HLE_IMPL(XamIsCurrentTitleDatacenterDash) { HLE_RET(0); }
+HLE_IMPL(XamLoaderRebootToServerDash) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(XamIsDataCenterMode) { HLE_RET(0); }
+HLE_IMPL(XamUserGetXUIDForTFA) { HLE_RET(0); }
+HLE_IMPL(XamVerifyXSignerSignature) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(LDICreateDecompression) { HLE_RET(0); }
+HLE_IMPL(LDIDecompress) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
+HLE_IMPL(LDIDestroyDecompression) { HLE_RET(0); }
+HLE_IMPL(LDIResetDecompression) { HLE_RET(0); }
+HLE_IMPL(__C_specific_handler) { HLE_RET(1); }
+
+/* ---- NetDll specials (events real, rest offline) ---------------- */
+HLE_IMPL(NetDll_WSACreateEvent) {
+    HleObject *o = hle_new_object(HLE_OBJ_EVENT);
+    HLE_RET(o ? hle_handle_for(o) : 0);
+}
+HLE_IMPL(NetDll_WSACloseEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    HLE_RET(o ? 1 : 0);
+}
+HLE_IMPL(NetDll_WSASetEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(0);
+    hle_signal(o);
+    HLE_RET(1);
+}
+HLE_IMPL(NetDll_WSAResetEvent) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock);
+    o->signaled = 0;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(1);
+}
+HLE_IMPL(NetDll_WSAWaitForMultipleEvents) {
+    /* (count, events[], wait_all, timeout_ms, alertable) */
+    uint32_t count = HLE_ARG(0), arr = HLE_ARG(1);
+    uint32_t ms = HLE_ARG(3);
+    if (!count || count > 64) HLE_RET(0xFFFFFFFFu);
+    for (;;) {
+        uint32_t i;
+        int all = 1;
+        for (i = 0; i < count; i++) {
+            HleObject *o = hle_from_handle(
+                PPC_LOAD32(base, arr + i * 4));
+            int sig = o && !hle_wait_object(o, 0, 1);
+            if (sig && !HLE_ARG(2)) HLE_RET(i);
+            if (!sig) all = 0;
+        }
+        if (all && HLE_ARG(2)) HLE_RET(0);
+        if (ms == 0) HLE_RET(0x102u);
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+        if (ms != 0xFFFFFFFFu && --ms == 0) HLE_RET(0x102u);
+    }
+}
+HLE_IMPL(NetDll___WSAFDIsSet) { HLE_RET(0); }
+HLE_IMPL(NetDll_XNetCreateKey) {
+    /* (xnkid*, xnkey*) random session key material */
+    if (hle_ptr_ok(HLE_ARG(0))) hle_random_bytes(base, HLE_ARG(0), 8);
+    if (hle_ptr_ok(HLE_ARG(1))) hle_random_bytes(base, HLE_ARG(1), 16);
+    HLE_RET(0);
+}
+HLE_IMPL(NetDll_XNetInAddrToString) {
+    /* (in_addr, buf, size) dotted quad */
+    uint32_t a = HLE_ARG(0);
+    char s[32];
+    snprintf(s, sizeof(s), "%u.%u.%u.%u", a >> 24,
+             (a >> 16) & 255, (a >> 8) & 255, a & 255);
+    if (hle_ptr_ok(HLE_ARG(1)) && HLE_ARG(2) > strlen(s))
+        memcpy(base + HLE_ARG(1), s, strlen(s) + 1);
+    HLE_RET(0);
+}
+HLE_IMPL(NetDll_XNetGetTitleXnAddr) {
+    if (hle_ptr_ok(HLE_ARG(0))) memset(base + HLE_ARG(0), 0, 36);
+    HLE_RET(0); /* no address: offline */
+}
+HLE_IMPL(NetDll_XNetGetDebugXnAddr) {
+    if (hle_ptr_ok(HLE_ARG(0))) memset(base + HLE_ARG(0), 0, 36);
+    HLE_RET(0);
+}
+HLE_IMPL(NetDll_XNetGetSystemLinkPort) {
+    HLE_RET(hle_system_link_port);
+}
+HLE_IMPL(NetDll_XNetSetSystemLinkPort) {
+    hle_system_link_port = HLE_ARG(0);
+    HLE_RET(0);
+}
+HLE_IMPL(NetDll_XNetGetXnAddrPlatform) { HLE_RET(0); }
+HLE_IMPL(NetDll_XNetGetBroadcastVersionStatus) { HLE_RET(0); }
+HLE_IMPL(NetDll_WSAStartupEx) {
+    hle_wsa_error = 10091;
+    HLE_RET(10091);
+}
+
+/* ---- documented-error families (subsystem absent in guest) ---
+ * XamShow* = no guide UI (ERROR_CANCELLED); NetDll_* = no network
+ * stack (WSAENETDOWN, SOCKET_ERROR); voice/input/usb/wifi/nic =
+ * device not connected; everything else here = ERROR_NOT_
+ * SUPPORTED (Live/party/avatar/Kinect/fitness/network-storage/
+ * background-download/XeKeys console keys/dashboard services).
+ * D3DDevice, XG, Xui, RSA/DH/DES/ECC/GCM stay LOUD above. */
+HLE_GRP(DumpGetRawDumpInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DumpWriteDump, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetConsoleCertificate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(KeBlowFuses, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(KeContextFromKframes, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(KeContextToKframes, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetFactoryChallenge, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSetFactoryResponse, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysInitializeFuses, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSaveBootLoader, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSaveKeyVault, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGeneratePrivateKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetKeyProperties, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSetKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGenerateRandomKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetDigest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetConsoleID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetConsoleType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysQwNeRsaPrvCrypt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysHmacSha, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysAesCbc, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDes2Cbc, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDesCbc, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysObscureKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysHmacShaUsingKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSaveBootLoaderEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysAesCbcUsingKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDes2CbcUsingKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDesCbcUsingKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysObfuscate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysUnObfuscate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysConsolePrivateKeySign, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysConsoleSignatureVerification, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysVerifyRSASignature, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(StfsCreateDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(StfsControlDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSaveSystemUpdate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysLockSystemUpdate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysExecute, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetVersions, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DumpSetCollectionFacility, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSetRevocationList, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysExSaveKeyVault, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysExSetKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysExGetKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecurityInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecurityLoadSettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecuritySaveSettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecuritySetDetected, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecurityGetDetected, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecuritySetActivated, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecurityGetActivated, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDvdAuthAP25InstallTable, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDvdAuthAP25GetTableVersion, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetProtectedFlag, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSetProtectedFlag, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetUpdateSequence, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDvdAuthExActivate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysRevokeSaveSettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetMediaID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysLoadKeyVault, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(IptvSetBoundaryKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(IptvSetSessionKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(IptvVerifyOmac1Signature, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(IptvGetAesCtrTransform, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(SataCdRomRecordReset, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(SvodCreateDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysRevokeUpdateDynamic, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysSecuritySetStat, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(IptvGetSessionKeyHash, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(NomnilGetExtension, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(NomnilStartCloseDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DumpXitThread, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(NomnilSetLed, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysFcrtLoad, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysFcrtSave, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysFcrtSet, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysRevokeIsDeviceRevoked, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DumpUpdateDumpSettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DumpRegisterDedicatedDataBlock, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDvdAuthExSave, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysDvdAuthExInstall, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysObfuscateEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysUnObfuscateEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysVerifyPIRSSignature, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EmaExecute, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XeKeysGetTruncatedSecondaryConsoleId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XnpGetXwppMemoryLogSnapshot, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XnpGetXwppRuntimeFilter, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetLoggedOnUsers, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetNatType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonTaskStart, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonTaskClose, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonTaskContinue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetServiceInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetUserPrivileges, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonSetConsoleCertificate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetMachineID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetTitleID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetTitleVersion, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetServiceNetworkID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetDnsString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonSetTitleID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetExtendedStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonClearTicketCaches, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonInitOverrideInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetLastUPnPStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetFlowToken, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetTicketOpt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonSetTicketOpt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XNetLogonGetState, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAccountRecoveryRecoverTitle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentLaunchImageFromFileInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentLaunchImage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentInstall, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentLockUnlockPackageHeaders, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentCopyInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentMoveInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentGetMetaDataInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentCreateEnumeratorInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentDeleteInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentCreateInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentSetThumbnailInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentLaunchImageInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentWritePackageHeader, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentDismountAndClosePackage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentResolveInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentGetAttributesInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentOpenFileInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentCreateAndMountPackage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentOpenPackageFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentMountPackage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentFlushPackage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentClosePackageFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentDuplicateFileHandle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentInstallInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentSetMediaMetaDataInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentLaunchImageInternalEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserGetReportingInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserIsUnsafeProgrammingAllowed, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFamilyAddParentalExemptionToList, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFamilyIsParentalValidationRequired, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamTestShowNuiTroubleshooterUI, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsInitializeUploadQueue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsUninitializeUploadQueue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsMountUploadQueueInstance, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsUnmountUploadQueueInstance, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsInitializeUploadQueueWithTestHooks, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXlfsNotifyContentDeletion, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserGetDeviceId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUpdateEtxLogUpdateTaskStart, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUpdateEtxLogUpdateTaskSuccess, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUpdateEtxLogUpdateTaskFailure, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamInactivityGetInactivityInterruptTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamInactivitySetInactivityInterruptTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamInactivityGetLastActivityTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamInactivitySetDetectionTaskPeriod, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamInactivityEnablePowerDown, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUpdateGetChainMarker, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLaunchURI, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPushBackURI, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserOverrideDeviceBindings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserOverrideBindingCallbacks, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserOverrideUserInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserContentRestrictionGetFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserContentRestrictionGetRating, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserContentRestrictionCheckAccess, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessAddBodyProfileRecord, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFamilyGetMembers, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampXAuthStartup, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampXAuthShutdown, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetToken, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFreeToken, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetAppliesTo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessClearBodyProfileRecords, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetCurrentBodyProfileRecord, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetAllBodyProfileRecords, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetAllTitleSummaries, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetOverallSummary, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessAddFitnessEvent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcGetInput, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcGetInputWithSeek, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcSetMediaState, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPixSetDirtyCounters, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessCreateFitnessEventEnumerator, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamRequestToken, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamResolveURI, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentGetOnlineCreator, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageEnable, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageIsEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamCertDecode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamCertDecodeRsaPublicKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamCertValidateStruct, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessConvertByteMetToFloatMet, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXgiBlobTrackerSetMockInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessMsgTimeToSystemTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessSystemTimeToMsgTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessUnInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageOnContentChange, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLiveBaseConfigureInMemoryMockResponse, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(InjectConnectionServerNotification, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessConvertFloatMetToByteMet, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetGamerTileKeyFromGamertag, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageRegisterChangeCallback, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFindOrCreateInternalPassportAccount, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XOnlinepFriendsRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XOnlinepFriendsAcceptRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XOnlinepFriendsRejectRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XOnlinepFriendsRemove, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageIsRunning, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamCertGetSerialNumber, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampXAuthGetTitleBuffer, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetSTSTokenCache, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserGetOnlineXUIDFromOfflineXUID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampKioskSetTestMock, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStatusGetInformation, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStatusAddAddress, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserReadUserPreference, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserWriteUserPreference, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessClearAll, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetPrivacySettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamWaitForNSAL, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMarkInternalAccountTrustedOnConsole, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadNetworkStorageGetProgress, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserOverrideGlobalState, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetAdaptersCollection, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampKioskIsSimulationMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerGetFilePathW, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudGetEngagedEnrollmentIndex, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamProfileSetCachedWindowsLiveEmail, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamProfileGetCachedWindowsLiveEmail, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcSetTitlePort, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcVerifyClientId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcEncryptDecryptTitleMessage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetSyncStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessInitializeForOneUser, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetSuggestedPrivacySettings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampFitnessLetFireAndForgetsCatchUpInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMarketplaceAcquireFreeContent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampCallXAccountTransitionStoredValuePointsToCurrency, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampSetMockCallXAccountTransitionStoredValuePointsToCurrency, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAskUserForCSVDrainagePermission, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderGetItems, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderClearItems, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderItemAdd, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderItemRemove, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderGetNextItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderGetModifiedTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReminderClearCache, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardGetInput, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardGetRequiredBufferSize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardRegister, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardUnregister, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardUpdateText, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamValidateCountry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetOnlineCountryString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetCountryString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageLocaleString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetOnlineLanguageAndCountryString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageLocaleFallbackString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetOnlineLanguageAndCountry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageTypeface, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageTypefacePatch, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLocaleString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLocaleFromOnlineCountry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerSetData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerResume, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerSuspend, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerIsRunning, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerIsEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerGetTimeRemaining, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerGetContractData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerGetData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToRegister, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToReportPlaybackState, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToUnregister, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetOnlineCountryFeatures, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLogLocalizationEtx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampXAuthIsLocalSocketAllowed, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToGetRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToCancelGetRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayToCompleteRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetTitleSummaries, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessGetTitleSummary, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerShutdown, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFitnessContainsFitnessData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLanguageFromOnlineLanguage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetOnlineLanguageString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetCountryFromOnlineCountry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamOfflineTimerForceQuery, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarShutdown, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetManifestLocalUser, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetManifestsByXuid, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetAssetsResultSize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetAssets, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGenerateMipMaps, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarSetCustomAsset, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarSetManifest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EnumerateMediaObjects, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EnumerateMediaObjects_, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarLoadAnimation, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarBeginEnumAssets, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarEndEnumAssets, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarEnumAssets, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetMetadataRandom, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EnumerateMediaObjects_0, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EnumerateMediaObjects_1, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetMetadataSignedOutProfileCount, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetMetadataSignedOutProfile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(EnumerateMediaObjects_2, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarManifestGetBodyType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetInstrumentation, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetAssetIcon, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarWearNow, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetAssetBinary, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarReinstallAwardedAsset, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarGetInstalledAssetPackageDescription, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAvatarSetMocks, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardValidateTextChange, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcKeyboardApplyTextChange, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcLogSessionSummary, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLrcLogError, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentGetDeviceVolumePath, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamContentDeviceCheckUpdates, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetNetworkDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageDeviceHasCacheFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageCreateCacheOnDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageDeleteCacheOnDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageIsSupportedContentType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageSetTestMock, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetLastSyncTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserIsLogonPreviewModeEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserLockLogonPreviewMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserUnlockLogonPreviewMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageIsUserInSync, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageSetUserInSync, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageOnSigninChanged, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageSignInTestMock, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetTitleProperties, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageLockFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageUserHasPrivilege, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageIsTitleExempt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetBackingDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageIsEnabledInLiveHive, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageIsCheckingSyncStates, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageUserNeedsToSync, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetUserNetworkSyncTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetUserProperties, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageAppLauncherLaunchIfRunning, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageSetTitleProperties, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageGetUserLastError, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageCheckOutTitle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageShouldHideFromTitle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageOnUserSyncChange, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNetworkStorageHasUserEnabledStorage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerFindPackageContainingIndexedXEX, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerReinitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerGetAuthoritativeManifestVersion, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetCurrentSystemOnlineManifestRevision, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerDeleteExtendedPartition, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerHasExtendedPartition, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerGetExperienceMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerGetFeatureRequiresUpdateStrings, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPackageManagerGetFileSize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateGetAttributes, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateGetExtendedAttributes, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateGetInstance, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateSetRefreshTestFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateIsRefreshTestFlagSet, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateGetManifestLocalPath, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateRefreshManifest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfShutdown, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfGetExpectedDownloadSize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfGetItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfCacheItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfLoadXexFromCache, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfLoadXex, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfCancelRequest, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfResumeDelayedItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XdfLaunchNewImageFromCache, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateRefreshManifestDuringLogon, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateCheckOnlineManifestChanged, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampDemandUpdateRunCacheCleaner, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLiveHiveValueA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLiveHiveValueW, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLiveHiveValueDuringLogonAttemptA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamSetUserPresetWindowsLiveCreds, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamQueryLiveHiveA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamQueryLiveHiveW, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetLiveHiveValueDuringLogonAttemptExA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetUserPresetWindowsLiveCreds, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetUserNeedTFA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamSetUserNeedTFA, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetUserInMemoryWindowsLiveCreds, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDownloadMarketplaceStoresList, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetStoreFront, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamSetStagingMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetStagingMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAccountRecoveryRecoverAllProfileData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAccountRecoveryGetProgress, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamLaunchAvatarEditor, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudGetEngagedTrackingID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudSetEngagedTrackingID, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamSetupTexture, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamSetupCameraPreviewStuff, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReleaseCameraPreviewStuff, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamRenderCameraPreviewStuff, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamAccountRecoveryGetSetTitleSyncTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReadBiometricData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamWriteBiometricData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFlushAgraTemperatureReport, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNatalDeviceAudioCalibrate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityGetEnrollmentInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityUnenroll, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityGetColorTexture, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamReportKinectSettingsChangedEvent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiEnableChatMic, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIsChatMicEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetDepthCalibration, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiStoreDepthCalibration, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiIsBiometricEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiEnableBiometric, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraSetFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraRememberFloor, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiGetUserIndexForBind, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiGetUserIndexForSignin, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiBind, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiGetUserIndex, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiGetEnrollmentIndex, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserNuiUnbind, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityGetQualityFlagsMessage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraTiltSetCallback, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudIsEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraGetTiltControllerType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraTiltGetStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityGetQualityFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityEnrollForSignIn, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityGetSessionId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityIdentifyWithBiometric, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamEnableNuiAutomation, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetSystemGestureControl, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetPasscodeKeyFromVirtualKey, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamEnableNatalPlayback, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudInterpretFrame, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudEnableInputFilter, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudGetInitializeFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationSetAngle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationGetAngle, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationAutoTilt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationStopMovement, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationSetCallback, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetDeviceStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiNatalCameraUpdateStarting, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiNatalCameraUpdateComplete, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiHudGetVersions, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetHUDElementByPath, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetHUDElementByAutoId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraElevationReverseAutoTilt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamFindHUDElementByXuiId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIsDeviceReady, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiSetForceDeviceOff, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiPlayerEngagementUpdate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiSkeletonGetBestSkeletonIndex, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiSkeletonScoreUpdate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraTiltReportStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiCameraAdjustTilt, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiIdentityAbort, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetDeviceSerialNumber, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetLoadedDepthCalibration, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetTrueColorInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetCameraIntrinsics, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetFanRate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamNuiGetSupportString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamKinectGetHardwareType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerGetVariableCount, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerGetId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerGetValue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerSetValue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerIncrement, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerDecrement, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerResetValue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerResetAll, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerGetDataFilePath, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerDeleteDataFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerSave, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamXtwManagerLoad, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamGetXTweakManager, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMediaVerificationCreate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMediaVerificationClose, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMediaVerificationVerify, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMediaVerificationFailedBlocks, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamMediaVerificationInject, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadSetMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadIsEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetActiveItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetItems, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadClearItems, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemAdd, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemRemove, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemMakeFirst, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadSetForegroundPriority, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetForegroundPriority, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemToContentData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemGetStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadHistoryGetItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemGetHistoryStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemSetHistoryStatus, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemGetStatusAsync, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemGetStatusEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemGetHistoryStatusEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadBindItems, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadSetPollingActive, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetPollingActive, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetUnexpectedChangeCount, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadIsItemForThisConsole, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadSelectDevice, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadItemModify, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadCacheLegacyMappingInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetLegacyMappingInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadGetLegacyId, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamBackgroundDownloadDoFail, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDownloadSingleItem, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDownloadInSingleItemMode, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerGetData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerSetData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerResume, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerSuspend, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerIsRunning, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerIsEnabled, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerGetNextResetDate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerFormatDurationString, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerGetTimeRemaining, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerUpdateTimeRemaining, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerForceNotification, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPlayTimerRefreshResetDate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(UpnpAVServerSearchInitialize, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(UpnpAVServerSearchDestroy, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(UpnpAVServerSearchStart, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(UpnpAVServerSearchDoWork, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(UpnpAVServerSearchGetNextServer, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlCreateCacheEntry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlOpenCacheEntry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlSetCacheEntryExpireTime, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlReadCacheEntryHeaders, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlReadCacheEntryContent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlWriteCacheEntryContent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlCloseCacheEntry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlEnumerateCacheEntry, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlWipeBackingFiles, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(CurlOpenTitleBackingFile, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyCreate, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyLeave, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySendInviteDeprecated, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetUserList, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySendGameInvites, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyJoin, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyKickUser, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyAddLocalUsers, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyRemoveLocalUsers, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetUserListInternal, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySetJoinable, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetJoinable, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetInfo, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySetCustomData, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySetConnectivityGraph, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetRoutingTable, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyAutomationInprocCall, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetState, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetBandwidth, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetNetworkCounters, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyIsCoordinator, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetFormation, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySendInvite, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySetTestDelay, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyOverrideNatType, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetAccessLevel, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartySetTestFlags, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyJoinEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamPartyGetInfoEx, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDataCenterLog, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDataCenterGetDhcpOptionResponseHostnameAndPort, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDataCenterLogEvent, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamDataCenterShowForceSignInMessage, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampSetSamplingRandomValue, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampWebInstrumentationSetProfileCounts, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XampSetOmnitureCallbackFunction, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(XamUserAllowedToPostToSocialNetwork, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(DebugXamShowMessageBoxUI_Wait, HLE_ERR_NOT_SUPPORTED)
+HLE_GRP(KeAlertResumeThread, 0)
+HLE_GRP(KeAlertThread, 0)
+HLE_GRP(KeBoostPriorityThread, 0)
+HLE_GRP(KeCreateUserMode, 0)
+HLE_GRP(KeDeleteUserMode, 0)
+HLE_GRP(KeEnableFpuExceptions, 0)
+HLE_GRP(KeEnablePPUPerformanceMonitor, 0)
+HLE_GRP(KeEnterUserMode, 0)
+HLE_GRP(KeGetPMWRegister, 0)
+HLE_GRP(KeGetPRVRegister, 0)
+HLE_GRP(KeGetSocRegister, 0)
+HLE_GRP(KeGetSpecialPurposeRegister, 0)
+HLE_GRP(KeLockL2, 0)
+HLE_GRP(KeUnlockL2, 0)
+HLE_GRP(KeLeaveUserMode, 0)
+HLE_GRP(KeRegisterDriverNotification, 0)
+HLE_GRP(KeRestoreFloatingPointState, 0)
+HLE_GRP(KeRestoreVectorUnitState, 0)
+HLE_GRP(KeRetireDpcList, 0)
+HLE_GRP(KeSaveFloatingPointState, 0)
+HLE_GRP(KeSaveVectorUnitState, 0)
+HLE_GRP(KeSetAffinityThread, 0)
+HLE_GRP(KeSetCurrentProcessType, 0)
+HLE_GRP(KeSetCurrentStackPointers, 0)
+HLE_GRP(KeSetDisableBoostThread, 0)
+HLE_GRP(KeSetEventBoostPriority, 0)
+HLE_GRP(KeSetPMWRegister, 0)
+HLE_GRP(KeSetPowerMode, 0)
+HLE_GRP(KeSetPRVRegister, 0)
+HLE_GRP(KeSetPriorityClassThread, 0)
+HLE_GRP(KeSetSocRegister, 0)
+HLE_GRP(KeSetSpecialPurposeRegister, 0)
+HLE_GRP(KeTestAlertThread, 0)
+HLE_GRP(DrvSetSysReqCallback, 0)
+HLE_GRP(DrvSetUserBindingCallback, 0)
+HLE_GRP(DrvSetContentStorageCallback, 0)
+HLE_GRP(DrvSetAutobind, 0)
+HLE_GRP(DrvGetContentStorageNotification, 0)
+HLE_GRP(AniBlockOnAnimation, 0)
+HLE_GRP(AniTerminateAnimation, 0)
+HLE_GRP(AniSetLogo, 0)
+HLE_GRP(DrvXenonButtonPressed, 0)
+HLE_GRP(DrvBindToUser, 0)
+HLE_GRP(DrvSetDeviceConfigChangeCallback, 0)
+HLE_GRP(DrvDeviceConfigChange, 0)
+HLE_GRP(KeEnablePFMInterrupt, 0)
+HLE_GRP(KeDisablePFMInterrupt, 0)
+HLE_GRP(KeSetProfilerISR, 0)
+HLE_GRP(KeGetImagePageTableEntry, 0)
+HLE_GRP(AniStartBootAnimation, 0)
+HLE_GRP(KeGetVidInfo, 0)
+HLE_GRP(KeFlushMultipleTb, 0)
+HLE_GRP(DrvSetMicArrayStartCallback, 0)
+HLE_GRP(EtxConsumerDisableEventType, 0)
+HLE_GRP(EtxConsumerEnableEventType, 0)
+HLE_GRP(EtxConsumerProcessLogs, 0)
+HLE_GRP(EtxConsumerRegister, 0)
+HLE_GRP(EtxConsumerUnregister, 0)
+HLE_GRP(EtxProducerLog, 0)
+HLE_GRP(EtxProducerLogV, 0)
+HLE_GRP(EtxProducerRegister, 0)
+HLE_GRP(EtxProducerUnregister, 0)
+HLE_GRP(EtxConsumerFlushBuffers, 0)
+HLE_GRP(EtxProducerLogXwpp, 0)
+HLE_GRP(EtxProducerLogXwppV, 0)
+HLE_GRP(EtxBufferRegister, 0)
+HLE_GRP(EtxBufferUnregister, 0)
+HLE_GRP(DrvSetAudioLatencyCallback, 0)
+HLE_GRP(KeSetPageRelocationCallback, 0)
+HLE_GRP(KeRegisterSwapNotification, 0)
+HLE_GRP(XamEtxFlushLogs, 0)
+HLE_GRP(XamIsOnPrivateNetwork, 0)
+HLE_GRP(XamIsCSVDrainageSupported, 0)
+HLE_GRP(XamIsNuiAutomationEnabled, 0)
+HLE_GRP(XamIsNatalPlaybackEnabled, 0)
+HLE_GRP(XamInstrumentationLogEvent, 0)
+HLE_GRP(XamInstrumentationLogEventEx, 0)
+HLE_GRP(XamInstrumentationGetSourceConfig, 0)
+HLE_GRP(XamInstrumentationDebugConfig, 0)
+HLE_GRP(XamWebInstrumentationCreateReport, 0)
+HLE_GRP(XamWebInstrumentationSetUserVar, 0)
+HLE_GRP(XamWebInstrumentationSetUserVarNoEscape, 0)
+HLE_GRP(XamWebInstrumentationGetURL, 0)
+HLE_GRP(XamWebInstrumentationSendReport, 0)
+HLE_GRP(XamWebInstrumentationDestroyReport, 0)
+HLE_GRP(XamWebInstrumentationCreateSampledReport, 0)
+HLE_GRP(XamWebInstrumentationGetURLEx, 0)
+HLE_GRP(XVoicedSubmitPacket, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedClose, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedActivate, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdNotify, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdRawState, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(HidGetCapabilities, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(HidReadKeys, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdGetDeviceStats, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdResetDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetRingOfLight, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetRFPowerMode, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetRadioFrequency, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(HidGetLastInputTime, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicSetUnicastAddress, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicAttach, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicDetach, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicXmit, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicUpdateMcastMembership, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicFlushXmitQueue, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicShutdown, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicGetLinkState, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicGetStats, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicGetOpt, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicSetOpt, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdBeginTransaction, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdCancelTransaction, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdEndTransaction, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdGetCurrentDevices, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdReadData, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdReadEvent, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdResetDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdSendData, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MtpdVerifyProximity, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamSetCaptureMode, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamGetConfig, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamSetConfig, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamGetState, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamReadFrame, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamSnapshot, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamSetView, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamGetView, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamCreate, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamDestroy, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdPassThroughRFCommand, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdPowerDownDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XUsbcamReset, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(HidReadMouseChanges, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdReadTextKeystroke, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSendStayAliveRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedSendVPort, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedGetBatteryStatus, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFGetDeviceInfo, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFSetEffect, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFUpdateEffect, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFEffectOperation, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFDeviceControl, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFSetDeviceGain, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFCancelIo, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdFFSetRumble, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdGetLastTextInputTime, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetTextMessengerIndicator, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(MicDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetTextDeviceKeyLocks, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdGetTextDeviceKeyLocks, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdControl, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(RmcDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicRegisterDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdAddDeviceComplete, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdCancelAsyncTransfer, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetDeviceSpeed, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetDeviceTopology, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetEndpointDescriptor, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdIsDeviceAuthenticated, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdOpenDefaultEndpoint, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdOpenEndpoint, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdQueueAsyncTransfer, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdQueueCloseDefaultEndpoint, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdQueueCloseEndpoint, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdRemoveDeviceComplete, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetRequiredDrivers, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdRegisterDriverObject, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdUnregisterDriverObject, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdCallAndBlockOnDpcRoutine, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdResetDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetDeviceDescriptor, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiBeginAuthentication, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiCheckCounterMeasures, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiChooseAuthenCipherSetFromBSSID, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiCompleteAuthentication, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiGetAssociationIE, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiOnMICError, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiPrepareAuthenticationContext, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiRecvEAPOLPacket, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiDeduceNetworkType, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NicUnregisterDevice, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetWifiChannel, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiCalculateRegulatoryDomain, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiSelectAdHocChannel, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(WifiChannelToFrequency, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(PsCamDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(McaDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(DetroitDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdGetDevicePid, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedGetDirectionalData, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(DevAuthGetStatistics, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(NullCableRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdEnableDisableRootHubPort, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(DevAuthShouldAlwaysEnforce, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XVoicedIsActiveProcess, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetDeviceRootPortType, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetRootHubDeviceNode, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetPortDeviceNode, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetNatalHub, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdGetNatalHardwareVersion, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdNatalHubRegisterNotificationCallback, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(TidDeviceRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdTitleDriverResetAllUnrecognizedPorts, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdTitleDriverSetUnrecognizedPort, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdResetEndpoint, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdSetTimer, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdCancelTimer, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(UsbdQueueIsochTransfer, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(TitleDeviceAuthRequest, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdGetFailedConnectionOrBind, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetFailedConnectionOrBindCallback, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XInputdSetMinMaxAuthDelay, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(VgcHandler_SetHandlers, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(VvcHandlerCancelTransfers, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(VvcHandlerRetrieveVoiceExtension, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(VeSetHandlers, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceCreate, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceSubmitPacket, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetBatteryStatus, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetMicArrayStatus, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceSetAudioCaptureRoutine, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetDirectionalData, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetMicArrayAudio, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceRecordUserPrivileges, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceSetMicArrayIdleUsers, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceMuteMicArray, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetMicArrayUnderrunStatus, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetMicArrayAudioEx, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceDisableMicArray, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceIsActiveProcess, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceSetMicArrayBeamAngle, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(XamVoiceGetMicArrayFilenameDesc, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlPackGetCursorPosition, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlPackShouldShowCursor, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlPackGetHandleManager, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlpackNuiCursorSetTrackingId, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlPackSimpleCursorGetRayFromScreenPosition, HLE_ERR_NOT_CONNECTED)
+HLE_GRP(ControlPackSideNavControlGetNuiHandle, HLE_ERR_NOT_CONNECTED)
+HLE_GRP_WSA(NetDll_socket)
+HLE_GRP_WSA(NetDll_closesocket)
+HLE_GRP_WSA(NetDll_shutdown)
+HLE_GRP_WSA(NetDll_ioctlsocket)
+HLE_GRP_WSA(NetDll_setsockopt)
+HLE_GRP_WSA(NetDll_getsockopt)
+HLE_GRP_WSA(NetDll_getsockname)
+HLE_GRP_WSA(NetDll_getpeername)
+HLE_GRP_WSA(NetDll_bind)
+HLE_GRP_WSA(NetDll_connect)
+HLE_GRP_WSA(NetDll_listen)
+HLE_GRP_WSA(NetDll_accept)
+HLE_GRP_WSA(NetDll_select)
+HLE_GRP_WSA(NetDll_WSAGetOverlappedResult)
+HLE_GRP_WSA(NetDll_WSACancelOverlappedIO)
+HLE_GRP_WSA(NetDll_recv)
+HLE_GRP_WSA(NetDll_WSARecv)
+HLE_GRP_WSA(NetDll_recvfrom)
+HLE_GRP_WSA(NetDll_WSARecvFrom)
+HLE_GRP_WSA(NetDll_send)
+HLE_GRP_WSA(NetDll_WSASend)
+HLE_GRP_WSA(NetDll_sendto)
+HLE_GRP_WSA(NetDll_WSASendTo)
+HLE_GRP_WSA(NetDll_WSAEventSelect)
+HLE_GRP_WSA(NetDll_XNetRegisterKey)
+HLE_GRP_WSA(NetDll_XNetUnregisterKey)
+HLE_GRP_WSA(NetDll_XNetXnAddrToInAddr)
+HLE_GRP_WSA(NetDll_XNetServerToInAddr)
+HLE_GRP_WSA(NetDll_XNetTsAddrToInAddr)
+HLE_GRP_WSA(NetDll_XNetInAddrToXnAddr)
+HLE_GRP_WSA(NetDll_XNetInAddrToServer)
+HLE_GRP_WSA(NetDll_XNetUnregisterInAddr)
+HLE_GRP_WSA(NetDll_XNetXnAddrToMachineId)
+HLE_GRP_WSA(NetDll_XNetConnect)
+HLE_GRP_WSA(NetDll_XNetGetConnectStatus)
+HLE_GRP_WSA(NetDll_XNetDnsLookup)
+HLE_GRP_WSA(NetDll_XNetDnsRelease)
+HLE_GRP_WSA(NetDll_XNetQosListen)
+HLE_GRP_WSA(NetDll_XNetQosLookup)
+HLE_GRP_WSA(NetDll_XNetQosServiceLookup)
+HLE_GRP_WSA(NetDll_XNetQosRelease)
+HLE_GRP_WSA(NetDll_XNetQosGetListenStats)
+HLE_GRP_WSA(NetDll_XNetStartupEx)
+HLE_GRP_WSA(NetDll_XNetReplaceKey)
+HLE_GRP_WSA(NetDll_XNetDnsReverseLookup)
+HLE_GRP_WSA(NetDll_XNetDnsReverseRelease)
+HLE_GRP_WSA(NetDll_XnpLoadConfigParams)
+HLE_GRP_WSA(NetDll_XnpSaveConfigParams)
+HLE_GRP_WSA(NetDll_XnpConfigUPnP)
+HLE_GRP_WSA(NetDll_XnpConfig)
+HLE_GRP_WSA(NetDll_XnpGetConfigStatus)
+HLE_GRP_WSA(NetDll_XnpLoadMachineAccount)
+HLE_GRP_WSA(NetDll_XnpSaveMachineAccount)
+HLE_GRP_WSA(NetDll_XnpCapture)
+HLE_GRP_WSA(NetDll_XnpEthernetInterceptSetCallbacks)
+HLE_GRP_WSA(NetDll_XnpEthernetInterceptXmit)
+HLE_GRP_WSA(NetDll_XnpEthernetInterceptRecv)
+HLE_GRP_WSA(NetDll_XnpLogonGetStatus)
+HLE_GRP_WSA(NetDll_XnpLogonGetQFlags)
+HLE_GRP_WSA(NetDll_XnpLogonSetQFlags)
+HLE_GRP_WSA(NetDll_XnpLogonSetQEvent)
+HLE_GRP_WSA(NetDll_XnpLogonClearQEvent)
+HLE_GRP_WSA(NetDll_XnpLogonGetQVals)
+HLE_GRP_WSA(NetDll_XnpLogonSetQVals)
+HLE_GRP_WSA(NetDll_XnpLogonSetPState)
+HLE_GRP_WSA(NetDll_XnpGetVlanXboxName)
+HLE_GRP_WSA(NetDll_XnpSetVlanXboxName)
+HLE_GRP_WSA(NetDll_XnpGetActiveSocketList)
+HLE_GRP_WSA(NetDll_XnpNoteSystemTime)
+HLE_GRP_WSA(NetDll_XnpRegisterKeyForCallerType)
+HLE_GRP_WSA(NetDll_XnpUnregisterKeyForCallerType)
+HLE_GRP_WSA(NetDll_XnpLogonGetChallenge)
+HLE_GRP_WSA(NetDll_XnpLogonClearChallenge)
+HLE_GRP_WSA(NetDll_XnpLogonSetChallengeResponse)
+HLE_GRP_WSA(NetDll_XnpGetSecAssocList)
+HLE_GRP_WSA(NetDll_XnpGetKeyList)
+HLE_GRP_WSA(NetDll_XnpGetQosLookupList)
+HLE_GRP_WSA(NetDll_XnpPersistTitleState)
+HLE_GRP_WSA(NetDll_XnpReplaceKeyForCallerType)
+HLE_GRP_WSA(NetDll_XnpEthernetInterceptSetExtendedReceiveCallback)
+HLE_GRP_WSA(NetDll_XnpQosHistoryLoad)
+HLE_GRP_WSA(NetDll_XnpQosHistorySaveMeasurements)
+HLE_GRP_WSA(NetDll_XnpQosHistoryGetEntries)
+HLE_GRP_WSA(NetDll_XnpQosHistoryGetAggregateMeasurement)
+HLE_GRP_WSA(NetDll_XnpToolSetCallbacks)
+HLE_GRP_WSA(NetDll_XnpToolIpProxyInject)
+HLE_GRP_WSA(NetDll_XnpUpdateConfigParams)
+HLE_GRP_WSA(NetDll_XnpEthernetInterceptXmitAsIp)
+HLE_GRP_WSA(NetDll_XnpConfigUPnPPortAndExternalAddr)
+HLE_GRP_WSA(NetDll_XmlDownloadStart)
+HLE_GRP_WSA(NetDll_XmlDownloadContinue)
+HLE_GRP_WSA(NetDll_XmlDownloadStop)
+HLE_GRP_WSA(NetDll_XmlDownloadGetParseTime)
+HLE_GRP_WSA(NetDll_XmlDownloadGetReceivedDataSize)
+HLE_GRP_WSA(NetDll_XHttpStartup)
+HLE_GRP_WSA(NetDll_XHttpShutdown)
+HLE_GRP_WSA(NetDll_XHttpOpen)
+HLE_GRP_WSA(NetDll_XHttpCloseHandle)
+HLE_GRP_WSA(NetDll_XHttpConnect)
+HLE_GRP_WSA(NetDll_XHttpSetStatusCallback)
+HLE_GRP_WSA(NetDll_XHttpOpenRequest)
+HLE_GRP_WSA(NetDll_XHttpOpenRequestUsingMemory)
+HLE_GRP_WSA(NetDll_XHttpSendRequest)
+HLE_GRP_WSA(NetDll_XHttpReceiveResponse)
+HLE_GRP_WSA(NetDll_XHttpQueryHeaders)
+HLE_GRP_WSA(NetDll_XHttpReadData)
+HLE_GRP_WSA(NetDll_XHttpWriteData)
+HLE_GRP_WSA(NetDll_XHttpQueryOption)
+HLE_GRP_WSA(NetDll_XHttpSetOption)
+HLE_GRP_WSA(NetDll_XHttpDoWork)
+HLE_GRP_WSA(NetDll_XHttpSetCredentials)
+HLE_GRP_WSA(NetDll_XHttpQueryAuthSchemes)
+HLE_GRP_WSA(NetDll_XHttpCrackUrlW)
+HLE_GRP_WSA(NetDll_XHttpCrackUrl)
+HLE_GRP_WSA(NetDll_XHttpCreateUrl)
+HLE_GRP_WSA(NetDll_XHttpCreateUrlW)
+HLE_GRP_WSA(NetDll_XHttpResetPerfCounters)
+HLE_GRP_WSA(NetDll_XHttpGetPerfCounters)
+HLE_GRP_WSA(NetDll_UpnpStartup)
+HLE_GRP_WSA(NetDll_UpnpCleanup)
+HLE_GRP_WSA(NetDll_UpnpSearchCreate)
+HLE_GRP_WSA(NetDll_UpnpSearchGetDevices)
+HLE_GRP_WSA(NetDll_UpnpDescribeCreate)
+HLE_GRP_WSA(NetDll_UpnpDescribeGetResults)
+HLE_GRP_WSA(NetDll_UpnpActionCalculateWorkBufferSize)
+HLE_GRP_WSA(NetDll_UpnpActionCreate)
+HLE_GRP_WSA(NetDll_UpnpActionGetResults)
+HLE_GRP_WSA(NetDll_UpnpEventCreate)
+HLE_GRP_WSA(NetDll_UpnpEventGetCurrentState)
+HLE_GRP_WSA(NetDll_UpnpEventUnsubscribe)
+HLE_GRP_WSA(NetDll_UpnpDoWork)
+HLE_GRP_WSA(NetDll_UpnpCloseHandle)
+HLE_GRP(XamShowSigninUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowSigninUIp, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessagesUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowQuickChatUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowVoiceMailUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPlayerReviewUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPlayersUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowUpdaterUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessageComposeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGameInviteUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFriendRequestUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCreateProfileUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGamesUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowLiveSignupUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFriendsUIp, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowComplaintUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowReputationUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGamerCardUIForXUID, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowForcedNameChangeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowLiveUpsellUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPasscodeVerifyUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowDirtyDiscErrorUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowSignupCreditCardUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPrivateChatInviteUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessageBoxUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowRecentMessageUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowRecentMessageUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessagesUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAchievementDetailsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPersonalizationUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowChangeGamerTileUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowVoiceSettingsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowVideoChatInviteUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCustomMessageComposeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCustomPlayerListUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMarketplaceDownloadItemsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMarketplaceUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessageBox, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMessengerUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowKeyboardUIMessenger, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowLiveUpsellUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowJoinSessionInProgressUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGraduateUserUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGamerCardUIForXUIDp, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGuideUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPartyUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPartyInviteUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCommunitySessionsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowJoinSessionByIdInProgressUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPartyJoinInProgressUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiGuideUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowWhatsOnUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowEditProfileUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowStorePickerUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowTermsOfUseUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowJoinPartyUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowWordRegisterUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAchievementsUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGameVoiceChannelUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAvatarAwardsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAvatarAwardGamesUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowVideoRichPresenceUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiTroubleshooterUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPasscodeVerifyUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiAchievementsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiCommunitySessionsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiDeviceSelectorUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiDirtyDiscErrorUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiFriendsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiGameInviteUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiGamerCardUIForXUID, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiMarketplaceDownloadItemsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiMarketplaceUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiMessageBoxUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiPartyUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiFriendRequestUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiSigninUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiControllerRequiredUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiGamesUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiHardwareRequiredUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiMessagesUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFitnessBodyProfileUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowBrandedKeyboardUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiJoinSessionInProgressUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFitnessWarnAboutPrivacyUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFitnessWarnAboutTimeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowOptionsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNuiVideoRichPresenceUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFitnessClearUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAndWaitForMessageBoxEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCsvTransitionUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowTFAUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowCreateProfileUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowNetworkStorageSyncUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFofUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowAvatarMiniCreatorUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGoldUpgradeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowDirectAcquireUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPaymentOptionsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMultiplayerUpgradeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowOptionalMediaUpdateRequiredUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowOptionalMediaUpdateRequiredUIEx, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowFirstRunWelcomeUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowPamUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowBadDiscErrorUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowQuickLaunchUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowQuickChatUIp, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowSocialPostUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowBeaconsUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMarketplacePurchaseOrderUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMarketplaceGetOrderReceipts, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowGenericOnlineAppUI, HLE_ERR_CANCELLED)
+HLE_GRP(XamShowMarketplacePurchaseOrderUIEx, HLE_ERR_CANCELLED)
 
 
 /* ---- Xenos GPU: PM4 command processor + Vd* HLE ----------------
