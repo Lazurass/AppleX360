@@ -9,7 +9,9 @@ formats incl. DXT1/3/5 block decompression, texture-upload planning
 resolve (clear / copy / MSAA box downsample into a tiled guest
 destination), index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
 packet payloads. Packed mips, cube/3D/stacked arrays, mip-chain
-upload and actual rasterization are NOT done here — unsupported
+upload and actual rasterization are NOT done here (EDRAM render-
+target / blend / depth-stencil register decode + a software
+blend/depth model ARE, mirroring the guest Metal RT) — unsupported
 input raises FetchUnsupported instead of returning wrong pixels.
 Nothing in this module claims a frame was rendered.
 
@@ -651,7 +653,10 @@ class TextureUploadCache:
 # RB_COPY_* describe the destination in guest memory (tiled texture),
 # RB_SURFACE_INFO/RB_COLOR_INFO/RB_DEPTH_INFO the EDRAM source.
 REG_RB_SURFACE_INFO = 0x2000
-REG_RB_COLOR_INFO = 0x2001   # +0..3 per color target
+REG_RB_COLOR_INFO = 0x2001
+# Color targets are NOT contiguous: RB_DEPTH_INFO sits between
+# RT0 and RT1 (Xenia register numbering).
+REG_RB_COLOR_INFO_REGS = (0x2001, 0x2003, 0x2004, 0x2005)
 REG_RB_DEPTH_INFO = 0x2002
 REG_RB_MODE_CONTROL = 0x2208
 REG_RB_COPY_CONTROL = 0x2318
@@ -727,7 +732,7 @@ def decode_resolve(regs):
         surface_info=surface,
         surface_pitch=surface & 0x3FFF,
         msaa=(surface >> 16) & 3,
-        color_info=r(REG_RB_COLOR_INFO + min(src, 3)),
+        color_info=r(REG_RB_COLOR_INFO_REGS[min(src, 3)]),
         depth_info=r(REG_RB_DEPTH_INFO),
         color_clear=r(REG_RB_COLOR_CLEAR),
         depth_clear=r(REG_RB_DEPTH_CLEAR))
@@ -789,6 +794,312 @@ def software_resolve(memory, resolve, src_rgba8=None, src_w=0,
                 .to_bytes(4, "little")
     return w * h
 
+
+
+# ---- EDRAM render target / blend / depth state ---------------------
+# Register indices (Xenia numbering). The draw hook in generated
+# hle.c snapshots these 16 dwords per draw (state_regs, in this
+# order): surface, color0..3 info, depth info, depth control,
+# blend control RT0, color mask, blend factor RGBA (float bits),
+# stencil ref/mask, mode control, color control. Guest shell
+# (GuestRaster.swift / MetalGuestView.swift) decodes the same
+# layout into a cached Metal EDRAM color+depth target, pipeline
+# blend/write-mask state and a depth-stencil state. Only RT0 is
+# rendered by the shell today; RT1-3 info is decoded/carried so a
+# resolve can name its source surface, MRT draws are not faked.
+REG_RB_COLOR_MASK = 0x2104
+REG_RB_BLEND_RED = 0x2105    # ..ALPHA 0x2108, float bits
+REG_RB_STENCILREFMASK = 0x210D
+REG_RB_DEPTHCONTROL = 0x2200
+REG_RB_BLENDCONTROL0 = 0x2201
+REG_RB_COLORCONTROL = 0x2202
+STATE_SNAPSHOT_DWORDS = 16
+EDRAM_MODE_COLOR_DEPTH = 4
+EDRAM_MODE_DEPTH_ONLY = 5
+
+# RB_COLOR_INFO format (bits 16-19) -> host attachment name the
+# guest shell can create, or None (draw skipped + counted there).
+# 1/0xA/0xC are views of the 0/2/3 surface (base format keying).
+COLOR_FORMAT_HOST = {
+    0: "bgra8Unorm", 1: "bgra8Unorm",      # 8_8_8_8 (+gamma; BGRA host, resolve swaps R/B)
+    2: "rgb10a2Unorm", 10: "rgb10a2Unorm",  # 2_10_10_10 (+view)
+    3: "rgba16Float", 12: "rgba16Float",    # 2_10_10_10 float
+    4: "rg16Unorm", 5: "rgba16Unorm",
+    6: "rg16Float", 7: "rgba16Float",
+    14: "r32Float", 15: "rg32Float",
+}
+COMPARE_FUNCS = ("never", "less", "equal", "lessEqual", "greater",
+                 "notEqual", "greaterEqual", "always")
+STENCIL_OPS = ("keep", "zero", "replace", "incrementClamp",
+               "decrementClamp", "invert", "incrementWrap",
+               "decrementWrap")
+# RB_BLENDCONTROL factor codes (5 bits each). 1 is ONE; the rest
+# per Xenia BlendFactor. Unknown codes raise, never default.
+BLEND_FACTORS = {
+    0: "zero", 1: "one", 4: "srcColor", 5: "oneMinusSrcColor",
+    6: "srcAlpha", 7: "oneMinusSrcAlpha", 8: "dstColor",
+    9: "oneMinusDstColor", 10: "dstAlpha",
+    11: "oneMinusDstAlpha", 12: "constantColor",
+    13: "oneMinusConstantColor", 14: "constantAlpha",
+    15: "oneMinusConstantAlpha", 16: "srcAlphaSaturated",
+}
+BLEND_OPS = {0: "add", 1: "subtract", 2: "min", 3: "max",
+             4: "reverseSubtract"}
+
+
+def base_color_format(fmt):
+    """Xenia GetBaseColorFormat: views share the base surface."""
+    return {1: 0, 10: 2, 12: 3}.get(fmt, fmt)
+
+
+@dataclass
+class StencilFace:
+    func: str
+    stencil_fail: str
+    depth_pass: str
+    depth_fail: str
+
+
+@dataclass
+class RenderState:
+    surface_pitch: int       # RB_SURFACE_INFO bits 0-13 (pixels)
+    msaa: int                # bits 16-17: 0 1x, 1 2x, 2 4x
+    color_bases: tuple       # RB_COLOR{,1,2,3}_INFO bits 0-11 (tiles)
+    color_formats: tuple     # bits 16-19
+    depth_base: int          # RB_DEPTH_INFO bits 0-11 (tiles)
+    depth_format: int        # bits 16-19: 0 D24S8, 1 D24FS8
+    edram_mode: int          # RB_MODECONTROL bits 0-2
+    # Blend (RT0)
+    blend_src: str
+    blend_op: str
+    blend_dst: str
+    blend_src_alpha: str
+    blend_op_alpha: str
+    blend_dst_alpha: str
+    write_mask: int          # RB_COLOR_MASK bits 0-3 (R,G,B,A)
+    blend_factor: tuple      # RB_BLEND_RED..ALPHA floats
+    # Depth / stencil
+    stencil_enable: bool
+    depth_enable: bool
+    depth_write: bool
+    depth_func: str
+    stencil_front: StencilFace
+    stencil_back: StencilFace
+    stencil_ref: int
+    stencil_read_mask: int
+    stencil_write_mask: int
+    alpha_test_enable: bool  # RB_COLORCONTROL bit 3 (not applied)
+    alpha_func: str
+
+    @property
+    def samples(self):
+        return (1, 2, 4, 4)[self.msaa]
+
+    @property
+    def depth_only(self):
+        return self.edram_mode == EDRAM_MODE_DEPTH_ONLY
+
+    @property
+    def blend_enable(self):
+        return not (self.blend_src == "one"
+                    and self.blend_dst == "zero"
+                    and self.blend_op == "add"
+                    and self.blend_src_alpha == "one"
+                    and self.blend_dst_alpha == "zero"
+                    and self.blend_op_alpha == "add")
+
+    def color_key(self, rt=0):
+        """Host EDRAM surface identity: (base tiles, base format,
+        pitch, msaa). Height is not in these registers (scissor /
+        viewport own it) — the shell keys height separately."""
+        return (self.color_bases[rt],
+                base_color_format(self.color_formats[rt]),
+                self.surface_pitch, self.msaa)
+
+    def depth_key(self):
+        return (self.depth_base, self.surface_pitch, self.msaa)
+
+
+def _stencil_face(word):
+    return StencilFace(
+        func=COMPARE_FUNCS[word & 7],
+        stencil_fail=STENCIL_OPS[(word >> 3) & 7],
+        depth_pass=STENCIL_OPS[(word >> 6) & 7],
+        depth_fail=STENCIL_OPS[(word >> 9) & 7])
+
+
+def _blend_factor(code):
+    if code not in BLEND_FACTORS:
+        raise FetchUnsupported(f"blend factor code {code}")
+    return BLEND_FACTORS[code]
+
+
+def _blend_op(code):
+    if code not in BLEND_OPS:
+        raise FetchUnsupported(f"blend op code {code}")
+    return BLEND_OPS[code]
+
+
+def decode_render_state(state_regs):
+    """Decode the 16-dword draw state snapshot (order above).
+    Unknown blend factor/op codes raise FetchUnsupported so the
+    caller counts the draw skipped instead of blending wrong."""
+    if len(state_regs) != STATE_SNAPSHOT_DWORDS:
+        raise FetchUnsupported(
+            f"state snapshot {len(state_regs)} dwords, "
+            f"want {STATE_SNAPSHOT_DWORDS}")
+    r = [v & 0xFFFFFFFF for v in state_regs]
+    surface, color = r[0], r[1:5]
+    depth_info, depth_ctl, blend_ctl = r[5], r[6], r[7]
+    front = _stencil_face(depth_ctl >> 8)
+    back = (_stencil_face(depth_ctl >> 20)
+            if depth_ctl & 0x80 else front)
+    return RenderState(
+        surface_pitch=surface & 0x3FFF,
+        msaa=(surface >> 16) & 3,
+        color_bases=tuple(c & 0xFFF for c in color),
+        color_formats=tuple((c >> 16) & 0xF for c in color),
+        depth_base=depth_info & 0xFFF,
+        depth_format=(depth_info >> 16) & 0xF,
+        edram_mode=r[14] & 7,
+        blend_src=_blend_factor(blend_ctl & 0x1F),
+        blend_op=_blend_op((blend_ctl >> 5) & 7),
+        blend_dst=_blend_factor((blend_ctl >> 8) & 0x1F),
+        blend_src_alpha=_blend_factor((blend_ctl >> 16) & 0x1F),
+        blend_op_alpha=_blend_op((blend_ctl >> 21) & 7),
+        blend_dst_alpha=_blend_factor((blend_ctl >> 24) & 0x1F),
+        write_mask=r[8] & 0xF,
+        blend_factor=tuple(
+            struct.unpack("<f", struct.pack("<I", v))[0]
+            for v in r[9:13]),
+        stencil_enable=bool(depth_ctl & 1),
+        depth_enable=bool(depth_ctl & 2),
+        depth_write=bool(depth_ctl & 2) and bool(depth_ctl & 4),
+        depth_func=COMPARE_FUNCS[(depth_ctl >> 4) & 7],
+        stencil_front=front,
+        stencil_back=back,
+        stencil_ref=r[13] & 0xFF,
+        stencil_read_mask=(r[13] >> 8) & 0xFF,
+        stencil_write_mask=(r[13] >> 16) & 0xFF,
+        alpha_test_enable=bool(r[15] & 8),
+        alpha_func=COMPARE_FUNCS[r[15] & 7])
+
+
+def state_snapshot_from_regs(regs):
+    """Build the 16-dword snapshot from a register file mapping /
+    sequence (same order hle.c emits)."""
+    idx = [REG_RB_SURFACE_INFO, *REG_RB_COLOR_INFO_REGS,
+           REG_RB_DEPTH_INFO, REG_RB_DEPTHCONTROL,
+           REG_RB_BLENDCONTROL0, REG_RB_COLOR_MASK,
+           REG_RB_BLEND_RED, REG_RB_BLEND_RED + 1,
+           REG_RB_BLEND_RED + 2, REG_RB_BLEND_RED + 3,
+           REG_RB_STENCILREFMASK, REG_RB_MODE_CONTROL,
+           REG_RB_COLORCONTROL]
+    return [regs[i] & 0xFFFFFFFF for i in idx]
+
+
+def compare_pass(func, ref, value):
+    """Xenos compare: does ref <func> value pass?"""
+    return {
+        "never": False, "less": ref < value,
+        "equal": ref == value, "lessEqual": ref <= value,
+        "greater": ref > value, "notEqual": ref != value,
+        "greaterEqual": ref >= value, "always": True,
+    }[func]
+
+
+def _factor_value(name, src, dst, factor, alpha_channel):
+    if name == "zero":
+        return (0.0,) * 4
+    if name == "one":
+        return (1.0,) * 4
+    if name == "srcColor":
+        return src
+    if name == "oneMinusSrcColor":
+        return tuple(1.0 - c for c in src)
+    if name == "srcAlpha":
+        return (src[3],) * 4
+    if name == "oneMinusSrcAlpha":
+        return (1.0 - src[3],) * 4
+    if name == "dstColor":
+        return dst
+    if name == "oneMinusDstColor":
+        return tuple(1.0 - c for c in dst)
+    if name == "dstAlpha":
+        return (dst[3],) * 4
+    if name == "oneMinusDstAlpha":
+        return (1.0 - dst[3],) * 4
+    if name == "constantColor":
+        return factor
+    if name == "oneMinusConstantColor":
+        return tuple(1.0 - c for c in factor)
+    if name == "constantAlpha":
+        return (factor[3],) * 4
+    if name == "oneMinusConstantAlpha":
+        return (1.0 - factor[3],) * 4
+    if name == "srcAlphaSaturated":
+        if alpha_channel:
+            return (1.0,) * 4
+        f = min(src[3], 1.0 - dst[3])
+        return (f, f, f, 1.0)
+    raise FetchUnsupported(f"blend factor {name}")
+
+
+def blend_pixel(state, src, dst):
+    """Software model of one RT0 blend (float RGBA in/out, no
+    format clamp — the host attachment clamps). Write mask and
+    depth-only mode are applied; min/max ignore factors on real
+    hardware paths in some drivers, here factors apply first
+    (documented model, matches D3D/Metal equation shape)."""
+    if state.depth_only:
+        return tuple(dst)
+    sf = _factor_value(state.blend_src, src, dst,
+                       state.blend_factor, False)
+    df = _factor_value(state.blend_dst, src, dst,
+                       state.blend_factor, False)
+    saf = _factor_value(state.blend_src_alpha, src, dst,
+                        state.blend_factor, True)
+    daf = _factor_value(state.blend_dst_alpha, src, dst,
+                        state.blend_factor, True)
+
+    def combine(op, s, d):
+        if op == "add":
+            return s + d
+        if op == "subtract":
+            return s - d
+        if op == "reverseSubtract":
+            return d - s
+        if op == "min":
+            return min(s, d)
+        return max(s, d)
+
+    out = []
+    for c in range(4):
+        if not (state.write_mask >> c) & 1:
+            out.append(dst[c])
+        elif c < 3:
+            out.append(combine(state.blend_op,
+                               src[c] * sf[c], dst[c] * df[c]))
+        else:
+            out.append(combine(state.blend_op_alpha,
+                               src[c] * saf[c], dst[c] * daf[c]))
+    return tuple(out)
+
+
+def depth_clear_value(depth_clear, depth_format):
+    """RB_DEPTH_CLEAR -> (depth [0,1], stencil). D24FS8 (format
+    1) stores a 20e4 float in bits 8-31; D24S8 a 24-bit unorm."""
+    raw = (depth_clear >> 8) & 0xFFFFFF
+    stencil = depth_clear & 0xFF
+    if depth_format == 1:
+        # 20e4: 4-bit exponent (bias 15), 20-bit mantissa with
+        # implicit leading 1 for nonzero exponent.
+        exp = raw >> 20
+        mant = raw & 0xFFFFF
+        if exp == 0:
+            return mant / float(1 << 20) * (2.0 ** -14), stencil
+        return (1.0 + mant / float(1 << 20)) * (2.0 ** (exp - 15)), stencil
+    return raw / float(0xFFFFFF), stencil
 
 # ---- uniform upload ---------------------------------------------------
 # Xenos constant register windows (dword indices): VS ALU c0-c255 at

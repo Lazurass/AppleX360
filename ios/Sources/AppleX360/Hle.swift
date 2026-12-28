@@ -10970,10 +10970,15 @@ HLE_GRP(XamShowMarketplacePurchaseOrderUIEx, HLE_ERR_CANCELLED)
  * register windows, DRAW_INDX family parsing (prim/index count/
  * base/size/endian, index bounds scan) with a weak draw hook for
  * the Metal guest shell, and vertex/texture fetch-constant decode
- * exports, and EDRAM resolve detection (draw with RB_MODECONTROL
+ * exports, EDRAM resolve detection (draw with RB_MODECONTROL
  * edram_mode==6 is a resolve: RB_COPY_* decoded, weak resolve hook,
- * never queued as a draw). Tiled untile/texture upload/resolve
- * execution live in the guest shell (GuestTexture.swift) + tested
+ * never queued as a draw), and a 16-dword render-state snapshot
+ * per draw (surface/color0-3/depth info, depth+blend control,
+ * color mask, blend factor, stencil ref/mask, mode/color control)
+ * so the guest shell can bind a real EDRAM color+depth target
+ * with blend/write-mask/depth-stencil state. Tiled untile/texture
+ * upload/resolve execution live in the guest shell
+ * (GuestTexture.swift) + tested
  * Python mirror (x360/fetch.py); draws are parsed and handed to
  * the hook with a fetch-constant snapshot, never faked rendered by
  * this core; the guest shell encodes only with compiled pipelines
@@ -11000,7 +11005,9 @@ static struct {
     uint64_t shaders, vs_shaders, ps_shaders;
     uint64_t draws_indexed, draws_auto, draws_inline, draw_bad;
     uint64_t indices_total, const_writes, fetch_writes;
-    uint64_t uniform_snapshots;
+    uint64_t uniform_snapshots, state_snapshots;
+    uint64_t draws_blend, draws_depth_test, draws_stencil;
+    uint64_t draws_depth_only;
     uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t last_prim, last_index_count, last_index_base;
     uint32_t last_resolve_dest, last_resolve_w, last_resolve_h;
@@ -11015,8 +11022,11 @@ typedef struct {
     uint64_t shaders, vs_shaders, ps_shaders;
     uint64_t draws_indexed, draws_auto, draws_inline, draw_bad;
     uint64_t indices_total, const_writes, fetch_writes;
+    uint64_t state_snapshots, draws_blend, draws_depth_test;
+    uint64_t draws_stencil, draws_depth_only;
     uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t width, height, ring_dwords, ring_rptr;
+    uint32_t last_surface_pitch, last_msaa, last_edram_mode;
     uint32_t last_prim, last_index_count, last_index_base;
     uint32_t vs_hash, ps_hash;
     int engines_on;
@@ -11035,6 +11045,14 @@ void applex360_gpu_stats(AppleX360GpuStats *out) {
     out->indices_total = gpu.indices_total;
     out->const_writes = gpu.const_writes;
     out->fetch_writes = gpu.fetch_writes;
+    out->state_snapshots = gpu.state_snapshots;
+    out->draws_blend = gpu.draws_blend;
+    out->draws_depth_test = gpu.draws_depth_test;
+    out->draws_stencil = gpu.draws_stencil;
+    out->draws_depth_only = gpu.draws_depth_only;
+    out->last_surface_pitch = gpu_regs[0x2000] & 0x3FFF;
+    out->last_msaa = (gpu_regs[0x2000] >> 16) & 3;
+    out->last_edram_mode = gpu_regs[0x2208] & 7;
     out->resolves = gpu.resolves;
     out->resolve_clears = gpu.resolve_clears;
     out->resolve_bad = gpu.resolve_bad;
@@ -11113,16 +11131,28 @@ int applex360_gpu_texture_fetch(int slot, AppleX360TextureFetch *out) {
  * the call: [0..1023] VS ALU c0-c255 (window 0x4000),
  * [1024..2047] PS ALU c0-c255 (0x4400), [2048..2055] bool
  * constants (0x4900), [2056..2087] loop constants (0x4908).
- * The shell copies it and uploads per-stage XenosUniforms. */
+ * The shell copies it and uploads per-stage XenosUniforms.
+ * state_regs: render-state snapshot, 16 dwords valid only during
+ * the call: [0] RB_SURFACE_INFO 0x2000, [1..4] RB_COLOR{,1,2,3}
+ * _INFO 0x2001/0x2003/0x2004/0x2005 (non-contiguous: depth info
+ * sits between RT0 and RT1), [5] RB_DEPTH_INFO 0x2002,
+ * [6] RB_DEPTHCONTROL 0x2200, [7] RB_BLENDCONTROL0 0x2201,
+ * [8] RB_COLOR_MASK 0x2104, [9..12] RB_BLEND_RED..ALPHA
+ * 0x2105..0x2108 (float bits), [13] RB_STENCILREFMASK 0x210D,
+ * [14] RB_MODECONTROL 0x2208, [15] RB_COLORCONTROL 0x2202.
+ * The shell copies it and binds a cached EDRAM color+depth
+ * target with pipeline blend/mask + depth-stencil state
+ * (x360/fetch.py decode_render_state is the tested mirror). */
 __attribute__((weak)) void applex360_gpu_draw(
         uint8_t *base, uint32_t prim, uint32_t index_count,
         uint32_t src_sel, uint32_t index_base, uint32_t index_size,
         uint32_t index_32bit, uint32_t endian,
         uint32_t vs_hash, uint32_t ps_hash,
-        const uint32_t *fetch_regs, const uint32_t *const_regs) {
+        const uint32_t *fetch_regs, const uint32_t *const_regs,
+        const uint32_t *state_regs) {
     (void)base; (void)index_size; (void)index_32bit; (void)endian;
     (void)vs_hash; (void)ps_hash; (void)fetch_regs;
-    (void)const_regs;
+    (void)const_regs; (void)state_regs;
     fprintf(stderr, "[applex360] gpu draw prim=%u count=%u src=%u "
             "ib=0x%08x (no Metal raster hook linked)\n",
             prim, index_count, src_sel, index_base);
@@ -11301,9 +11331,12 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
                     dest, w, h, (gpu_regs[0x231B] >> 7) & 0x3Fu, src,
                     (gpu_regs[0x2000] >> 16) & 3u,
                     ((control >> 20) & 3u) == 3u);
+        static const uint32_t color_info_regs[4] =
+            { 0x2001, 0x2003, 0x2004, 0x2005 };
         applex360_gpu_resolve(base, control, dest, pitch,
                               gpu_regs[0x231B], gpu_regs[0x2000],
-                              gpu_regs[0x2001 + (src < 3 ? src : 3)],
+                              gpu_regs[color_info_regs[src < 3
+                                                       ? src : 3]],
                               gpu_regs[0x2002], gpu_regs[0x231E],
                               gpu_regs[0x231D]);
         return;
@@ -11378,10 +11411,40 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
     memcpy(&const_snapshot[2048], &gpu_regs[0x4900], 8 * 4);
     memcpy(&const_snapshot[2056], &gpu_regs[0x4908], 32 * 4);
     gpu.uniform_snapshots++;
+    /* Render-state snapshot (see hook comment for layout). */
+    static uint32_t state_snapshot[16];
+    state_snapshot[0] = gpu_regs[0x2000];
+    state_snapshot[1] = gpu_regs[0x2001];
+    state_snapshot[2] = gpu_regs[0x2003];
+    state_snapshot[3] = gpu_regs[0x2004];
+    state_snapshot[4] = gpu_regs[0x2005];
+    state_snapshot[5] = gpu_regs[0x2002];
+    state_snapshot[6] = gpu_regs[0x2200];
+    state_snapshot[7] = gpu_regs[0x2201];
+    state_snapshot[8] = gpu_regs[0x2104];
+    state_snapshot[9] = gpu_regs[0x2105];
+    state_snapshot[10] = gpu_regs[0x2106];
+    state_snapshot[11] = gpu_regs[0x2107];
+    state_snapshot[12] = gpu_regs[0x2108];
+    state_snapshot[13] = gpu_regs[0x210D];
+    state_snapshot[14] = gpu_regs[0x2208];
+    state_snapshot[15] = gpu_regs[0x2202];
+    gpu.state_snapshots++;
+    /* Blend on = not plain overwrite (ONE/ZERO/ADD both eqs). */
+    uint32_t bc = state_snapshot[7];
+    if (!((bc & 0x1F) == 1 && ((bc >> 5) & 7) == 0
+          && ((bc >> 8) & 0x1F) == 0
+          && ((bc >> 16) & 0x1F) == 1 && ((bc >> 21) & 7) == 0
+          && ((bc >> 24) & 0x1F) == 0))
+        gpu.draws_blend++;
+    if (state_snapshot[6] & 2) gpu.draws_depth_test++;
+    if (state_snapshot[6] & 1) gpu.draws_stencil++;
+    if ((state_snapshot[14] & 7) == 5) gpu.draws_depth_only++;
     applex360_gpu_draw(base, prim, index_count, src_sel, index_base,
                        index_size, index_32bit, endian,
                        gpu.shader_hash[0], gpu.shader_hash[1],
-                       &gpu_regs[0x4800], const_snapshot);
+                       &gpu_regs[0x4800], const_snapshot,
+                       state_snapshot);
     return;
 bad:
     gpu.draw_bad++;

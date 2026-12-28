@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Guest shell: Metal raster/fetch view (frontbuffer blit +
-/// queued draws/resolves; no EDRAM RT yet) +
+/// Guest shell: Metal EDRAM view (cached color+depth target,
+/// blend/depth state, ordered draws/resolves, frontbuffer) +
 /// Xbox 360 touch overlay + graphics settings sheet. Never
 /// pretends a game is running.
 struct GuestView: View {
@@ -241,7 +241,7 @@ struct GuestView: View {
                 Section("About") {
                     Text("Per-game settings for title \(titleID). "
                          + "Graphics options apply to the Metal "
-                         + "raster/fetch layer (texture upload + resolve exec; no EDRAM RT yet).")
+                         + "EDRAM layer (render target + blend/depth state + resolve; RT0 only).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

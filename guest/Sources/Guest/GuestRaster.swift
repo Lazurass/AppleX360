@@ -8,15 +8,15 @@ import Foundation
 /// defaults.
 ///
 /// Honest scope: shaders are translated to MSL and cached by hash,
-/// draws are queued (with fetch-constant + uniform snapshots for
-/// texture/uniform upload) for MetalGuestView to encode only when
-/// both pipelines
-/// compile, resolves are queued for execution into tiled guest
-/// destinations, present stores the frontbuffer descriptor (tiled
-/// frontbuffers are untiled; linear assumed BGRA8). Draw/resolve
-/// queues are separate, so intra-frame ordering between them is
-/// approximated (resolves first) — documented, skips counted,
-/// never faked as rendered.
+/// draws and resolves share ONE ordered queue (intra-frame order
+/// preserved: a resolve copies the EDRAM target the preceding
+/// draws rendered, then optionally clears it) for MetalGuestView
+/// to encode/execute; draws carry fetch-constant + uniform +
+/// 16-dword render-state snapshots (surface/color/depth info,
+/// blend/depth/stencil control — layout mirrors hle.c and
+/// x360/fetch.py decode_render_state). Present stores the
+/// frontbuffer descriptor (tiled frontbuffers are untiled; linear
+/// assumed BGRA8). Skips are counted, never faked as rendered.
 final class GuestRasterState {
     static let shared = GuestRasterState()
 
@@ -34,6 +34,87 @@ final class GuestRasterState {
         // 2088 dwords: [0..<1024] VS ALU, [1024..<2048] PS ALU,
         // [2048..<2056] bools, [2056..<2088] loops.
         var constRegs: [UInt32]
+        var stateRegs: [UInt32]  // 16 dwords, see RenderState
+        var state: RenderState? {
+            RenderState.decode(stateRegs)
+        }
+    }
+
+    /// Decoded RB_* render state for one draw (RT0 rendered;
+    /// RT1-3 carried for resolve source identity, MRT not faked).
+    struct RenderState {
+        var surfacePitch: Int
+        var msaa: Int
+        var colorBases: [Int]
+        var colorFormats: [Int]
+        var depthBase: Int
+        var depthFormat: Int
+        var edramMode: Int
+        var blendControl: UInt32
+        var writeMask: UInt32
+        var blendFactor: [Float]
+        var depthControl: UInt32
+        var stencilRef: UInt32
+        var stencilReadMask: UInt32
+        var stencilWriteMask: UInt32
+        var alphaTestEnable: Bool
+
+        var samples: Int { [1, 2, 4, 4][msaa] }
+        var depthOnly: Bool { edramMode == 5 }
+        var depthEnable: Bool { depthControl & 2 != 0 }
+        var depthWrite: Bool {
+            depthEnable && depthControl & 4 != 0
+        }
+        var stencilEnable: Bool { depthControl & 1 != 0 }
+        var blendEnable: Bool {
+            let c = blendControl
+            return !(c & 0x1F == 1 && (c >> 5) & 7 == 0
+                     && (c >> 8) & 0x1F == 0
+                     && (c >> 16) & 0x1F == 1
+                     && (c >> 21) & 7 == 0
+                     && (c >> 24) & 0x1F == 0)
+        }
+        /// Base format: gamma/view formats share the base surface.
+        static func baseFormat(_ fmt: Int) -> Int {
+            [1: 0, 10: 2, 12: 3][fmt] ?? fmt
+        }
+        func colorKey(rt: Int = 0, height: Int) -> String {
+            "\(colorBases[rt])/"
+                + "\(Self.baseFormat(colorFormats[rt]))/"
+                + "\(surfacePitch)x\(height)/\(samples)"
+        }
+        func depthKey(height: Int) -> String {
+            "\(depthBase)/\(surfacePitch)x\(height)/\(samples)"
+        }
+
+        static func decode(_ r: [UInt32]) -> RenderState? {
+            guard r.count == 16 else { return nil }
+            return RenderState(
+                surfacePitch: Int(r[0] & 0x3FFF),
+                msaa: Int((r[0] >> 16) & 3),
+                colorBases: (1...4).map { Int(r[$0] & 0xFFF) },
+                colorFormats: (1...4).map {
+                    Int((r[$0] >> 16) & 0xF)
+                },
+                depthBase: Int(r[5] & 0xFFF),
+                depthFormat: Int((r[5] >> 16) & 0xF),
+                edramMode: Int(r[14] & 7),
+                blendControl: r[7],
+                writeMask: r[8] & 0xF,
+                blendFactor: (9...12).map {
+                    Float(bitPattern: r[$0])
+                },
+                depthControl: r[6],
+                stencilRef: r[13] & 0xFF,
+                stencilReadMask: (r[13] >> 8) & 0xFF,
+                stencilWriteMask: (r[13] >> 16) & 0xFF,
+                alphaTestEnable: r[15] & 8 != 0)
+        }
+    }
+
+    enum QueueItem {
+        case draw(Draw)
+        case resolve(Resolve)
     }
 
     struct Resolve {
@@ -51,7 +132,33 @@ final class GuestRasterState {
         var destFormat: UInt32 { (destInfo >> 7) & 0x3F }
         var copies: Bool { ((copyControl >> 20) & 3) != 3 }
         var clearsColor: Bool { (copyControl >> 8) & 1 != 0 }
+        var clearsDepth: Bool { (copyControl >> 9) & 1 != 0 }
         var fromDepth: Bool { (copyControl & 7) == 4 }
+        var srcSelect: Int { Int(copyControl & 7) }
+        var surfacePitch: Int { Int(surfaceInfo & 0x3FFF) }
+        var msaa: Int { Int((surfaceInfo >> 16) & 3) }
+        var samples: Int { [1, 2, 4, 4][msaa] }
+        var colorBase: Int { Int(colorInfo & 0xFFF) }
+        var colorFormat: Int { Int((colorInfo >> 16) & 0xF) }
+        var depthBase: Int { Int(depthInfo & 0xFFF) }
+        var depthFormat: Int { Int((depthInfo >> 16) & 0xF) }
+        /// RB_DEPTH_CLEAR: bits 8-31 depth, 0-7 stencil. D24FS8
+        /// (format 1) is a 20e4 float (bias 15), else 24-bit
+        /// unorm. Mirrors fetch.py depth_clear_value.
+        var depthClearValue: (depth: Double, stencil: UInt32) {
+            let raw = (depthClear >> 8) & 0xFFFFFF
+            let stencil = depthClear & 0xFF
+            if depthFormat == 1 {
+                let exp = Int(raw >> 20)
+                let mant = Double(raw & 0xFFFFF) / Double(1 << 20)
+                if exp == 0 {
+                    return (mant * pow(2.0, -14), stencil)
+                }
+                return ((1 + mant) * pow(2.0, Double(exp - 15)),
+                        stencil)
+            }
+            return (Double(raw) / Double(0xFFFFFF), stencil)
+        }
     }
 
     struct Shader {
@@ -63,13 +170,12 @@ final class GuestRasterState {
     private let lock = NSLock()
     private(set) var guestBase: UnsafeMutablePointer<UInt8>?
     private(set) var shaders: [UInt32: Shader] = [:]
-    private(set) var draws: [Draw] = []
+    private(set) var queue: [QueueItem] = []
     private(set) var presentFB: UInt32 = 0
     private(set) var presentWidth: UInt32 = 0
     private(set) var presentHeight: UInt32 = 0
     private(set) var presentCount: UInt64 = 0
     private(set) var presentTiled = false
-    private(set) var resolves: [Resolve] = []
     var encodedDraws = 0
     var skippedDraws = 0
     var presentedFrames = 0
@@ -79,6 +185,11 @@ final class GuestRasterState {
     var textureUnsupported = 0
     var resolvesExecuted = 0
     var resolvesSkipped = 0
+    var rtClears = 0
+    var depthClears = 0
+    var blendDraws = 0
+    var depthDraws = 0
+    var unsupportedState = 0
 
     func setBase(_ base: UnsafeMutablePointer<UInt8>) {
         lock.lock(); guestBase = base; lock.unlock()
@@ -96,14 +207,15 @@ final class GuestRasterState {
     func queueDraw(_ draw: Draw) {
         lock.lock()
         // Cap the queue: a runaway guest must not OOM the shell.
-        if draws.count < 4096 { draws.append(draw) }
+        if queue.count < 8192 { queue.append(.draw(draw)) }
         lock.unlock()
     }
 
-    func drainDraws() -> [Draw] {
+    /// Drain draws+resolves in guest issue order.
+    func drainQueue() -> [QueueItem] {
         lock.lock(); defer { lock.unlock() }
-        let out = draws
-        draws = []
+        let out = queue
+        queue = []
         return out
     }
 
@@ -126,15 +238,8 @@ final class GuestRasterState {
 
     func queueResolve(_ resolve: Resolve) {
         lock.lock()
-        if resolves.count < 1024 { resolves.append(resolve) }
+        if queue.count < 8192 { queue.append(.resolve(resolve)) }
         lock.unlock()
-    }
-
-    func drainResolves() -> [Resolve] {
-        lock.lock(); defer { lock.unlock() }
-        let out = resolves
-        resolves = []
-        return out
     }
 
     var status: String {
@@ -144,7 +249,10 @@ final class GuestRasterState {
             + "uniforms \(uniformUploads) "
             + "tex up \(textureUploads) hit \(textureCacheHits) "
             + "unsup \(textureUnsupported) resolve "
-            + "\(resolvesExecuted)/\(resolvesSkipped)"
+            + "\(resolvesExecuted)/\(resolvesSkipped) "
+            + "rtClear \(rtClears) depthClear \(depthClears) "
+            + "blend \(blendDraws) depth \(depthDraws) "
+            + "badState \(unsupportedState)"
     }
 }
 
@@ -182,19 +290,22 @@ func applex360GpuDraw(_ base: UnsafeMutablePointer<UInt8>,
                       _ endian: UInt32, _ vsHash: UInt32,
                       _ psHash: UInt32,
                       _ fetchRegs: UnsafePointer<UInt32>,
-                      _ constRegs: UnsafePointer<UInt32>) {
+                      _ constRegs: UnsafePointer<UInt32>,
+                      _ stateRegs: UnsafePointer<UInt32>) {
     let state = GuestRasterState.shared
     state.setBase(base)
-    // Copy the fetch-constant + uniform snapshots now; the
-    // pointers are only valid during this call.
+    // Copy the fetch-constant + uniform + render-state snapshots
+    // now; the pointers are only valid during this call.
     let regs = (0..<192).map { fetchRegs[$0] }
     let consts = (0..<2088).map { constRegs[$0] }
+    let stateSnapshot = (0..<16).map { stateRegs[$0] }
     state.queueDraw(.init(prim: prim, indexCount: indexCount,
                           srcSel: srcSel, indexBase: indexBase,
                           indexSize: indexSize,
                           index32Bit: index32Bit != 0, endian: endian,
                           vsHash: vsHash, psHash: psHash,
-                          fetchRegs: regs, constRegs: consts))
+                          fetchRegs: regs, constRegs: consts,
+                          stateRegs: stateSnapshot))
 }
 
 @_cdecl("applex360_gpu_present")

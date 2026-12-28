@@ -1,25 +1,35 @@
 import MetalKit
 import SwiftUI
 
-/// Metal guest view: clear + frontbuffer blit + queued draw encode
-/// + texture upload + EDRAM resolve execution.
+/// Metal guest view: EDRAM render target + blend/depth state +
+/// frontbuffer present + texture/uniform upload + resolve.
 ///
-/// Honest scope: present untiles a tiled frontbuffer (resolve
-/// destination, 8_8_8_8 red-low -> BGRA) or uploads linear BGRA8
-/// as-is (documented assumption). Queued draws encode only when
-/// the VS+PS MSL pipelines compile and a guest-memory MTLBuffer
-/// can be wrapped; otherwise counted skipped. Textures upload
-/// from the draw's fetch-constant snapshot via GuestTexture
-/// (untile + DXT decode, content-hash cache); unsupported slots
-/// bind a 1x1 placeholder and are counted. Resolves execute
-/// before draws each frame (separate queues, ordering approx):
-/// clear-only fills the tiled guest dest, copy reads back the
-/// current frontbuffer texture into the tiled dest; depth-source
-/// / non-8_8_8_8 dest / no frontbuffer yet = counted skipped.
-/// No EDRAM render target exists yet, so copy source is the
-/// presented frontbuffer, not true EDRAM — no fake frames.
-/// Settings: resolution scale (drawable size), FPS cap; MSAA
-/// recorded (needs multisample target).
+/// Honest scope: queued draws render into a cached host EDRAM
+/// color target keyed by (RB_COLOR_INFO base tiles, base format,
+/// RB_SURFACE_INFO pitch, MSAA) with a cached depth-stencil
+/// target keyed by (RB_DEPTH_INFO base, pitch, MSAA) — RT0 only,
+/// MRT1-3 are decoded/carried but not rendered (not faked).
+/// Pipeline state carries RB_BLENDCONTROL0 blend equations +
+/// RB_COLOR_MASK write mask (depth-only mode forces mask 0);
+/// depth-stencil state carries RB_DEPTHCONTROL test/write/func
+/// + stencil faces and RB_STENCILREFMASK ref/masks. Unknown
+/// blend factor/op or color format = draw skipped + counted.
+/// Draws and resolves execute in guest issue order (one queue):
+/// a resolve copies the matching EDRAM target's resolved texture
+/// into the tiled guest dest (8_8_8_8 dest only, source must be
+/// an 8_8_8_8-family target; other formats counted skipped),
+/// then clears color/depth in the target when the copy-control
+/// clear bits say so; clear-only resolves fill the dest and
+/// clear the target. Depth-source resolves are counted skipped.
+/// RT height is not in the RB registers (scissor/viewport own
+/// it, not captured yet): present height, else 720 — a resolve
+/// dest taller than the target is counted skipped, never padded
+/// with invented pixels. EDRAM tile aliasing across pitch/MSAA
+/// views of the same tiles is not modelled (keys include pitch
+/// + samples). Viewport/scissor/cull/alpha-test are not applied
+/// yet. Present untiles a tiled frontbuffer or uploads linear
+/// BGRA8 (documented assumption); with no frontbuffer yet the
+/// last EDRAM target is blitted so real draws are visible.
 struct MetalGuestView: UIViewRepresentable {
     let settings: GameSettings
 
@@ -57,14 +67,31 @@ struct MetalGuestView: UIViewRepresentable {
         private var frontbuffer: MTLTexture?
         private var frontbufferSize = (0, 0)
         private var lastPresentCount: UInt64 = 0
-        private var pipelines: [UInt64: MTLRenderPipelineState] = [:]
-        private var failedPipelines: Set<UInt64> = []
+        private var pipelines: [String: MTLRenderPipelineState] = [:]
+        private var failedPipelines: Set<String> = []
+        private var depthStates: [UInt64: MTLDepthStencilState] = [:]
         private var guestBuffer: MTLBuffer?
         private var guestBufferTried = false
         private var placeholder: MTLTexture?
         private var sampler: MTLSamplerState?
         private var textureCache: [String: MTLTexture] = [:]
         private(set) var framesPresented = 0
+
+        /// Host EDRAM color surface. `color` may be multisample;
+        /// `resolved` is the single-sample texture resolves and
+        /// present read (same texture when samples == 1).
+        private struct ColorTarget {
+            var color: MTLTexture
+            var resolved: MTLTexture
+            var width: Int
+            var height: Int
+            var samples: Int
+            var format: MTLPixelFormat
+            var guestFormat: Int
+        }
+        private var colorTargets: [String: ColorTarget] = [:]
+        private var depthTargets: [String: MTLTexture] = [:]
+        private var lastColorKey: String?
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
@@ -80,19 +107,135 @@ struct MetalGuestView: UIViewRepresentable {
             }
         }
 
-        private func pipeline(device: MTLDevice, vsHash: UInt32,
-                              psHash: UInt32)
-            -> MTLRenderPipelineState? {
-            let key = UInt64(vsHash) << 32 | UInt64(psHash)
+        // MARK: blend / depth state decode (mirrors fetch.py)
+
+        private func blendFactor(_ code: UInt32,
+                                 alpha: Bool) -> MTLBlendFactor? {
+            switch code {
+            case 0: return .zero
+            case 1: return .one
+            case 4: return alpha ? .sourceAlpha : .sourceColor
+            case 5: return alpha ? .oneMinusSourceAlpha
+                                 : .oneMinusSourceColor
+            case 6: return .sourceAlpha
+            case 7: return .oneMinusSourceAlpha
+            case 8: return alpha ? .destinationAlpha
+                                 : .destinationColor
+            case 9: return alpha ? .oneMinusDestinationAlpha
+                                 : .oneMinusDestinationColor
+            case 10: return .destinationAlpha
+            case 11: return .oneMinusDestinationAlpha
+            case 12: return .blendColor
+            case 13: return .oneMinusBlendColor
+            case 14: return .blendAlpha
+            case 15: return .oneMinusBlendAlpha
+            case 16: return alpha ? .one : .sourceAlphaSaturated
+            default: return nil
+            }
+        }
+
+        private func blendOp(_ code: UInt32)
+            -> MTLBlendOperation? {
+            switch code {
+            case 0: return .add
+            case 1: return .subtract
+            case 2: return .min
+            case 3: return .max
+            case 4: return .reverseSubtract
+            default: return nil
+            }
+        }
+
+        private func compareFunc(_ code: UInt32)
+            -> MTLCompareFunction {
+            [.never, .less, .equal, .lessEqual, .greater,
+             .notEqual, .greaterEqual, .always][Int(code & 7)]
+        }
+
+        private func stencilOp(_ code: UInt32)
+            -> MTLStencilOperation {
+            [.keep, .zero, .replace, .incrementClamp,
+             .decrementClamp, .invert, .incrementWrap,
+             .decrementWrap][Int(code & 7)]
+        }
+
+        private func depthState(
+            device: MTLDevice,
+            state: GuestRasterState.RenderState
+        ) -> MTLDepthStencilState? {
+            let key = UInt64(state.depthControl)
+                | UInt64(state.stencilRef) << 32
+                | UInt64(state.stencilReadMask) << 40
+                | UInt64(state.stencilWriteMask) << 48
+            if let cached = depthStates[key] { return cached }
+            let desc = MTLDepthStencilDescriptor()
+            if state.depthEnable {
+                desc.depthCompareFunction = compareFunc(
+                    (state.depthControl >> 4) & 7)
+                desc.isDepthWriteEnabled = state.depthWrite
+            } else {
+                desc.depthCompareFunction = .always
+                desc.isDepthWriteEnabled = false
+            }
+            if state.stencilEnable {
+                func face(_ word: UInt32) -> MTLStencilDescriptor {
+                    let f = MTLStencilDescriptor()
+                    f.stencilCompareFunction = compareFunc(word & 7)
+                    f.stencilFailureOperation = stencilOp(
+                        (word >> 3) & 7)
+                    f.depthStencilPassOperation = stencilOp(
+                        (word >> 6) & 7)
+                    f.depthFailureOperation = stencilOp(
+                        (word >> 9) & 7)
+                    f.readMask = state.stencilReadMask
+                    f.writeMask = state.stencilWriteMask
+                    return f
+                }
+                desc.frontFaceStencil = face(
+                    state.depthControl >> 8)
+                desc.backFaceStencil = state.depthControl & 0x80 != 0
+                    ? face(state.depthControl >> 20)
+                    : desc.frontFaceStencil
+            }
+            let made = device.makeDepthStencilState(
+                descriptor: desc)
+            if let made { depthStates[key] = made }
+            return made
+        }
+
+        private func hostFormat(_ guestFormat: Int)
+            -> MTLPixelFormat? {
+            switch guestFormat {
+            case 0, 1: return .bgra8Unorm  // matches drawable;
+            // resolve readback swaps R/B to guest red-low
+            case 2, 10: return .rgb10a2Unorm
+            case 3, 12, 7: return .rgba16Float
+            case 4: return .rg16Unorm
+            case 5: return .rgba16Unorm
+            case 6: return .rg16Float
+            case 14: return .r32Float
+            case 15: return .rg32Float
+            default: return nil
+            }
+        }
+
+        private func pipeline(
+            device: MTLDevice, vsHash: UInt32, psHash: UInt32,
+            state: GuestRasterState.RenderState,
+            format: MTLPixelFormat
+        ) -> MTLRenderPipelineState? {
+            let mask = state.depthOnly ? 0 : state.writeMask
+            let key = "\(vsHash)/\(psHash)/\(format.rawValue)/"
+                + "\(state.samples)/\(state.blendControl)/\(mask)"
             if let p = pipelines[key] { return p }
             if failedPipelines.contains(key) { return nil }
-            let state = GuestRasterState.shared
-            guard let vs = state.shader(hash: vsHash),
-                  let ps = state.shader(hash: psHash),
-                  let vsLib = try? device.makeLibrary(source: vs.msl,
-                                                      options: nil),
-                  let psLib = try? device.makeLibrary(source: ps.msl,
-                                                      options: nil),
+            let raster = GuestRasterState.shared
+            guard let vs = raster.shader(hash: vsHash),
+                  let ps = raster.shader(hash: psHash),
+                  let vsLib = try? device.makeLibrary(
+                      source: vs.msl, options: nil),
+                  let psLib = try? device.makeLibrary(
+                      source: ps.msl, options: nil),
                   let vfn = vsLib.makeFunction(name: "xenos_vs"),
                   let pfn = psLib.makeFunction(name: "xenos_ps")
             else {
@@ -102,7 +245,44 @@ struct MetalGuestView: UIViewRepresentable {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vfn
             desc.fragmentFunction = pfn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.rasterSampleCount = state.samples
+            desc.depthAttachmentPixelFormat = .depth32Float_stencil8
+            desc.stencilAttachmentPixelFormat =
+                .depth32Float_stencil8
+            let att = desc.colorAttachments[0]!
+            att.pixelFormat = format
+            var writeMask: MTLColorWriteMask = []
+            if mask & 1 != 0 { writeMask.insert(.red) }
+            if mask & 2 != 0 { writeMask.insert(.green) }
+            if mask & 4 != 0 { writeMask.insert(.blue) }
+            if mask & 8 != 0 { writeMask.insert(.alpha) }
+            att.writeMask = writeMask
+            if state.blendEnable {
+                let c = state.blendControl
+                guard let src = blendFactor(c & 0x1F, alpha: false),
+                      let op = blendOp((c >> 5) & 7),
+                      let dst = blendFactor((c >> 8) & 0x1F,
+                                            alpha: false),
+                      let srcA = blendFactor((c >> 16) & 0x1F,
+                                             alpha: true),
+                      let opA = blendOp((c >> 21) & 7),
+                      let dstA = blendFactor((c >> 24) & 0x1F,
+                                             alpha: true)
+                else {
+                    // Unknown factor/op: counted by caller via
+                    // failed pipeline, never blended wrong.
+                    failedPipelines.insert(key)
+                    raster.unsupportedState += 1
+                    return nil
+                }
+                att.isBlendingEnabled = true
+                att.sourceRGBBlendFactor = src
+                att.rgbBlendOperation = op
+                att.destinationRGBBlendFactor = dst
+                att.sourceAlphaBlendFactor = srcA
+                att.alphaBlendOperation = opA
+                att.destinationAlphaBlendFactor = dstA
+            }
             guard let p = try? device.makeRenderPipelineState(
                 descriptor: desc) else {
                 failedPipelines.insert(key)
@@ -112,9 +292,94 @@ struct MetalGuestView: UIViewRepresentable {
             return p
         }
 
-        private func guestMemBuffer(device: MTLDevice,
-                                    base: UnsafeMutablePointer<UInt8>)
-            -> MTLBuffer? {
+        // MARK: EDRAM targets
+
+        private func targetHeight(presentHeight: UInt32) -> Int {
+            presentHeight > 0 ? min(Int(presentHeight), 8192) : 720
+        }
+
+        private func colorTarget(
+            device: MTLDevice,
+            state: GuestRasterState.RenderState,
+            presentHeight: UInt32
+        ) -> (key: String, target: ColorTarget)? {
+            let height = targetHeight(presentHeight: presentHeight)
+            let width = state.surfacePitch
+            guard width > 0, width <= 8192,
+                  let format = hostFormat(state.colorFormats[0])
+            else { return nil }
+            let key = state.colorKey(height: height)
+            if let cached = colorTargets[key] {
+                return (key, cached)
+            }
+            let td = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: width, height: height,
+                mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]
+            td.storageMode = .shared
+            let resolved: MTLTexture
+            let color: MTLTexture
+            if state.samples > 1 {
+                td.textureType = .type2DMultisample
+                td.sampleCount = state.samples
+                td.storageMode = .private  // MSAA tile memory
+                guard let msaa = device.makeTexture(descriptor: td)
+                else { return nil }
+                let rd = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: format, width: width,
+                    height: height, mipmapped: false)
+                rd.usage = [.renderTarget, .shaderRead]
+                rd.storageMode = .shared
+                guard let single = device.makeTexture(
+                    descriptor: rd) else { return nil }
+                color = msaa
+                resolved = single
+            } else {
+                guard let single = device.makeTexture(
+                    descriptor: td) else { return nil }
+                color = single
+                resolved = single
+            }
+            if colorTargets.count > 32 {
+                colorTargets.removeAll()  // bounded, recreated
+            }
+            let target = ColorTarget(
+                color: color, resolved: resolved, width: width,
+                height: height, samples: state.samples,
+                format: format,
+                guestFormat: state.colorFormats[0])
+            colorTargets[key] = target
+            return (key, target)
+        }
+
+        private func depthTarget(
+            device: MTLDevice,
+            state: GuestRasterState.RenderState,
+            width: Int, height: Int
+        ) -> MTLTexture? {
+            let key = state.depthKey(height: height)
+            if let cached = depthTargets[key] { return cached }
+            let td = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .depth32Float_stencil8,
+                width: width, height: height, mipmapped: false)
+            td.usage = [.renderTarget]
+            td.storageMode = .private
+            if state.samples > 1 {
+                td.textureType = .type2DMultisample
+                td.sampleCount = state.samples
+            }
+            guard let tex = device.makeTexture(descriptor: td)
+            else { return nil }
+            if depthTargets.count > 32 {
+                depthTargets.removeAll()
+            }
+            depthTargets[key] = tex
+            return tex
+        }
+
+        private func guestMemBuffer(
+            device: MTLDevice,
+            base: UnsafeMutablePointer<UInt8>) -> MTLBuffer? {
             if guestBufferTried { return guestBuffer }
             guestBufferTried = true
             // Wrap guest physical memory (identity model) so vfetch
@@ -131,9 +396,10 @@ struct MetalGuestView: UIViewRepresentable {
         /// Upload (or reuse) textures for one draw's fetch-constant
         /// snapshot. Returns 32 textures; unsupported slots get the
         /// placeholder and are counted.
-        private func textures(device: MTLDevice,
-                              base: UnsafeMutablePointer<UInt8>,
-                              fetchRegs: [UInt32]) -> [MTLTexture] {
+        private func textures(
+            device: MTLDevice,
+            base: UnsafeMutablePointer<UInt8>,
+            fetchRegs: [UInt32]) -> [MTLTexture] {
             let state = GuestRasterState.shared
             var out: [MTLTexture] = []
             for slot in 0..<32 {
@@ -192,79 +458,7 @@ struct MetalGuestView: UIViewRepresentable {
             return out
         }
 
-        /// Execute queued EDRAM resolves into guest memory.
-        private func executeResolves(
-            base: UnsafeMutablePointer<UInt8>?) {
-            let state = GuestRasterState.shared
-            let resolves = state.drainResolves()
-            if resolves.isEmpty { return }
-            guard let base else {
-                state.resolvesSkipped += resolves.count
-                return
-            }
-            for resolve in resolves {
-                let w = resolve.width
-                let h = resolve.height
-                guard resolve.destFormat == 6, !resolve.fromDepth,
-                      w > 0, h > 0, w * h <= 64 * 1024 * 1024 else {
-                    state.resolvesSkipped += 1
-                    continue
-                }
-                if !resolve.copies {
-                    guard resolve.clearsColor else {
-                        state.resolvesSkipped += 1
-                        continue
-                    }
-                    let c = resolve.colorClear
-                    var rgba = [UInt8](repeating: 0, count: w * h * 4)
-                    for i in 0..<(w * h) {
-                        rgba[i * 4] = UInt8(c & 0xFF)
-                        rgba[i * 4 + 1] = UInt8((c >> 8) & 0xFF)
-                        rgba[i * 4 + 2] = UInt8((c >> 16) & 0xFF)
-                        rgba[i * 4 + 3] = UInt8((c >> 24) & 0xFF)
-                    }
-                    if GuestTexture.tile8888(
-                        base: base, address: resolve.destBase,
-                        width: w, height: h, rgba: rgba) {
-                        state.resolvesExecuted += 1
-                    } else {
-                        state.resolvesSkipped += 1
-                    }
-                    continue
-                }
-                // Copy: source is the presented frontbuffer texture
-                // (no EDRAM render target yet — documented).
-                guard let frontbuffer,
-                      frontbuffer.width >= w,
-                      frontbuffer.height >= h else {
-                    state.resolvesSkipped += 1
-                    continue
-                }
-                var bgra = [UInt8](repeating: 0, count: w * h * 4)
-                bgra.withUnsafeMutableBytes { buf in
-                    if let ptr = buf.baseAddress {
-                        frontbuffer.getBytes(
-                            ptr, bytesPerRow: w * 4,
-                            from: MTLRegionMake2D(0, 0, w, h),
-                            mipmapLevel: 0)
-                    }
-                }
-                // BGRA -> RGBA (guest 8_8_8_8 is red-low).
-                for i in 0..<(w * h) {
-                    bgra.swapAt(i * 4, i * 4 + 2)
-                }
-                if GuestTexture.tile8888(
-                    base: base, address: resolve.destBase,
-                    width: w, height: h, rgba: bgra) {
-                    state.resolvesExecuted += 1
-                } else {
-                    state.resolvesSkipped += 1
-                }
-            }
-        }
-
         /// Pack one stage's XenosUniforms from a draw snapshot.
-        /// c[256] <- VS or PS ALU window; bools/loops/fetch shared.
         private static func fillUniforms(
             _ buffer: MTLBuffer,
             draw: GuestRasterState.Draw, pixel: Bool
@@ -287,20 +481,29 @@ struct MetalGuestView: UIViewRepresentable {
             }
         }
 
-        private func encodeDraws(view: MTKView,
-                                 descriptor: MTLRenderPassDescriptor,
-                                 buffer: MTLCommandBuffer) -> Int {
+        // MARK: ordered queue execution
+
+        /// Execute draws+resolves in guest order. Draws encode
+        /// into EDRAM targets; a resolve flushes (commit + wait)
+        /// so its CPU readback sees the draws before it, copies
+        /// the target out, then clears as the guest asked.
+        private func executeQueue(
+            device: MTLDevice,
+            base: UnsafeMutablePointer<UInt8>?,
+            presentHeight: UInt32) {
             let state = GuestRasterState.shared
-            let draws = state.drainDraws()
-            if draws.isEmpty { return 0 }
-            guard let device = view.device,
-                  let base = state.present().base,
-                  let mem = guestMemBuffer(device: device, base: base),
-                  let encoder = buffer.makeRenderCommandEncoder(
-                      descriptor: descriptor)
+            let items = state.drainQueue()
+            if items.isEmpty { return }
+            guard let base,
+                  let mem = guestMemBuffer(device: device, base: base)
             else {
-                state.skippedDraws += draws.count
-                return draws.count
+                for item in items {
+                    switch item {
+                    case .draw: state.skippedDraws += 1
+                    case .resolve: state.resolvesSkipped += 1
+                    }
+                }
+                return
             }
             if placeholder == nil {
                 let td = MTLTextureDescriptor.texture2DDescriptor(
@@ -312,102 +515,373 @@ struct MetalGuestView: UIViewRepresentable {
                 sd.magFilter = .linear
                 sampler = device.makeSamplerState(descriptor: sd)
             }
-            // XenosUniforms: c[256] + bools[2] + loops[8] + fetch[48].
-            // Uploaded per draw, per stage from the draw's uniform
-            // snapshot: vertex buffer gets the VS ALU window,
-            // fragment buffer the PS window; bool/loop/fetch
-            // windows are shared by both stages.
-            let uniformBytes = 256 * 16 + 2 * 16 + 8 * 16 + 48 * 16
-            for draw in draws {
-                guard let prim = primType(draw.prim),
-                      let pipe = pipeline(device: device,
-                                          vsHash: draw.vsHash,
-                                          psHash: draw.psHash),
-                      draw.indexCount > 0
-                else {
-                    state.skippedDraws += 1
-                    continue
+            var buffer: MTLCommandBuffer?
+            var encoder: MTLRenderCommandEncoder?
+            var encoderKey: String?
+
+            func flush(wait: Bool) {
+                encoder?.endEncoding()
+                encoder = nil
+                encoderKey = nil
+                if let buffer {
+                    buffer.commit()
+                    if wait { buffer.waitUntilCompleted() }
                 }
-                guard draw.constRegs.count == 2088,
-                      draw.fetchRegs.count == 192,
-                      let vsUniforms = device.makeBuffer(
-                          length: uniformBytes,
-                          options: .storageModeShared),
-                      let psUniforms = device.makeBuffer(
-                          length: uniformBytes,
-                          options: .storageModeShared)
-                else {
-                    state.skippedDraws += 1
-                    continue
+                buffer = nil
+            }
+            func commandBuffer() -> MTLCommandBuffer? {
+                if buffer == nil {
+                    buffer = queue?.makeCommandBuffer()
                 }
-                Self.fillUniforms(vsUniforms, draw: draw,
-                                  pixel: false)
-                Self.fillUniforms(psUniforms, draw: draw,
-                                  pixel: true)
-                state.uniformUploads += 1
-                encoder.setRenderPipelineState(pipe)
-                encoder.setVertexBuffer(vsUniforms, offset: 0,
-                                        index: 0)
-                encoder.setVertexBuffer(mem, offset: 0, index: 1)
-                encoder.setFragmentBuffer(psUniforms, offset: 0,
-                                          index: 0)
-                encoder.setFragmentBuffer(mem, offset: 0, index: 1)
-                let texs = textures(device: device, base: base,
-                                    fetchRegs: draw.fetchRegs)
-                if texs.count == 32 {
-                    encoder.setFragmentTextures(texs, range: 0..<32)
-                    encoder.setVertexTextures(texs, range: 0..<32)
-                } else if let placeholder {
-                    encoder.setFragmentTextures(
-                        Array(repeating: placeholder, count: 32),
-                        range: 0..<32)
-                    encoder.setVertexTextures(
-                        Array(repeating: placeholder, count: 32),
-                        range: 0..<32)
-                }
-                if let sampler {
-                    encoder.setFragmentSamplerState(sampler, index: 0)
-                    encoder.setVertexSamplerState(sampler, index: 0)
-                }
-                if draw.srcSel == 2 {  // auto
-                    encoder.drawPrimitives(
-                        type: prim, vertexStart: 0,
-                        vertexCount: Int(draw.indexCount))
-                    state.encodedDraws += 1
-                } else {
-                    // Indexed/inline: copy index bytes from guest.
-                    let elem = draw.index32Bit ? 4 : 2
-                    let bytes = Int(draw.indexCount) * elem
-                    let src = base.advanced(by: Int(draw.indexBase))
-                    guard bytes > 0, bytes <= 64 * 1024 * 1024,
-                          let ib = device.makeBuffer(
-                              bytes: src, length: bytes,
+                return buffer
+            }
+
+            for item in items {
+                switch item {
+                case .draw(let draw):
+                    guard let renderState = draw.state,
+                          renderState.edramMode == 0
+                            || renderState.edramMode == 4
+                            || renderState.edramMode == 5,
+                          let prim = primType(draw.prim),
+                          draw.indexCount > 0,
+                          draw.constRegs.count == 2088,
+                          draw.fetchRegs.count == 192,
+                          let (key, target) = colorTarget(
+                              device: device, state: renderState,
+                              presentHeight: presentHeight),
+                          let depth = depthTarget(
+                              device: device, state: renderState,
+                              width: target.width,
+                              height: target.height),
+                          let pipe = pipeline(
+                              device: device, vsHash: draw.vsHash,
+                              psHash: draw.psHash,
+                              state: renderState,
+                              format: target.format),
+                          let depthStencil = depthState(
+                              device: device, state: renderState)
+                    else {
+                        state.skippedDraws += 1
+                        continue
+                    }
+                    let passKey = key + "|"
+                        + renderState.depthKey(
+                            height: target.height)
+                    if encoder == nil || encoderKey != passKey {
+                        encoder?.endEncoding()
+                        encoder = nil
+                        guard let cmd = commandBuffer() else {
+                            state.skippedDraws += 1
+                            continue
+                        }
+                        let pass = MTLRenderPassDescriptor()
+                        let att = pass.colorAttachments[0]!
+                        att.texture = target.color
+                        att.loadAction = .load
+                        if target.samples > 1 {
+                            att.resolveTexture = target.resolved
+                            att.storeAction = .multisampleResolve
+                        } else {
+                            att.storeAction = .store
+                        }
+                        pass.depthAttachment.texture = depth
+                        pass.depthAttachment.loadAction = .load
+                        pass.depthAttachment.storeAction = .store
+                        pass.stencilAttachment.texture = depth
+                        pass.stencilAttachment.loadAction = .load
+                        pass.stencilAttachment.storeAction = .store
+                        encoder = cmd.makeRenderCommandEncoder(
+                            descriptor: pass)
+                        encoderKey = passKey
+                        lastColorKey = key
+                    }
+                    guard let encoder else {
+                        state.skippedDraws += 1
+                        continue
+                    }
+                    let uniformBytes =
+                        256 * 16 + 2 * 16 + 8 * 16 + 48 * 16
+                    guard let vsUniforms = device.makeBuffer(
+                              length: uniformBytes,
+                              options: .storageModeShared),
+                          let psUniforms = device.makeBuffer(
+                              length: uniformBytes,
                               options: .storageModeShared)
                     else {
                         state.skippedDraws += 1
                         continue
                     }
-                    encoder.drawIndexedPrimitives(
-                        type: prim, indexCount: Int(draw.indexCount),
-                        indexType: draw.index32Bit ? .uint32 : .uint16,
-                        indexBuffer: ib, indexBufferOffset: 0)
-                    state.encodedDraws += 1
+                    Self.fillUniforms(vsUniforms, draw: draw,
+                                      pixel: false)
+                    Self.fillUniforms(psUniforms, draw: draw,
+                                      pixel: true)
+                    state.uniformUploads += 1
+                    if renderState.blendEnable {
+                        state.blendDraws += 1
+                    }
+                    if renderState.depthEnable {
+                        state.depthDraws += 1
+                    }
+                    encoder.setRenderPipelineState(pipe)
+                    encoder.setDepthStencilState(depthStencil)
+                    encoder.setStencilReferenceValue(
+                        renderState.stencilRef)
+                    let f = renderState.blendFactor
+                    encoder.setBlendColor(
+                        red: f[0], green: f[1], blue: f[2],
+                        alpha: f[3])
+                    encoder.setViewport(MTLViewport(
+                        originX: 0, originY: 0,
+                        width: Double(target.width),
+                        height: Double(target.height),
+                        znear: 0, zfar: 1))
+                    encoder.setVertexBuffer(vsUniforms, offset: 0,
+                                            index: 0)
+                    encoder.setVertexBuffer(mem, offset: 0, index: 1)
+                    encoder.setFragmentBuffer(psUniforms, offset: 0,
+                                              index: 0)
+                    encoder.setFragmentBuffer(mem, offset: 0,
+                                              index: 1)
+                    let texs = textures(device: device, base: base,
+                                        fetchRegs: draw.fetchRegs)
+                    if texs.count == 32 {
+                        encoder.setFragmentTextures(texs,
+                                                    range: 0..<32)
+                        encoder.setVertexTextures(texs,
+                                                  range: 0..<32)
+                    } else if let placeholder {
+                        encoder.setFragmentTextures(
+                            Array(repeating: placeholder, count: 32),
+                            range: 0..<32)
+                        encoder.setVertexTextures(
+                            Array(repeating: placeholder, count: 32),
+                            range: 0..<32)
+                    }
+                    if let sampler {
+                        encoder.setFragmentSamplerState(sampler,
+                                                        index: 0)
+                        encoder.setVertexSamplerState(sampler,
+                                                      index: 0)
+                    }
+                    if draw.srcSel == 2 {  // auto
+                        encoder.drawPrimitives(
+                            type: prim, vertexStart: 0,
+                            vertexCount: Int(draw.indexCount))
+                        state.encodedDraws += 1
+                    } else {
+                        let elem = draw.index32Bit ? 4 : 2
+                        let bytes = Int(draw.indexCount) * elem
+                        let src = base.advanced(
+                            by: Int(draw.indexBase))
+                        guard bytes > 0,
+                              bytes <= 64 * 1024 * 1024,
+                              let ib = device.makeBuffer(
+                                  bytes: src, length: bytes,
+                                  options: .storageModeShared)
+                        else {
+                            state.skippedDraws += 1
+                            continue
+                        }
+                        encoder.drawIndexedPrimitives(
+                            type: prim,
+                            indexCount: Int(draw.indexCount),
+                            indexType: draw.index32Bit
+                                ? .uint32 : .uint16,
+                            indexBuffer: ib, indexBufferOffset: 0)
+                        state.encodedDraws += 1
+                    }
+                case .resolve(let resolve):
+                    flush(wait: true)
+                    executeResolve(device: device, base: base,
+                                   resolve: resolve,
+                                   presentHeight: presentHeight)
                 }
             }
-            encoder.endEncoding()
-            return draws.count
+            flush(wait: false)
+        }
+
+        /// One resolve, after prior draws are flushed. Copy reads
+        /// the matching EDRAM target (src select names RT0-3;
+        /// only RT0 is rendered, so RT1-3 sources have no target
+        /// and are counted skipped unless a target with that
+        /// base/format/pitch/msaa exists from an RT0 draw).
+        private func executeResolve(
+            device: MTLDevice,
+            base: UnsafeMutablePointer<UInt8>,
+            resolve: GuestRasterState.Resolve,
+            presentHeight: UInt32) {
+            let state = GuestRasterState.shared
+            let w = resolve.width
+            let h = resolve.height
+            guard resolve.destFormat == 6, !resolve.fromDepth,
+                  w > 0, h > 0, w * h <= 64 * 1024 * 1024 else {
+                state.resolvesSkipped += 1
+                return
+            }
+            let height = targetHeight(presentHeight: presentHeight)
+            let key = "\(resolve.colorBase)/"
+                + "\(GuestRasterState.RenderState.baseFormat(resolve.colorFormat))/"
+                + "\(resolve.surfacePitch)x\(height)/\(resolve.samples)"
+            let target = colorTargets[key]
+            var executed = false
+            if !resolve.copies {
+                guard resolve.clearsColor else {
+                    state.resolvesSkipped += 1
+                    return
+                }
+                let c = resolve.colorClear
+                var rgba = [UInt8](repeating: 0, count: w * h * 4)
+                for i in 0..<(w * h) {
+                    rgba[i * 4] = UInt8(c & 0xFF)
+                    rgba[i * 4 + 1] = UInt8((c >> 8) & 0xFF)
+                    rgba[i * 4 + 2] = UInt8((c >> 16) & 0xFF)
+                    rgba[i * 4 + 3] = UInt8((c >> 24) & 0xFF)
+                }
+                executed = GuestTexture.tile8888(
+                    base: base, address: resolve.destBase,
+                    width: w, height: h, rgba: rgba)
+            } else if let target, target.format == .bgra8Unorm,
+                      target.width >= w, target.height >= h {
+                var rgba = [UInt8](repeating: 0, count: w * h * 4)
+                rgba.withUnsafeMutableBytes { buf in
+                    if let ptr = buf.baseAddress {
+                        target.resolved.getBytes(
+                            ptr, bytesPerRow: w * 4,
+                            from: MTLRegionMake2D(0, 0, w, h),
+                            mipmapLevel: 0)
+                    }
+                }
+                // BGRA attachment -> guest 8_8_8_8 red-low.
+                for i in 0..<(w * h) {
+                    rgba.swapAt(i * 4, i * 4 + 2)
+                }
+                executed = GuestTexture.tile8888(
+                    base: base, address: resolve.destBase,
+                    width: w, height: h, rgba: rgba)
+            } else if let frontbuffer, target == nil,
+                      frontbuffer.width >= w,
+                      frontbuffer.height >= h {
+                // No EDRAM target was ever drawn (e.g. resolve
+                // before first draw): fall back to the presented
+                // frontbuffer, documented — not a fake frame.
+                var bgra = [UInt8](repeating: 0, count: w * h * 4)
+                bgra.withUnsafeMutableBytes { buf in
+                    if let ptr = buf.baseAddress {
+                        frontbuffer.getBytes(
+                            ptr, bytesPerRow: w * 4,
+                            from: MTLRegionMake2D(0, 0, w, h),
+                            mipmapLevel: 0)
+                    }
+                }
+                for i in 0..<(w * h) {
+                    bgra.swapAt(i * 4, i * 4 + 2)
+                }
+                executed = GuestTexture.tile8888(
+                    base: base, address: resolve.destBase,
+                    width: w, height: h, rgba: bgra)
+            }
+            if executed {
+                state.resolvesExecuted += 1
+            } else {
+                state.resolvesSkipped += 1
+            }
+            // Post-resolve clears of the EDRAM surface itself.
+            if resolve.clearsColor, let target {
+                clearTarget(device: device, target: target,
+                            resolve: resolve)
+                state.rtClears += 1
+            }
+            if resolve.clearsDepth {
+                let depthKey = "\(resolve.depthBase)/"
+                    + "\(resolve.surfacePitch)x\(height)"
+                    + "/\(resolve.samples)"
+                if let depth = depthTargets[depthKey],
+                   let target {
+                    clearDepth(device: device, depth: depth,
+                               target: target, resolve: resolve)
+                    state.depthClears += 1
+                } else {
+                    state.unsupportedState += 1
+                }
+            }
+        }
+
+        private func clearTarget(
+            device: MTLDevice, target: ColorTarget,
+            resolve: GuestRasterState.Resolve) {
+            guard let cmd = queue?.makeCommandBuffer() else {
+                return
+            }
+            let c = resolve.colorClear
+            let pass = MTLRenderPassDescriptor()
+            let att = pass.colorAttachments[0]!
+            att.texture = target.color
+            att.loadAction = .clear
+            att.clearColor = MTLClearColor(
+                red: Double(c & 0xFF) / 255,
+                green: Double((c >> 8) & 0xFF) / 255,
+                blue: Double((c >> 16) & 0xFF) / 255,
+                alpha: Double((c >> 24) & 0xFF) / 255)
+            if target.samples > 1 {
+                att.resolveTexture = target.resolved
+                att.storeAction = .multisampleResolve
+            } else {
+                att.storeAction = .store
+            }
+            if let enc = cmd.makeRenderCommandEncoder(
+                descriptor: pass) {
+                enc.endEncoding()
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
+        }
+
+        private func clearDepth(
+            device: MTLDevice, depth: MTLTexture,
+            target: ColorTarget,
+            resolve: GuestRasterState.Resolve) {
+            guard let cmd = queue?.makeCommandBuffer() else {
+                return
+            }
+            let clear = resolve.depthClearValue
+            let pass = MTLRenderPassDescriptor()
+            let att = pass.colorAttachments[0]!
+            att.texture = target.color
+            att.loadAction = .load
+            if target.samples > 1 {
+                att.resolveTexture = target.resolved
+                att.storeAction = .multisampleResolve
+            } else {
+                att.storeAction = .store
+            }
+            pass.depthAttachment.texture = depth
+            pass.depthAttachment.loadAction = .clear
+            pass.depthAttachment.clearDepth =
+                min(max(clear.depth, 0), 1)
+            pass.depthAttachment.storeAction = .store
+            pass.stencilAttachment.texture = depth
+            pass.stencilAttachment.loadAction = .clear
+            pass.stencilAttachment.clearStencil = clear.stencil
+            pass.stencilAttachment.storeAction = .store
+            if let enc = cmd.makeRenderCommandEncoder(
+                descriptor: pass) {
+                enc.endEncoding()
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
         }
 
         func draw(in view: MTKView) {
             guard let device = view.device,
                   let drawable = view.currentDrawable else { return }
             if queue == nil { queue = device.makeCommandQueue() }
-            guard let buffer = queue?.makeCommandBuffer() else { return }
             let state = GuestRasterState.shared
             let present = state.present()
 
-            // Resolves first (separate queues; ordering approx).
-            executeResolves(base: present.base)
+            // Ordered draws/resolves into EDRAM targets first.
+            executeQueue(device: device, base: present.base,
+                         presentHeight: present.height)
 
             // Frontbuffer upload: tiled resolve destinations are
             // untiled (RGBA red-low -> BGRA); linear assumed BGRA8.
@@ -449,26 +923,36 @@ struct MetalGuestView: UIViewRepresentable {
                 state.presentedFrames += 1
             }
 
-            var drawPass = 0
-            if let descriptor = view.currentRenderPassDescriptor {
-                drawPass = encodeDraws(view: view,
-                                       descriptor: descriptor,
-                                       buffer: buffer)
-                if drawPass == 0, frontbuffer == nil,
-                   let clear = buffer.makeRenderCommandEncoder(
-                       descriptor: descriptor) {
-                    clear.endEncoding()  // clear-only frame
-                }
+            guard let buffer = queue?.makeCommandBuffer() else {
+                return
             }
-            if let frontbuffer,
+            // Blit frontbuffer if the guest swapped one; else the
+            // last EDRAM target (real drawn pixels, RGBA -> BGRA
+            // drawable needs a format-matching blit, so only
+            // blit when formats match; otherwise clear frame).
+            var blitSource: MTLTexture?
+            if let frontbuffer {
+                blitSource = frontbuffer
+            } else if let key = lastColorKey,
+                      let target = colorTargets[key],
+                      target.format == .bgra8Unorm {
+                blitSource = target.resolved
+            }
+            if blitSource == nil,
+               let descriptor = view.currentRenderPassDescriptor,
+               let clear = buffer.makeRenderCommandEncoder(
+                   descriptor: descriptor) {
+                clear.endEncoding()  // clear-only frame
+            }
+            if let source = blitSource,
                let blit = buffer.makeBlitCommandEncoder() {
                 let dst = drawable.texture
-                blit.copy(from: frontbuffer, sourceSlice: 0,
+                blit.copy(from: source, sourceSlice: 0,
                           sourceLevel: 0,
                           sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
                           sourceSize: MTLSize(
-                              width: min(frontbuffer.width, dst.width),
-                              height: min(frontbuffer.height, dst.height),
+                              width: min(source.width, dst.width),
+                              height: min(source.height, dst.height),
                               depth: 1),
                           to: dst, destinationSlice: 0,
                           destinationLevel: 0,

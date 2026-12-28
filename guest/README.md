@@ -13,10 +13,20 @@ bool/loop/fetch shared), uploads textures from each draw's
 fetch-constant snapshot
 (`GuestTexture.swift`: tiled untile + DXT decode, content-hash
 cache, base level only — unsupported slots bind a placeholder
-and are counted), executes EDRAM resolves (clear fills the tiled
-guest dest; copy reads the frontbuffer texture — no EDRAM render
-target yet; depth/non-8_8_8_8 dest counted skipped), and
-presents tiled frontbuffers untiled (linear assumed BGRA8).
+and are counted), renders draws into a cached host EDRAM
+color+depth target (keyed by RB_COLOR_INFO/RB_DEPTH_INFO base +
+format, RB_SURFACE_INFO pitch/MSAA; RT0 only) with
+RB_BLENDCONTROL0 blend + RB_COLOR_MASK write mask in the
+pipeline and RB_DEPTHCONTROL/RB_STENCILREFMASK depth-stencil
+state (unknown blend factor/op or color format = skipped +
+counted), executes draws/resolves in guest issue order
+(resolve copies the EDRAM target into the tiled guest dest,
+then clears color/depth when asked; depth-source and
+non-8_8_8_8 dest counted skipped), and presents tiled
+frontbuffers untiled (linear assumed BGRA8). RT height comes
+from the present size (else 720) — scissor/viewport/cull/
+alpha-test are not captured yet, and EDRAM tile aliasing
+across pitch/MSAA views is not modelled.
 The shell is honest about that on screen.
 
 Ships in the template:

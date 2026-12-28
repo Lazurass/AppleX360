@@ -83,9 +83,8 @@ the real thing — no fake stages, no "games run" claims before they do.
    queued as draw) + software resolve model in fetch.py (clear /
    copy / MSAA box downsample into tiled 8_8_8_8 dest, depth +
    other dest formats loud) + guest execution (clear fills tiled
-   dest, copy reads frontbuffer texture — no EDRAM render target
-   yet, unsupported counted skipped), tiled frontbuffer untile
-   present. Guest shell: GuestRaster hooks cache MSL by hash,
+   dest, copy reads the EDRAM target — see below, unsupported
+   counted skipped), tiled frontbuffer untile present. Guest shell: GuestRaster hooks cache MSL by hash,
    queue draws/resolves, Metal view compiles pipelines, encodes
    draws when pipeline + guest-memory buffer succeed (skips
    counted). Uniforms upload 🚧: draw hook carries a 2088-dword
@@ -93,8 +92,23 @@ the real thing — no fake stages, no "games run" claims before they do.
    0x4900 / loops 0x4908), Metal view uploads per-draw per-stage
    XenosUniforms (VS window to vertex, PS window to fragment,
    bool/loop/fetch shared; `x360/fetch.py pack_uniforms` tested
-   mirror) — no more zeroed uniforms. Next: EDRAM render
-   target/blend/depth state, mip-chain upload — no fake frames.
+   mirror) — no more zeroed uniforms. EDRAM RT/blend/depth 🚧:
+   16-dword render-state snapshot per draw (surface/color0-3/
+   depth info, RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_COLOR_MASK,
+   blend factor, RB_STENCILREFMASK, mode/color control; stats
+   for blend/depth/stencil/depth-only draws), guest cached
+   color+depth targets keyed (base tiles, base format, pitch,
+   MSAA) RT0 only, pipeline blend equations + write mask
+   (depth-only forces mask 0), depth-stencil state incl stencil
+   faces, ordered draw/resolve queue (resolve copies the target
+   resolved texture, then post-resolve color/depth clears with
+   D24FS8 20e4 / D24S8 clear decode), `x360/fetch.py`
+   decode_render_state + software blend/depth model tested.
+   Honest limits: RT height from present size (else 720),
+   viewport/scissor/cull/alpha-test not captured, MRT1-3 not
+   rendered, tile aliasing across pitch/MSAA views not
+   modelled, depth-source resolve skipped. Next: mip-chain
+   upload, viewport/scissor — no fake frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
    Mac/CI compile + failure report, `docs/COMPILE-TEST.md`
