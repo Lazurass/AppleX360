@@ -1,0 +1,472 @@
+"""Tests for the direct PPC -> AArch64 backend (x360/arm64.py).
+
+Encoding vectors were taken from ``clang -target arm64-apple-ios17.0``
+output.  The Mach-O tests parse the object back; when clang + lld are
+available they also link the object with a stub runtime for
+arm64-apple-ios17.0 as a link proof (the guest code itself only runs
+on Apple silicon, so there is no execution test here).
+"""
+
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from x360 import arm64
+from x360.arm64 import compile_function, write_macho_object
+
+BLR = 0x4E800020
+
+
+def d_form(op, rt, ra, si):
+    return op << 26 | rt << 21 | ra << 16 | (si & 0xFFFF)
+
+
+def x_form(op, rt, ra, rb, xo, rc=0):
+    return op << 26 | rt << 21 | ra << 16 | rb << 11 | xo << 1 | rc
+
+
+def b_form(target_delta, lk=0, aa=0):
+    return 18 << 26 | (target_delta & 0x03FFFFFC) | aa << 1 | lk
+
+
+def bc_form(bo, bi, delta, lk=0, aa=0):
+    return 16 << 26 | bo << 21 | bi << 16 | (delta & 0xFFFC) | aa << 1 | lk
+
+
+def words_of(code):
+    return list(struct.unpack("<%dI" % (len(code) // 4), code))
+
+
+class TestEncodings(unittest.TestCase):
+    """Vectors verified against clang -target arm64-apple-ios17.0."""
+
+    def test_context_offsets(self):
+        self.assertEqual(arm64.CTX_R + 31 * 8, 248)
+        self.assertEqual(arm64.CTX_F, 256)
+        self.assertEqual(arm64.CTX_VR, 512)
+        self.assertEqual(arm64.CTX_LR, 2560)
+        self.assertEqual(arm64.CTX_CTR, 2568)
+        self.assertEqual(arm64.CTX_CR, 2576)
+        self.assertEqual(arm64.CTX_XER, 2580)
+        self.assertEqual(arm64.CTX_FPSCR, 2584)
+        self.assertEqual(arm64.CTX_VSCR, 2588)
+        self.assertEqual(arm64.CTX_SR, 2592)
+        self.assertEqual(arm64.CTX_MSR, 2656)
+        self.assertEqual(arm64.CTX_RES_ADDR, 2664)
+        self.assertEqual(arm64.CTX_RES_VAL, 2672)
+        self.assertEqual(arm64.CTX_RES_VALID, 2680)
+
+    def test_prologue_epilogue(self):
+        self.assertEqual(arm64.PROLOGUE[:3],
+                         (0xA9BE7BFD, 0x910003FD, 0xA90153F3))
+        self.assertEqual(arm64.PROLOGUE[3], 0xAA0003F3)   # mov x19, x0
+        self.assertEqual(arm64.PROLOGUE[4], 0xAA0103F4)   # mov x20, x1
+        self.assertEqual(arm64.EPILOGUE, (0xA94153F3, 0xA8C27BFD))
+        self.assertEqual(arm64.A64_RET, 0xD65F03C0)
+
+    def test_alu_encodings(self):
+        a = arm64
+        self.assertEqual(a.a64_add_imm(8, 9, 5), 0x91001528)
+        self.assertEqual(a.a64_add_imm(8, 9, 5, sub=True), 0xD1001528)
+        self.assertEqual(a.a64_add_imm(8, 9, 5, setflags=True), 0xB1001528)
+        self.assertEqual(a.a64_add_imm(8, 9, 5, sub=True, setflags=True),
+                         0xF1001528)
+        self.assertEqual(a.a64_reg(0x8B000000, 10, 9, 8), 0x8B0A0128)
+        self.assertEqual(a.a64_reg(0xCB000000, 10, 9, 8), 0xCB0A0128)
+        self.assertEqual(a.a64_reg(0xAB000000, 10, 9, 8), 0xAB0A0128)
+        self.assertEqual(a.a64_reg(0xEB000000, 10, 9, 8), 0xEB0A0128)
+        self.assertEqual(a.a64_reg(0x8A000000, 10, 9, 8), 0x8A0A0128)
+        self.assertEqual(a.a64_reg(0xAA000000, 10, 9, 8), 0xAA0A0128)
+        self.assertEqual(a.a64_reg(0xCA000000, 10, 9, 8), 0xCA0A0128)
+        self.assertEqual(a.a64_reg(0x8A200000, 10, 9, 8), 0x8A2A0128)
+        self.assertEqual(a.a64_reg(0xAA200000, 10, 9, 8), 0xAA2A0128)
+        self.assertEqual(a.a64_reg(0xCA200000, 10, 9, 8), 0xCA2A0128)
+        # 32-bit forms clear bit 31.
+        self.assertEqual(a.a64_reg(0x8A000000, 10, 9, 8, sf=0), 0x0A0A0128)
+        self.assertEqual(a.a64_reg(0x9B007C00, 10, 9, 8), 0x9B0A7D28)
+        self.assertEqual(a.a64_reg(0x9B407C00, 10, 9, 8), 0x9B4A7D28)
+        self.assertEqual(a.a64_reg(0x9BC07C00, 10, 9, 8), 0x9BCA7D28)
+        self.assertEqual(a.a64_reg(0x9AC00C00, 10, 9, 8), 0x9ACA0D28)
+        self.assertEqual(a.a64_reg(0x9AC00800, 10, 9, 8), 0x9ACA0928)
+        self.assertEqual(a.a64_reg(0x9AC02000, 10, 9, 8), 0x9ACA2128)
+        self.assertEqual(a.a64_reg(0x9AC02400, 10, 9, 8), 0x9ACA2528)
+        self.assertEqual(a.a64_reg(0x9AC02800, 10, 9, 8), 0x9ACA2928)
+        self.assertEqual(a.a64_reg(0x9AC02C00, 10, 9, 8), 0x9ACA2D28)
+
+    def test_load_store_encodings(self):
+        a = arm64
+        self.assertEqual(a.a64_ldr_imm(8, 19, 24), 0xF9400E68)
+        self.assertEqual(a.a64_str_imm(8, 19, 24), 0xF9000E68)
+        self.assertEqual(a.a64_ldr_imm(8, 19, 2576, size=4), 0xB94A1268)
+        self.assertEqual(a.a64_str_imm(8, 19, 2576, size=4), 0xB90A1268)
+        # Register-offset forms, [x20, x9].
+        self.assertEqual(a.a64_ldr_reg(8, 20, 9, 8), 0xF8696A88)
+        self.assertEqual(a.a64_str_reg(8, 20, 9, 8), 0xF8296A88)
+        self.assertEqual(a.a64_ldr_reg(8, 20, 9, 4), 0xB8696A88)
+        self.assertEqual(a.a64_str_reg(8, 20, 9, 4), 0xB8296A88)
+        self.assertEqual(a.a64_ldr_reg(8, 20, 9, 1), 0x38696A88)
+        self.assertEqual(a.a64_str_reg(8, 20, 9, 1), 0x38296A88)
+        self.assertEqual(a.a64_ldr_reg(8, 20, 9, 2), 0x78696A88)
+        self.assertEqual(a.a64_str_reg(8, 20, 9, 2), 0x78296A88)
+
+    def test_misc_encodings(self):
+        a = arm64
+        self.assertEqual(a.a64_mov_reg(8, 9), 0xAA0903E8)
+        self.assertEqual(a.a64_movz(8, 0x1234), 0xD2824688)
+        self.assertEqual(a.a64_movk(8, 0x5678, hw=1), 0xF2AACF08)
+        self.assertEqual(a.a64_movn(8, 0), 0x92800008)
+        self.assertEqual(0xDAC00C00 | 9 << 5 | 8, 0xDAC00D28)   # rev x8, x9
+        self.assertEqual(0x5AC00800 | 9 << 5 | 8, 0x5AC00928)   # rev w8, w9
+        self.assertEqual(0x5AC00400 | 9 << 5 | 8, 0x5AC00528)   # rev16 w8, w9
+        self.assertEqual(0x93401C00 | 9 << 5 | 8, 0x93401D28)   # sxtb x8, w9
+        self.assertEqual(0x93403C00 | 9 << 5 | 8, 0x93403D28)   # sxth x8, w9
+        self.assertEqual(0x93407C00 | 9 << 5 | 8, 0x93407D28)   # sxtw x8, w9
+        self.assertEqual(0x5AC01000 | 9 << 5 | 8, 0x5AC01128)   # clz w8, w9
+        self.assertEqual(a.a64_ubfx(8, 9, 29, 1), 0xD35D7528)
+        self.assertEqual(a.a64_ubfx(8, 9, 0, 32), 0xD3407D28)
+        self.assertEqual(a.a64_cmp_reg(8, 9), 0xEB09011F)
+        self.assertEqual(a.a64_cmp_reg(8, 9, sf=0), 0x6B09011F)
+        self.assertEqual(a.a64_cmp_imm(8, 0), 0xF100011F)
+        self.assertEqual(a.a64_cmp_imm(8, 0, sf=0), 0x7100011F)
+        self.assertEqual(a.a64_cset(8, a.COND_LT), 0x9A9FA7E8)
+        self.assertEqual(a.a64_cset(8, a.COND_GT), 0x9A9FD7E8)
+        self.assertEqual(a.a64_cset(8, a.COND_EQ), 0x9A9F17E8)
+        self.assertEqual(a.a64_cset(8, a.COND_CS), 0x9A9F37E8)
+        self.assertEqual(a.a64_cset(8, a.COND_CC), 0x9A9F27E8)
+        self.assertEqual(a.a64_lsl_imm(8, 9, 3), 0xD37DF128)
+        self.assertEqual(a.a64_lsr_imm(8, 9, 3), 0xD343FD28)
+        self.assertEqual(a.a64_asr_imm(8, 9, 3), 0x9343FD28)
+        self.assertEqual(a.a64_asr_imm(8, 9, 31, sf=0), 0x131F7D28)
+        self.assertEqual(a.a64_ror_imm(8, 9, 5), 0x93C91528)
+        self.assertEqual(a.a64_ror_imm(8, 9, 5, sf=0), 0x13891528)
+        self.assertEqual(a.a64_b_cond(a.COND_NE, 4), 0x54000021)
+        self.assertEqual(a.a64_b(0), 0x14000000)
+        self.assertEqual(a.a64_b(0, link=True), 0x94000000)
+        self.assertEqual(a.a64_brk(), 0xD4206C00)
+        self.assertEqual(a.A64_NOP, 0xD503201F)
+
+
+class TestCompileFunction(unittest.TestCase):
+    def test_li_addi_blr(self):
+        words = [d_form(14, 3, 0, 42), d_form(14, 4, 3, 1), BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.instructions, 3)
+        self.assertEqual(result.supported, 3)
+        self.assertEqual(result.unsupported, [])
+        self.assertTrue(result.complete)
+        code = words_of(result.code)
+        self.assertEqual(code[:5], list(arm64.PROLOGUE))
+        self.assertIn(arm64.a64_movz(8, 42), code)               # li r3, 42
+        self.assertIn(arm64.a64_str_imm(8, 19, 3 * 8), code)     # -> ctx r3
+        self.assertIn(arm64.a64_ldr_imm(9, 19, 3 * 8), code)     # addi src
+        self.assertEqual(code[-3:], list(arm64.EPILOGUE) + [arm64.A64_RET])
+
+    def test_lwz_stw_big_endian(self):
+        words = [d_form(32, 3, 4, 0),      # lwz r3, 0(r4)
+                 d_form(36, 3, 4, 4),      # stw r3, 4(r4)
+                 BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.supported, 3)
+        code = words_of(result.code)
+        self.assertIn(0x5AC00908, code)    # rev w8, w8 (BE swap)
+        self.assertIn(arm64.a64_ldr_reg(8, 14, 31, 4), code)
+        self.assertIn(arm64.a64_str_reg(8, 14, 31, 4), code)
+        # EA truncated to 32 bits and added to base x20.
+        self.assertIn(arm64.a64_ubfx(14, 14, 0, 32), code)
+        self.assertIn(arm64.a64_reg(0x8B000000, 14, 20, 14), code)
+
+    def test_cmpi_bc_intra(self):
+        pc = 0x2000
+        words = [d_form(11, 0, 3, 10),          # cmpi cr0, r3, 10
+                 bc_form(12, 2, 8),             # beq +8 (skip li)
+                 d_form(14, 3, 0, 1),           # li r3, 1
+                 BLR]
+        result = compile_function(words, pc)
+        self.assertEqual(result.supported, 4)
+        code = words_of(result.code)
+        # The intra branch is a patched b.ne over the eval result.
+        branches = [(i, w) for i, w in enumerate(code)
+                    if w >> 24 == 0x54 and (w & 0xF) == 1]
+        self.assertEqual(len(branches), 1)
+        idx, word = branches[0]
+        imm19 = struct.unpack("<i", struct.pack(
+            "<I", ((word >> 5) & 0x7FFFF) << 13))[0] >> 13
+        target_off = 4 * idx + 4 * imm19
+        # Target must land on the blr sequence (eval + skip + epilogue),
+        # i.e. after the li r3, 1 store.
+        li_store = code.index(arm64.a64_str_imm(8, 19, 3 * 8),
+                              code.index(arm64.a64_movz(8, 1)))
+        self.assertGreater(target_off, 4 * li_store)
+        self.assertEqual(code[target_off // 4], arm64.a64_movz(8, 1))
+
+    def test_bl_external_reloc(self):
+        pc = 0x1000
+        words = [b_form(0x100, lk=1), BLR]       # bl 0x1100
+        result = compile_function(words, pc)
+        self.assertEqual(result.supported, 2)
+        self.assertEqual(len(result.relocations), 1)
+        offset, symbol = result.relocations[0]
+        self.assertEqual(symbol, "_sub_00001100")
+        code = words_of(result.code)
+        self.assertEqual(code[offset // 4], 0x94000000)   # bl placeholder
+        # Guest LR set to pc + 4 before the call, args in x0/x1.
+        self.assertIn(arm64.a64_movz(8, pc + 4), code)
+        self.assertIn(arm64.a64_str_imm(8, 19, arm64.CTX_LR), code)
+        self.assertIn(arm64.a64_mov_reg(0, 19), code)
+        self.assertIn(arm64.a64_mov_reg(1, 20), code)
+
+    def test_tail_branch_external_reloc(self):
+        words = [b_form(0x200)]                  # b 0x1200 (tail)
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.relocations[0][1], "_sub_00001200")
+        code = words_of(result.code)
+        offset = result.relocations[0][0]
+        self.assertEqual(code[offset // 4], 0x14000000)
+        # Epilogue immediately precedes the tail branch (no ret).
+        self.assertEqual(code[offset // 4 - 2:offset // 4],
+                         list(arm64.EPILOGUE))
+
+    def test_unsupported_vmx_fpu_counted_and_brk(self):
+        lvx = x_form(31, 3, 4, 5, 103)           # lvx (VMX load)
+        fadd = 63 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | 21 << 1
+        words = [d_form(14, 3, 0, 1), lvx, fadd, BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.supported, 2)
+        self.assertEqual(len(result.unsupported), 2)
+        self.assertFalse(result.complete)
+        self.assertEqual([u[0] for u in result.unsupported],
+                         [0x1004, 0x1008])
+        self.assertIn("FPU", result.unsupported[1][2])
+        code = words_of(result.code)
+        self.assertEqual(code.count(arm64.a64_brk()), 2)
+
+    def test_bc_ctr_decrement(self):
+        # bdnz back to self: BO=16 (ignore CR, decrement, branch if != 0)
+        words = [d_form(14, 3, 3, -1), bc_form(16, 0, -4), BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.supported, 3)
+        code = words_of(result.code)
+        self.assertIn(arm64.a64_ldr_imm(9, 19, arm64.CTX_CTR), code)
+        self.assertIn(arm64.a64_add_imm(9, 9, 1, sub=True), code)
+        self.assertIn(arm64.a64_str_imm(9, 19, arm64.CTX_CTR), code)
+        self.assertIn(arm64.a64_cset(10, arm64.COND_NE), code)
+
+    def test_addic_ca_and_record(self):
+        words = [d_form(13, 3, 4, -1), BLR]      # addic. r3, r4, -1
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.supported, 2)
+        code = words_of(result.code)
+        self.assertIn(arm64.a64_reg(0xAB000000, 10, 9, 8), code)  # adds
+        self.assertIn(arm64.a64_cset(11, arm64.COND_CS), code)    # CA
+        self.assertIn(arm64.a64_str_imm(12, 19, arm64.CTX_XER, size=4), code)
+        self.assertIn(arm64.a64_cset(11, arm64.COND_LT), code)    # CR0 LT
+
+    def test_bctrl_indirect_reloc(self):
+        bctrl = 19 << 26 | 20 << 21 | 528 << 1 | 1
+        result = compile_function([bctrl, BLR], 0x1000)
+        self.assertEqual(result.supported, 2)
+        self.assertEqual([s for _o, s in result.relocations],
+                         ["_ppc_call_indirect"])
+        code = words_of(result.code)
+        self.assertIn(arm64.a64_ldr_imm(2, 19, arm64.CTX_CTR), code)
+
+    def test_padding_zero_word(self):
+        result = compile_function([0, d_form(14, 3, 0, 1), 0, BLR], 0x1000)
+        self.assertEqual(result.instructions, 4)
+        self.assertEqual(result.padding, 2)
+        self.assertEqual(result.supported, 2)
+        self.assertEqual(result.unsupported, [])
+
+    def test_intra_bl_needs_known_entry(self):
+        words = [b_form(8, lk=1), BLR, BLR]      # bl into own body
+        result = compile_function(words, 0x1000)
+        self.assertEqual(len(result.unsupported), 1)
+        known = compile_function(words, 0x1000, known_entries={0x1008})
+        self.assertEqual(known.unsupported, [])
+        self.assertEqual(known.relocations[0][1], "_sub_00001008")
+
+    def test_oe_form_unsupported(self):
+        add_o = x_form(31, 3, 4, 5, 266 + 512)   # addo r3, r4, r5
+        result = compile_function([add_o, BLR], 0x1000)
+        self.assertEqual(len(result.unsupported), 1)
+        self.assertIn("OE", result.unsupported[0][2])
+
+    def test_wide_coverage_sample(self):
+        """A spread of the supported integer core translates cleanly."""
+        words = [
+            d_form(15, 3, 0, 0x1234),            # lis r3, 0x1234
+            d_form(24, 3, 3, 0x5678),            # ori r3, r3, 0x5678
+            d_form(28, 4, 3, 0x00FF),            # andi. r4, r3, 0xff
+            x_form(31, 5, 3, 4, 266, rc=1),      # add. r5, r3, r4
+            x_form(31, 6, 5, 4, 40),             # subf r6, r5, r4
+            x_form(31, 7, 3, 4, 235),            # mullw r7, r3, r4
+            x_form(31, 8, 3, 4, 491),            # divw r8, r3, r4
+            x_form(31, 3, 9, 4, 24),             # slw r9, r3, r4
+            x_form(31, 3, 9, 5, 824),            # srawi r9, r3, 5
+            x_form(31, 3, 9, 0, 954),            # extsb r9, r3
+            x_form(31, 3, 9, 0, 26),             # cntlzw r9, r3
+            21 << 26 | 3 << 21 | 9 << 16 | 4 << 11 | 0 << 6 | 31 << 1,
+            # rlwinm r9, r3, 4, 0, 31
+            d_form(33, 3, 4, 16),                # lwzu r3, 16(r4)
+            d_form(37, 3, 4, 16),                # stwu r3, 16(r4)
+            58 << 26 | 3 << 21 | 4 << 16 | 8,    # ld r3, 8(r4)
+            62 << 26 | 3 << 21 | 4 << 16 | 8,    # std r3, 8(r4)
+            x_form(31, 3, 4, 5, 534),            # lwbrx r3, r4, r5
+            x_form(31, 3, 4, 5, 662),            # stwbrx r3, r4, r5
+            x_form(31, 3, 0, 0, 19),             # mfcr r3
+            x_form(31, 3, 8, 0, 339),            # mflr r3 (spr 8 swapped)
+            x_form(31, 3, 8, 0, 467),            # mtlr r3
+            BLR,
+        ]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual(result.supported, len(words))
+
+
+def parse_macho(data):
+    magic, cputype, _sub, filetype, ncmds, sizeofcmds, _flags, _res = \
+        struct.unpack_from("<IiiIIIII", data, 0)
+    cmds = []
+    off = 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, off)
+        cmds.append((cmd, off, size))
+        off += size
+    return magic, cputype, filetype, cmds, sizeofcmds
+
+
+class TestMachO(unittest.TestCase):
+    def setUp(self):
+        self.functions = {
+            0x1000: [d_form(14, 3, 0, 42), b_form(0xFC, lk=1), BLR],
+            0x1100: [d_form(32, 3, 4, 0), BLR],
+        }
+        self.obj, self.stats = write_macho_object(self.functions)
+
+    def test_header_and_commands(self):
+        magic, cputype, filetype, cmds, sizeofcmds = parse_macho(self.obj)
+        self.assertEqual(magic, 0xFEEDFACF)
+        self.assertEqual(cputype, 0x0100000C)
+        self.assertEqual(filetype, 1)                    # MH_OBJECT
+        self.assertEqual([c for c, _o, _s in cmds],
+                         [0x19, 0x32, 0x2, 0xB])         # seg/build/sym/dysym
+        seg_off = cmds[0][1]
+        sect = seg_off + 72
+        self.assertEqual(self.obj[sect:sect + 6], b"__text")
+        self.assertEqual(self.obj[sect + 16:sect + 22], b"__TEXT")
+        _addr, size, offset, align, reloff, nreloc, flags = \
+            struct.unpack_from("<QQIIIII", self.obj,
+                               sect + 32)
+        self.assertEqual(align, 2)
+        self.assertEqual(flags, 0x80000400)              # PURE|SOME instr
+        self.assertEqual(size, self.stats["code_size"])
+        self.assertEqual(self.obj[offset:offset + 4],
+                         struct.pack("<I", arm64.PROLOGUE[0]))
+        build_off = cmds[1][1]
+        _cmd, _size, platform, minos, _sdk, _ntools = \
+            struct.unpack_from("<IIIIII", self.obj, build_off)
+        self.assertEqual(platform, 2)                    # iOS
+        self.assertEqual(minos, 17 << 16)
+        self.assertGreater(reloff, 0)
+        self.assertEqual(nreloc, 1)
+
+    def test_symtab_and_relocations(self):
+        _magic, _cpu, _ft, cmds, _sz = parse_macho(self.obj)
+        sym_off_cmd = cmds[2][1]
+        _c, _s, symoff, nsyms, stroff, strsize = struct.unpack_from(
+            "<IIIIII", self.obj, sym_off_cmd)
+        symbols = []
+        for i in range(nsyms):
+            n_strx, n_type, n_sect, _desc, n_value = struct.unpack_from(
+                "<IBBHQ", self.obj, symoff + 16 * i)
+            end = self.obj.index(b"\x00", stroff + n_strx)
+            name = self.obj[stroff + n_strx:end].decode()
+            symbols.append((name, n_type, n_sect, n_value))
+        self.assertEqual([s[0] for s in symbols],
+                         ["_sub_00001000", "_sub_00001100"])
+        self.assertEqual(symbols[0][1], 0x0F)            # N_SECT|N_EXT
+        self.assertEqual(symbols[0][2], 1)
+        self.assertEqual(symbols[0][3], 0)
+        self.assertGreater(symbols[1][3], 0)
+        # Dysymtab: 2 defined, 0 undefined (bl target is defined here).
+        dysym = cmds[3][1]
+        fields = struct.unpack_from("<II" + "I" * 18, self.obj, dysym)
+        self.assertEqual(fields[4], 0)                   # iextdefsym
+        self.assertEqual(fields[5], 2)                   # nextdefsym
+        self.assertEqual(fields[6], 2)                   # iundefsym
+        self.assertEqual(fields[7], 0)                   # nundefsym
+        # Relocation: BRANCH26, pcrel, length 2, extern, symbol 1.
+        sect = cmds[0][1] + 72
+        reloff, nreloc = struct.unpack_from("<II", self.obj, sect + 56)
+        self.assertEqual(nreloc, 1)
+        r_address, r_info = struct.unpack_from("<iI", self.obj, reloff)
+        self.assertEqual(r_info & 0xFFFFFF, 1)
+        self.assertEqual((r_info >> 24) & 1, 1)          # pcrel
+        self.assertEqual((r_info >> 25) & 3, 2)          # length
+        self.assertEqual((r_info >> 27) & 1, 1)          # extern
+        self.assertEqual(r_info >> 28, 2)                # ARM64_RELOC_BRANCH26
+        text_off = struct.unpack_from("<I", self.obj, sect + 48)[0]
+        bl_word = struct.unpack_from("<I", self.obj,
+                                     text_off + r_address)[0]
+        self.assertEqual(bl_word, 0x94000000)
+
+    def test_undefined_symbols_and_stats(self):
+        obj, stats = write_macho_object(
+            {0x1000: [b_form(0x400, lk=1),
+                      19 << 26 | 20 << 21 | 528 << 1 | 1,   # bctrl
+                      BLR]})
+        self.assertEqual(stats["undefined_symbols"],
+                         ["_ppc_call_indirect", "_sub_00001400"])
+        self.assertEqual(stats["defined_symbols"], ["_sub_00001000"])
+        self.assertEqual(stats["relocations"], 2)
+        self.assertTrue(stats["complete"])
+        self.assertEqual(stats["object_size"], len(obj))
+
+    @unittest.skipUnless(shutil.which("llvm-objdump"),
+                         "llvm-objdump not available")
+    def test_llvm_objdump_disassembles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guest.o"
+            path.write_bytes(self.obj)
+            out = subprocess.run(
+                ["llvm-objdump", "-d", str(path)],
+                capture_output=True, text=True, check=True).stdout
+        self.assertIn("ret", out)
+        self.assertIn("_sub_00001000", out)
+
+    @unittest.skipUnless(shutil.which("clang") and shutil.which("ld.lld"),
+                         "clang/ld.lld not available")
+    def test_link_proof_ios_arm64(self):
+        stub = """
+            extern void sub_00001000(void *ctx, unsigned char *base);
+            void ppc_call_indirect(void *ctx, unsigned char *base,
+                                   unsigned target) {}
+            static char ctx[8192];
+            static unsigned char base[65536];
+            int main(void) { sub_00001000(ctx, base); return 0; }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "stub.c").write_text(stub)
+            (tmp / "guest.o").write_bytes(self.obj)
+            subprocess.run(
+                ["clang", "-target", "arm64-apple-ios17.0", "-c",
+                 str(tmp / "stub.c"), "-o", str(tmp / "stub.o")],
+                capture_output=True, text=True, check=True)
+            proc = subprocess.run(
+                ["ld.lld", "-flavor", "darwin", "-arch", "arm64",
+                 "-platform_version", "ios", "17.0", "17.0",
+                 "-e", "_main", str(tmp / "stub.o"), str(tmp / "guest.o"),
+                 "-o", str(tmp / "guest_exe")],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            magic = struct.unpack_from(
+                "<I", (tmp / "guest_exe").read_bytes(), 0)[0]
+            self.assertEqual(magic, 0xFEEDFACF)
+
+
+if __name__ == "__main__":
+    unittest.main()

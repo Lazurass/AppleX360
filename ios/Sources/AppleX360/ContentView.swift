@@ -727,7 +727,10 @@ struct ContentView: View {
                             }
                             // Lift is genuinely complete only at 0
                             // unimplemented; otherwise orange stop.
-                            // Compile stays orange: no clang on iOS.
+                            // Compile stays orange: the ARM64
+                            // backend emits arm64.o, but
+                            // unsupported instructions and the
+                            // unlinked runtime/HLE remain.
                             await uiStage(4, translated.unimplemented == 0 ? "done" : "stop")
                             let libraries = Hle.parseImports(
                                 xexURL: XexInfo.extractedXexURL(),
@@ -757,6 +760,29 @@ struct ContentView: View {
                             } else {
                                 await uiLog("[compile] runtime/manifest generation failed")
                             }
+                            // Direct ARM64 backend (no clang on
+                            // iOS): PPC -> AArch64 machine code ->
+                            // arm64.o + arm64-manifest.json.
+                            // Integer core only; unsupported
+                            // instructions emit BRK. Compile
+                            // stays orange either way — runtime/
+                            // HLE are not native-linked yet, so
+                            // arm64.o is not a playable build.
+                            if let arm64 = Arm64Backend.compile(
+                                url: peURL, info: pe,
+                                translated: translated) {
+                                await uiLog("[compile] ARM64 backend: \(arm64.supported)/\(arm64.instructions) instructions native (\(arm64.percent)%), \(arm64.unsupported) unsupported -> arm64.o (\(arm64.objectBytes) bytes) + arm64-manifest.json")
+                                if !arm64.topUnsupported.isEmpty {
+                                    await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
+                                }
+                                if arm64.unsupported > 0 {
+                                    await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet (FPU/VMX128 + rest) and runtime/HLE are not native-linked — arm64.o is not a playable build. No fake green.")
+                                } else {
+                                    await uiLog("[compile] Compile stays orange: integer core fully native, but runtime/HLE are not native-linked yet — arm64.o alone is not a playable build. No fake green.")
+                                }
+                            } else {
+                                await uiLog("[compile] ARM64 backend failed: no functions discovered or write failed")
+                            }
                             await uiStage(5, "stop")
                             if runtimeOK {
                                 await uiLog("[export] bundling compile export (hashing chunks)…")
@@ -771,8 +797,9 @@ struct ContentView: View {
                             // exported-player strategy): prebuilt
                             // guest template + GameData + manifest
                             // -> unsigned IPA, atomic + verified.
-                            // Compile stays orange (no clang, no
-                            // ARM64 backend yet); IPA is stamped
+                            // Compile stays orange (arm64.o
+                            // emitted, runtime/HLE unlinked);
+                            // IPA is stamped
                             // playable:false, adhoc-export.
                             switch OnDevicePackage.package(
                                 profile: profile, titleID: titleIDHex,

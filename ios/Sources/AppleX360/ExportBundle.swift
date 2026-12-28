@@ -87,6 +87,14 @@ enum ExportBundle {
         if hle != nil {
             sources.append(("hle.c", docs.appendingPathComponent("hle.c")))
         }
+        // Direct ARM64 backend output (integer core v1) rides
+        // along when present; absence never blocks the export.
+        for name in ["arm64.o", "arm64-manifest.json"] {
+            let url = docs.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) {
+                sources.append((name, url))
+            }
+        }
         for index in 0..<translated.chunks {
             let name = "lifted-\(index).c"
             sources.append((name, docs.appendingPathComponent(name)))
