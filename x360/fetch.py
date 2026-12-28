@@ -8,10 +8,11 @@ formats incl. DXT1/3/5 block decompression, texture-upload planning
 + source-hash cache, EDRAM resolve register decode + software
 resolve (clear / copy / MSAA box downsample into a tiled guest
 destination), index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
-packet payloads. Packed mips, cube/3D/stacked arrays, mip-chain
-upload and actual rasterization are NOT done here (EDRAM render-
-target / blend / depth-stencil register decode + a software
-blend/depth model ARE, mirroring the guest Metal RT) — unsupported
+packet payloads. Authored mip chains (incl. packed mip tails),
+cube faces (base + mips), viewport/scissor register decode, and
+EDRAM render-target / blend / depth-stencil decode + a software
+blend/depth model ARE done here, mirroring the guest Metal RT.
+3D/stacked arrays and actual rasterization are NOT — unsupported
 input raises FetchUnsupported instead of returning wrong pixels.
 Nothing in this module claims a frame was rendered.
 
@@ -339,48 +340,198 @@ def _dxt5_alpha(block):
     return [table[(bits >> (3 * i)) & 7] for i in range(16)]
 
 
-def decode_texture_rgba8(memory, fetch):
-    """2D texture (linear or tiled) -> (width, height, RGBA8 bytes),
-    swizzle and exp_adjust NOT applied (caller/Metal view swizzle
-    owns that; documented). Packed-mips/cube/3D/stacked raise
-    FetchUnsupported — no wrong pixels."""
+def _align(v, a):
+    return (v + a - 1) & ~(a - 1)
+
+
+def _log2_ceil(v):
+    return (v - 1).bit_length() if v > 1 else 0
+
+
+def _next_pow2(v):
+    return 1 << _log2_ceil(v)
+
+
+def packed_mip_level(width, height):
+    """First level in the packed mip tail (shorter side <= 16)."""
+    log2_size = min(_log2_ceil(width), _log2_ceil(height))
+    return log2_size - 4 if log2_size > 4 else 0
+
+
+def packed_mip_offset(fetch, level):
+    """(x_blocks, y_blocks) of a packed level in its tail, or None
+    when the level is not packed. Layout per Xenia
+    GetPackedMipOffset (BSD): first three packed levels step along
+    the shorter side, the rest along the longer side."""
+    if not fetch.packed_mips:
+        return None
+    log2_w, log2_h = _log2_ceil(fetch.width), _log2_ceil(fetch.height)
+    log2_size = min(log2_w, log2_h)
+    if log2_size > 4 + level:
+        return None
+    base = log2_size - 4 if log2_size > 4 else 0
+    packed = level - base
+    if packed < 3:
+        x, y = (0, 16 >> packed) if log2_w > log2_h \
+            else (16 >> packed, 0)
+    elif log2_w > log2_h:
+        x, y = (1 << (log2_w - base)) >> (packed - 2), 0
+    else:
+        x, y = 0, (1 << (log2_h - base)) >> (packed - 2)
+    if fetch.format not in TEXTURE_FORMATS:
+        raise FetchUnsupported(f"texture format {fetch.format}")
+    _, bw, bh, _ = TEXTURE_FORMATS[fetch.format]
+    return x // bw, y // bh
+
+
+def effective_mip_max(fetch):
+    """Last authored level present. No mip address = base only,
+    except a packed tail starting at level 0 (mips share the base
+    tail layout at mip_address; base tail is at base_address)."""
+    size_max = max(fetch.width, fetch.height).bit_length() - 1
+    packed0 = fetch.packed_mips and \
+        packed_mip_level(fetch.width, fetch.height) == 0
+    if not fetch.mip_address and not packed0:
+        return 0
+    return max(min(fetch.mip_max, size_max),
+               min(fetch.mip_min, size_max))
+
+
+def _check_texture(fetch):
     if not fetch.valid:
         raise FetchUnsupported(f"texture fetch slot {fetch.slot} "
                                f"type={fetch.type}")
-    if fetch.dimension != 1 or fetch.stacked or fetch.packed_mips:
+    if fetch.dimension not in (0, 1, 3) or fetch.stacked:
         raise FetchUnsupported(
-            f"texture dimension={fetch.dimension} stacked="
-            f"{fetch.stacked} packed_mips={fetch.packed_mips}")
+            f"texture dimension={fetch.dimension} "
+            f"stacked={fetch.stacked} (3D/stacked not decoded)")
     if fetch.format not in TEXTURE_FORMATS:
         raise FetchUnsupported(f"texture format {fetch.format}")
-    name, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
-    w, h = fetch.width, fetch.height
-    pitch = fetch.pitch_texels or w
-    blocks_x = (pitch + bw - 1) // bw
-    rows = (h + bh - 1) // bh
+    if fetch.mip_min > 0:
+        raise FetchUnsupported(
+            f"mip_min={fetch.mip_min} base level absent")
+
+
+def _level_stride(fetch, level, is_base):
+    """(row_pitch_bytes, z_rows, array_stride_bytes) for a stored
+    level. Mip strides come from the base size rounded up to
+    powers of two, pitch/height aligned to 32 blocks, linear mip
+    rows to 256 bytes, array layers to 4 KB (Xenia guest layout)."""
+    _, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
+    if is_base:
+        pitch_unaligned = fetch.pitch_texels or fetch.width
+        height_unaligned = fetch.height
+    else:
+        pitch_unaligned = max(_next_pow2(fetch.width) >> level, 1)
+        height_unaligned = max(_next_pow2(fetch.height) >> level, 1)
+    row_blocks = _align(_align(pitch_unaligned, bw) // bw, 32)
+    row_bytes = row_blocks * bb
+    if not fetch.tiled and not is_base:
+        row_bytes = _align(row_bytes, 256)
+    z_rows = _align(_align(height_unaligned, bh) // bh, 32) \
+        if fetch.dimension != 0 else 1
+    return row_bytes, z_rows, _align(row_bytes * z_rows, 4096)
+
+
+@dataclass
+class TextureLevelLayout:
+    level: int
+    face: int
+    width: int
+    height: int
+    address: int          # guest physical
+    pitch_texels: int
+    offset_x_blocks: int  # packed-tail offset, else 0
+    offset_y_blocks: int
+    array_stride: int     # bytes between faces/layers
+
+
+def texture_level_layout(fetch, level, face=0):
+    """Guest layout of one mip level / cube face. Level 0 at
+    base_address (faces array_stride apart); levels >= 1 at
+    mip_address, level-major (all faces of a level, then the
+    next), each stored level 4 KB aligned. Packed levels share
+    the tail stored at the packed level (level 0 packed: base
+    tail at base_address, mip tail at mip_address)."""
+    _check_texture(fetch)
+    faces = 6 if fetch.dimension == 3 else 1
+    if not 0 <= face < faces:
+        raise FetchUnsupported(f"cube face {face}")
+    if level < 0 or level > effective_mip_max(fetch):
+        raise FetchUnsupported(
+            f"mip level {level} > {effective_mip_max(fetch)}")
+    _, bw, _, bb = TEXTURE_FORMATS[fetch.format]
+    packed_level = packed_mip_level(fetch.width, fetch.height) \
+        if fetch.packed_mips else None
+    offset = packed_mip_offset(fetch, level) or (0, 0)
+    if level == 0:
+        _, _, stride = _level_stride(fetch, 0, True)
+        return TextureLevelLayout(
+            0, face, fetch.width, fetch.height,
+            fetch.base_address + face * stride,
+            fetch.pitch_texels or fetch.width,
+            offset[0], offset[1], stride)
+    stored = min(level, packed_level) if packed_level is not None \
+        else level
+    # Packed tail at level 0 is stored as a second level-0 layout
+    # at mip_address (pitch from power-of-two size, not fetch).
+    row_bytes, _, stride = _level_stride(fetch, stored, False)
+    region_offset = sum(
+        _level_stride(fetch, l, False)[2] * faces
+        for l in range(1, stored))
+    return TextureLevelLayout(
+        level, face, max(fetch.width >> level, 1),
+        max(fetch.height >> level, 1),
+        fetch.mip_address + region_offset + face * stride,
+        row_bytes // bb * bw, offset[0], offset[1], stride)
+
+
+def _level_element_offsets(fetch, layout):
+    """Element indices (blocks) of visible blocks, row-major."""
+    _, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
+    blocks_x = (layout.pitch_texels + bw - 1) // bw
+    rows = (layout.height + bh - 1) // bh
     if fetch.tiled:
         if bb not in (1, 2, 4, 8, 16):
-            raise FetchUnsupported(f"tiled texture format {name} "
-                                   f"element {bb}B not power of two")
-        log_bpp = bb.bit_length() - 1
-        # Element pitch: texel pitch converted to blocks, aligned
-        # to the 32-element macro tile.
+            raise FetchUnsupported(
+                f"tiled texture format {fetch.format} "
+                f"element {bb}B not power of two")
         elem_pitch = max(32, (blocks_x + 31) & ~31)
-        offsets = [tiled_offset_2d(bx, by, elem_pitch, log_bpp)
-                   for by in range(rows) for bx in range(blocks_x)]
-        need = (max(offsets) + 1) * bb if offsets else 0
-    else:
-        offsets = None
-        need = blocks_x * rows * bb
-    raw = bytes(memory[fetch.base_address:fetch.base_address + need])
+        log_bpp = bb.bit_length() - 1
+        return blocks_x, rows, [
+            tiled_offset_2d(bx + layout.offset_x_blocks,
+                            by + layout.offset_y_blocks,
+                            elem_pitch, log_bpp)
+            for by in range(rows) for bx in range(blocks_x)]
+    return blocks_x, rows, [
+        (by + layout.offset_y_blocks) * blocks_x
+        + bx + layout.offset_x_blocks
+        for by in range(rows) for bx in range(blocks_x)]
+
+
+def _level_extent(fetch, layout):
+    _, _, _, bb = TEXTURE_FORMATS[fetch.format]
+    _, _, offsets = _level_element_offsets(fetch, layout)
+    return (max(offsets) + 1) * bb if offsets else 0
+
+
+def decode_texture_level_rgba8(memory, fetch, level=0, face=0):
+    """One mip level / cube face (linear or tiled, incl. packed
+    tail offsets) -> (width, height, RGBA8 bytes). Swizzle and
+    exp_adjust NOT applied (MSL tfetch owns that; documented)."""
+    layout = texture_level_layout(fetch, level, face)
+    name, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
+    w, h = layout.width, layout.height
+    blocks_x, rows, offsets = _level_element_offsets(fetch, layout)
+    need = (max(offsets) + 1) * bb if offsets else 0
+    raw = bytes(memory[layout.address:layout.address + need])
     if len(raw) < need:
         raise FetchUnsupported("texture past memory image")
     raw = swap_bytes(raw, fetch.endian)
     out = bytearray(w * h * 4)
     for by in range(rows):
         for bx in range(blocks_x):
-            elem = offsets[by * blocks_x + bx] if offsets is not None \
-                else by * blocks_x + bx
+            elem = offsets[by * blocks_x + bx]
             block = raw[elem * bb:(elem + 1) * bb]
             if bw == 4:  # DXT family
                 if fetch.format in (18, 51):
@@ -422,6 +573,26 @@ def decode_texture_rgba8(memory, fetch):
                              for c in v)
                 out[(y * w + x) * 4:(y * w + x) * 4 + 4] = rgba
     return w, h, bytes(out)
+
+
+def decode_texture_rgba8(memory, fetch):
+    """Base level (cube face 0) -> (width, height, RGBA8)."""
+    return decode_texture_level_rgba8(memory, fetch, 0, 0)
+
+
+def decode_texture_mip_chain(memory, fetch, face=0):
+    """[(width, height, RGBA8)] for levels 0..effective_mip_max."""
+    return [decode_texture_level_rgba8(memory, fetch, level, face)
+            for level in range(effective_mip_max(fetch) + 1)]
+
+
+def decode_texture_cube_rgba8(memory, fetch):
+    """[[level images] x 6 faces]; dimension must be cube (3)."""
+    if fetch.dimension != 3:
+        raise FetchUnsupported(
+            f"cube decode dimension={fetch.dimension}")
+    return [decode_texture_mip_chain(memory, fetch, face)
+            for face in range(6)]
 
 
 # ---- PM4 draw / constants --------------------------------------------
@@ -548,41 +719,40 @@ def tiled_offset_2d(x, y, pitch, log_bpp):
             + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)) >> log_bpp
 
 
+def texture_source_ranges(fetch):
+    """[(address, extent_bytes)] per face/level referenced by the
+    upload (packed levels overlap inside their tail; extents are
+    the bytes each level reads). Raises FetchUnsupported for
+    3D/stacked/unknown formats / absent base."""
+    _check_texture(fetch)
+    faces = 6 if fetch.dimension == 3 else 1
+    ranges = []
+    for face in range(faces):
+        for level in range(effective_mip_max(fetch) + 1):
+            layout = texture_level_layout(fetch, level, face)
+            ranges.append((layout.address,
+                           _level_extent(fetch, layout)))
+    return ranges
+
+
 def texture_source_size(fetch):
-    """Guest bytes the base level occupies (linear or tiled), or
-    raise FetchUnsupported for formats/layouts not decoded."""
-    if not fetch.valid:
-        raise FetchUnsupported(f"texture fetch slot {fetch.slot}")
-    if fetch.dimension != 1 or fetch.stacked or fetch.packed_mips:
-        raise FetchUnsupported("texture dimension/stacked/packed_mips")
-    if fetch.format not in TEXTURE_FORMATS:
-        raise FetchUnsupported(f"texture format {fetch.format}")
-    _, bw, bh, bb = TEXTURE_FORMATS[fetch.format]
-    pitch = fetch.pitch_texels or fetch.width
-    blocks_x = (pitch + bw - 1) // bw
-    rows = (fetch.height + bh - 1) // bh
-    if not fetch.tiled:
-        return blocks_x * rows * bb
-    if bb not in (1, 2, 4, 8, 16):
-        raise FetchUnsupported("tiled element not power of two")
-    elem_pitch = max(32, (blocks_x + 31) & ~31)
-    log_bpp = bb.bit_length() - 1
-    last = max(tiled_offset_2d(bx, by, elem_pitch, log_bpp)
-               for by in range(rows) for bx in range(blocks_x))
-    return (last + 1) * bb
+    """Sum of per-level source extents (see ranges; packed-tail
+    overlaps counted per level, so this is bytes referenced, not
+    the allocation size)."""
+    return sum(size for _, size in texture_source_ranges(fetch))
 
 
 def texture_source_hash(memory, fetch):
-    """FNV-1a over the base-level source bytes: upload-cache key
-    part that catches in-place guest writes (resolve destinations
-    reused as textures)."""
-    size = texture_source_size(fetch)
-    raw = bytes(memory[fetch.base_address:fetch.base_address + size])
-    if len(raw) < size:
-        raise FetchUnsupported("texture past memory image")
+    """FNV-1a over every face/level source extent: upload-cache
+    key part that catches in-place guest writes (resolve
+    destinations reused as textures, mip tail writes)."""
     h = 2166136261
-    for b in raw:
-        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    for addr, size in texture_source_ranges(fetch):
+        raw = bytes(memory[addr:addr + size])
+        if len(raw) < size:
+            raise FetchUnsupported("texture past memory image")
+        for b in raw:
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
     return h
 
 
@@ -595,32 +765,37 @@ class TextureUploadPlan:
     format: int
     tiled: bool
     source_bytes: int
-    unsupported: tuple  # e.g. ("mip-chain",) — counted, not faked
+    unsupported: tuple  # counted notes, not faked features
+    mip_levels: int = 1
+    faces: int = 1      # 6 for cube, else 1
+    dimension: int = 1
 
 
 def texture_upload_plan(fetch):
-    """Base-level upload plan. Mip chains are NOT uploaded yet:
-    when mip_max > mip_min the plan says so in unsupported instead
-    of pretending the chain exists."""
+    """Upload plan: authored mip chain + cube faces included.
+    3D/stacked/absent-base raise FetchUnsupported (counted by
+    caller, placeholder bound) instead of pretending."""
     size = texture_source_size(fetch)
     unsupported = []
-    if fetch.mip_max > fetch.mip_min:
-        unsupported.append("mip-chain")
     if fetch.exp_adjust:
         unsupported.append("exp-adjust-in-decode")  # MSL applies it
-    key = (fetch.base_address, fetch.width, fetch.height,
-           fetch.format, fetch.tiled, fetch.endian,
-           fetch.pitch_texels, fetch.swizzle)
-    return TextureUploadPlan(fetch.slot, key, fetch.width,
-                             fetch.height, fetch.format, fetch.tiled,
-                             size, tuple(unsupported))
+    key = (fetch.base_address, fetch.mip_address, fetch.width,
+           fetch.height, fetch.format, fetch.tiled, fetch.endian,
+           fetch.pitch_texels, fetch.swizzle, fetch.dimension,
+           fetch.packed_mips, effective_mip_max(fetch))
+    return TextureUploadPlan(
+        fetch.slot, key, fetch.width, fetch.height, fetch.format,
+        fetch.tiled, size, tuple(unsupported),
+        mip_levels=effective_mip_max(fetch) + 1,
+        faces=6 if fetch.dimension == 3 else 1,
+        dimension=fetch.dimension)
 
 
 class TextureUploadCache:
-    """Content-keyed upload cache: same fetch constant + same source
-    hash = hit (no re-upload); guest writes (resolve) change the
-    hash and force re-upload. Unsupported fetches raise and are
-    counted, never cached as placeholder success."""
+    """Content-keyed upload cache: same fetch constant + same
+    source hash (all faces/levels) = hit; guest writes change
+    the hash and force re-upload. Unsupported fetches raise and
+    are counted, never cached as placeholder success."""
 
     def __init__(self):
         self._entries = {}
@@ -629,7 +804,8 @@ class TextureUploadCache:
         self.unsupported = 0
 
     def get_or_upload(self, memory, fetch, uploader):
-        """uploader(plan, w, h, rgba8) -> host texture handle."""
+        """uploader(plan, faces) -> handle, where faces is
+        [[(w, h, rgba8) per level] per face] (1 face unless cube)."""
         try:
             plan = texture_upload_plan(fetch)
             digest = texture_source_hash(memory, fetch)
@@ -640,8 +816,11 @@ class TextureUploadCache:
         if key in self._entries:
             self.hits += 1
             return self._entries[key], True
-        w, h, rgba = decode_texture_rgba8(memory, fetch)
-        handle = uploader(plan, w, h, rgba)
+        if fetch.dimension == 3:
+            faces = decode_texture_cube_rgba8(memory, fetch)
+        else:
+            faces = [decode_texture_mip_chain(memory, fetch)]
+        handle = uploader(plan, faces)
         self._entries[key] = handle
         self.uploads += 1
         return handle, False
@@ -798,10 +977,13 @@ def software_resolve(memory, resolve, src_rgba8=None, src_w=0,
 
 # ---- EDRAM render target / blend / depth state ---------------------
 # Register indices (Xenia numbering). The draw hook in generated
-# hle.c snapshots these 16 dwords per draw (state_regs, in this
+# hle.c snapshots these 27 dwords per draw (state_regs, in this
 # order): surface, color0..3 info, depth info, depth control,
 # blend control RT0, color mask, blend factor RGBA (float bits),
-# stencil ref/mask, mode control, color control. Guest shell
+# stencil ref/mask, mode control, color control, PA_CL_VTE_CNTL,
+# PA_CL_VPORT_XSCALE..ZOFFSET (6 float-bit dwords),
+# PA_SU_SC_MODE_CNTL, PA_SC_WINDOW_OFFSET,
+# PA_SC_WINDOW_SCISSOR_TL/BR. Guest shell
 # (GuestRaster.swift / MetalGuestView.swift) decodes the same
 # layout into a cached Metal EDRAM color+depth target, pipeline
 # blend/write-mask state and a depth-stencil state. Only RT0 is
@@ -813,7 +995,14 @@ REG_RB_STENCILREFMASK = 0x210D
 REG_RB_DEPTHCONTROL = 0x2200
 REG_RB_BLENDCONTROL0 = 0x2201
 REG_RB_COLORCONTROL = 0x2202
-STATE_SNAPSHOT_DWORDS = 16
+REG_PA_SC_WINDOW_OFFSET = 0x2080
+REG_PA_SC_WINDOW_SCISSOR_TL = 0x2081
+REG_PA_SC_WINDOW_SCISSOR_BR = 0x2082
+REG_PA_CL_VPORT_XSCALE = 0x210F  # +1 XOFFSET +2 YSCALE +3 YOFFSET
+                                 # +4 ZSCALE +5 ZOFFSET (float bits)
+REG_PA_SU_SC_MODE_CNTL = 0x2205
+REG_PA_CL_VTE_CNTL = 0x2206
+STATE_SNAPSHOT_DWORDS = 27
 EDRAM_MODE_COLOR_DEPTH = 4
 EDRAM_MODE_DEPTH_ONLY = 5
 
@@ -890,6 +1079,14 @@ class RenderState:
     stencil_write_mask: int
     alpha_test_enable: bool  # RB_COLORCONTROL bit 3 (not applied)
     alpha_func: str
+    # Viewport / scissor (PA_*)
+    vte_cntl: int            # PA_CL_VTE_CNTL enables bits 0-5
+    viewport_scale: tuple    # (x, y, z) effective (disabled = 1)
+    viewport_offset: tuple   # (x, y, z) effective (disabled = 0,
+                             # + window offset when enabled)
+    window_offset: tuple     # PA_SC_WINDOW_OFFSET signed 15-bit
+    scissor_tl: tuple        # window scissor, offset applied
+    scissor_br: tuple        # exclusive bottom-right
 
     @property
     def samples(self):
@@ -919,6 +1116,43 @@ class RenderState:
     def depth_key(self):
         return (self.depth_base, self.surface_pitch, self.msaa)
 
+    @property
+    def viewport_xy_enabled(self):
+        return self.vte_cntl & 0xF == 0xF
+
+    def host_viewport(self, target_w, target_h):
+        """Metal viewport (x, y, w, h, znear, zfar) or None when
+        the guest viewport cannot be expressed as one: VTE XY
+        scale/offset not all enabled (position may already be
+        window-space — shell counts it, never guesses), non-finite
+        or zero scale, or flipped X / non-flipped Y (Metal
+        viewport extents are positive; guest Y scale is normally
+        negative). Z maps guest depth = scale*ndc + offset."""
+        import math
+        if not self.viewport_xy_enabled:
+            return None
+        sx, sy, sz = self.viewport_scale
+        ox, oy, oz = self.viewport_offset
+        if not all(math.isfinite(v) for v in
+                   (sx, sy, sz, ox, oy, oz)):
+            return None
+        if sx <= 0 or sy >= 0:
+            return None
+        znear = min(max(oz, 0.0), 1.0)
+        zfar = min(max(oz + sz, 0.0), 1.0)
+        return (ox - sx, oy + sy, 2 * sx, -2 * sy, znear, zfar)
+
+    def scissor_rect(self, target_w, target_h):
+        """Window scissor clamped to the target: (x, y, w, h).
+        Empty rect (w or h 0) means the draw is fully scissored.
+        Screen scissor is not captured (register index not
+        verified), so this is window scissor only — documented."""
+        x0 = min(max(self.scissor_tl[0], 0), target_w)
+        y0 = min(max(self.scissor_tl[1], 0), target_h)
+        x1 = min(max(self.scissor_br[0], x0), target_w)
+        y1 = min(max(self.scissor_br[1], y0), target_h)
+        return (x0, y0, x1 - x0, y1 - y0)
+
 
 def _stencil_face(word):
     return StencilFace(
@@ -941,7 +1175,7 @@ def _blend_op(code):
 
 
 def decode_render_state(state_regs):
-    """Decode the 16-dword draw state snapshot (order above).
+    """Decode the 27-dword draw state snapshot (order above).
     Unknown blend factor/op codes raise FetchUnsupported so the
     caller counts the draw skipped instead of blending wrong."""
     if len(state_regs) != STATE_SNAPSHOT_DWORDS:
@@ -951,6 +1185,24 @@ def decode_render_state(state_regs):
     r = [v & 0xFFFFFFFF for v in state_regs]
     surface, color = r[0], r[1:5]
     depth_info, depth_ctl, blend_ctl = r[5], r[6], r[7]
+    def f32(v):
+        return struct.unpack("<f", struct.pack("<I", v))[0]
+    def s15(v):
+        return v - 0x8000 if v & 0x4000 else v
+    vte = r[16]
+    scale = tuple(f32(r[17 + 2 * i]) if vte >> (2 * i) & 1 else 1.0
+                  for i in range(3))
+    offset = [f32(r[18 + 2 * i]) if vte >> (2 * i + 1) & 1 else 0.0
+              for i in range(3)]
+    win_off = (s15(r[24] & 0x7FFF), s15((r[24] >> 16) & 0x7FFF))
+    if r[23] >> 16 & 1:  # vtx_window_offset_enable
+        offset[0] += win_off[0]
+        offset[1] += win_off[1]
+    sc_tl = (r[25] & 0x7FFF, (r[25] >> 16) & 0x7FFF)
+    sc_br = (r[26] & 0x7FFF, (r[26] >> 16) & 0x7FFF)
+    if not r[25] >> 31:  # window_offset_disable clear
+        sc_tl = (sc_tl[0] + win_off[0], sc_tl[1] + win_off[1])
+        sc_br = (sc_br[0] + win_off[0], sc_br[1] + win_off[1])
     front = _stencil_face(depth_ctl >> 8)
     back = (_stencil_face(depth_ctl >> 20)
             if depth_ctl & 0x80 else front)
@@ -982,11 +1234,14 @@ def decode_render_state(state_regs):
         stencil_read_mask=(r[13] >> 8) & 0xFF,
         stencil_write_mask=(r[13] >> 16) & 0xFF,
         alpha_test_enable=bool(r[15] & 8),
-        alpha_func=COMPARE_FUNCS[r[15] & 7])
+        alpha_func=COMPARE_FUNCS[r[15] & 7],
+        vte_cntl=vte, viewport_scale=scale,
+        viewport_offset=tuple(offset), window_offset=win_off,
+        scissor_tl=sc_tl, scissor_br=sc_br)
 
 
 def state_snapshot_from_regs(regs):
-    """Build the 16-dword snapshot from a register file mapping /
+    """Build the 27-dword snapshot from a register file mapping /
     sequence (same order hle.c emits)."""
     idx = [REG_RB_SURFACE_INFO, *REG_RB_COLOR_INFO_REGS,
            REG_RB_DEPTH_INFO, REG_RB_DEPTHCONTROL,
@@ -994,7 +1249,11 @@ def state_snapshot_from_regs(regs):
            REG_RB_BLEND_RED, REG_RB_BLEND_RED + 1,
            REG_RB_BLEND_RED + 2, REG_RB_BLEND_RED + 3,
            REG_RB_STENCILREFMASK, REG_RB_MODE_CONTROL,
-           REG_RB_COLORCONTROL]
+           REG_RB_COLORCONTROL, REG_PA_CL_VTE_CNTL,
+           *[REG_PA_CL_VPORT_XSCALE + i for i in range(6)],
+           REG_PA_SU_SC_MODE_CNTL, REG_PA_SC_WINDOW_OFFSET,
+           REG_PA_SC_WINDOW_SCISSOR_TL,
+           REG_PA_SC_WINDOW_SCISSOR_BR]
     return [regs[i] & 0xFFFFFFFF for i in idx]
 
 

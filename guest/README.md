@@ -11,9 +11,10 @@ per-draw per-stage uniforms from each draw's constant snapshot
 (VS ALU window to the vertex buffer, PS window to fragment,
 bool/loop/fetch shared), uploads textures from each draw's
 fetch-constant snapshot
-(`GuestTexture.swift`: tiled untile + DXT decode, content-hash
-cache, base level only — unsupported slots bind a placeholder
-and are counted), renders draws into a cached host EDRAM
+(`GuestTexture.swift`: tiled untile + DXT decode, authored mip
+chains incl. packed tails + cube faces, content-hash cache
+over all faces/levels — unsupported slots bind a placeholder
+and are counted; tfetch 1D/2D/cube sample bound arrays), renders draws into a cached host EDRAM
 color+depth target (keyed by RB_COLOR_INFO/RB_DEPTH_INFO base +
 format, RB_SURFACE_INFO pitch/MSAA; RT0 only) with
 RB_BLENDCONTROL0 blend + RB_COLOR_MASK write mask in the
@@ -23,10 +24,14 @@ counted), executes draws/resolves in guest issue order
 (resolve copies the EDRAM target into the tiled guest dest,
 then clears color/depth when asked; depth-source and
 non-8_8_8_8 dest counted skipped), and presents tiled
-frontbuffers untiled (linear assumed BGRA8). RT height comes
-from the present size (else 720) — scissor/viewport/cull/
-alpha-test are not captured yet, and EDRAM tile aliasing
-across pitch/MSAA views is not modelled.
+frontbuffers untiled (linear assumed BGRA8). Guest viewport
+(PA_CL_VPORT_*/VTE) and window scissor (PA_SC_WINDOW_*) apply
+per draw (inexpressible/empty skipped + counted, unset =
+full target counted); RT height is max(present, scissor
+bottom, viewport bottom) else 720. Screen scissor/cull/
+alpha-test are not captured yet, per-fetch sampler state is
+not modelled (one linear+mip sampler), and EDRAM tile
+aliasing across pitch/MSAA views is not modelled.
 The shell is honest about that on screen.
 
 Ships in the template:

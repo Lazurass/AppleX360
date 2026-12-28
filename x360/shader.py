@@ -8,7 +8,7 @@ for the common ALU/fetch surface. Fetch helpers are real MSL now
 buffer using the fetch constants in XenosUniforms (float/half
 formats exact; packed formats unsigned-normalized approximation,
 counted unsupported because signed/normalized instruction flags are
-not decoded yet), tfetch 2D samples a bound texture array and
+not decoded yet), tfetch 1D/2D/cube samples bound texture arrays and
 applies fetch-constant swizzle + exponent adjust (other dimensions
 counted unsupported). Unknown opcodes emit a loud comment and flip
 ok=False. MSL is still uncompiled by Metal until a guest build
@@ -567,6 +567,14 @@ class _Emitter:
                 expr = (f"xenos_tex_result(tex[{f.const_index}]"
                         f".sample(samp, r[{f.src}].xy), u, "
                         f"{f.const_index})")
+            elif f.dimension == 0:  # 1D uploaded as 2D height 1
+                expr = (f"xenos_tex_result(tex[{f.const_index}]"
+                        f".sample(samp, float2(r[{f.src}].x, 0.5)), "
+                        f"u, {f.const_index})")
+            elif f.dimension == 3:  # cube direction in r.xyz
+                expr = (f"xenos_tex_result(tex_cube[{f.const_index}]"
+                        f".sample(samp, r[{f.src}].xyz), u, "
+                        f"{f.const_index})")
             else:
                 self.stats.unsupported.append(
                     f"tfetch-dim{f.dimension}")
@@ -708,6 +716,7 @@ def translate(dwords, pixel):
     bindings = ("    constant XenosUniforms &u [[buffer(0)]],\n"
                 "    device const uint *guest_mem [[buffer(1)]],\n"
                 "    array<texture2d<float>, 32> tex [[texture(0)]],\n"
+                "    array<texturecube<float>, 32> tex_cube [[texture(32)]],\n"
                 "    sampler samp [[sampler(0)]]) {\n")
     if pixel:
         sig = (f"{kind} float4 {name}(\n"

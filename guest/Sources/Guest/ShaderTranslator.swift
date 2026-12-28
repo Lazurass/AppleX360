@@ -8,7 +8,7 @@ import Foundation
 /// Fetch helpers are real MSL (raster/fetch stage): vfetch reads
 /// guest memory via fetch constants (float/half exact, packed
 /// unsigned-normalized approximation counted in `unsupported`),
-/// tfetch 2D samples a bound texture array with fetch-constant
+/// tfetch 1D/2D/cube samples bound texture arrays with fetch-constant
 /// swizzle/exp-adjust (other dimensions counted). MSL uncompiled
 /// by Metal until a guest build runs it.
 /// Unknown opcodes emit loud comments, never fake results.
@@ -441,6 +441,13 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
                 if bits(w[2], 16, 2) == 1 {  // 2D
                     expr = "xenos_tex_result(tex[\(slot)]"
                         + ".sample(samp, r[\(src)].xy), u, \(slot))"
+                } else if bits(w[2], 16, 2) == 0 {  // 1D as 2D h=1
+                    expr = "xenos_tex_result(tex[\(slot)]"
+                        + ".sample(samp, float2(r[\(src)].x, 0.5)), "
+                        + "u, \(slot))"
+                } else if bits(w[2], 16, 2) == 3 {  // cube
+                    expr = "xenos_tex_result(tex_cube[\(slot)]"
+                        + ".sample(samp, r[\(src)].xyz), u, \(slot))"
                 } else {
                     unsupported.append("tfetch-dim\(bits(w[2], 16, 2))")
                     expr = "float4(0) /* UNSUPPORTED tfetch dimension */"
@@ -541,6 +548,7 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
             constant XenosUniforms &u [[buffer(0)]],
             device const uint *guest_mem [[buffer(1)]],
             array<texture2d<float>, 32> tex [[texture(0)]],
+            array<texturecube<float>, 32> tex_cube [[texture(32)]],
             sampler samp [[sampler(0)]]) {
         """
         var msl = mslHeader + "\(kind) \(pixel ? "float4" : "XenosVarying") \(name)(\n"

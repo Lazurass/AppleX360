@@ -107,7 +107,7 @@ class ShaderTest(unittest.TestCase):
         self.assertIn("vfetch-packed-approx6", stats.unsupported)
         self.assertIn("case 6:", msl)  # helper still decodes it
 
-    def test_tfetch_2d_supported_cube_counted(self):
+    def test_tfetch_2d_cube_1d_supported_3d_counted(self):
         w0 = 1 | (0 << 5) | (2 << 12) | (3 << 20)
         w1 = 0 | (1 << 3) | (2 << 6) | (3 << 9)
         msl, stats = translate(program([[w0, w1, 1 << 16]], 1),
@@ -116,8 +116,18 @@ class ShaderTest(unittest.TestCase):
         self.assertIn("tex[3].sample(samp, r[0].xy)", msl)
         self.assertIn("xenos_tex_result", msl)
         msl, stats = translate(program([[w0, w1, 3 << 16]], 1),
-                               pixel=True)  # cube: not built
-        self.assertIn("tfetch-dim3", stats.unsupported)
+                               pixel=True)  # cube
+        self.assertTrue(stats.ok, stats.unsupported)
+        self.assertIn("tex_cube[3].sample(samp, r[0].xyz)", msl)
+        self.assertIn("array<texturecube<float>, 32> tex_cube "
+                      "[[texture(32)]]", msl)
+        msl, stats = translate(program([[w0, w1, 0]], 1),
+                               pixel=True)  # 1D as 2D height 1
+        self.assertTrue(stats.ok, stats.unsupported)
+        self.assertIn("float2(r[0].x, 0.5)", msl)
+        msl, stats = translate(program([[w0, w1, 2 << 16]], 1),
+                               pixel=True)  # 3D: not built
+        self.assertIn("tfetch-dim2", stats.unsupported)
 
     def test_swizzle_relative(self):
         # .wzyx fields: 3,1,3,1 -> 0x77

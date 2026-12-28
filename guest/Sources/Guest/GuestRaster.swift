@@ -12,8 +12,8 @@ import Foundation
 /// preserved: a resolve copies the EDRAM target the preceding
 /// draws rendered, then optionally clears it) for MetalGuestView
 /// to encode/execute; draws carry fetch-constant + uniform +
-/// 16-dword render-state snapshots (surface/color/depth info,
-/// blend/depth/stencil control — layout mirrors hle.c and
+/// 27-dword render-state snapshots (surface/color/depth info,
+/// blend/depth/stencil control, viewport/scissor — layout mirrors hle.c and
 /// x360/fetch.py decode_render_state). Present stores the
 /// frontbuffer descriptor (tiled frontbuffers are untiled; linear
 /// assumed BGRA8). Skips are counted, never faked as rendered.
@@ -34,7 +34,7 @@ final class GuestRasterState {
         // 2088 dwords: [0..<1024] VS ALU, [1024..<2048] PS ALU,
         // [2048..<2056] bools, [2056..<2088] loops.
         var constRegs: [UInt32]
-        var stateRegs: [UInt32]  // 16 dwords, see RenderState
+        var stateRegs: [UInt32]  // 27 dwords, see RenderState
         var state: RenderState? {
             RenderState.decode(stateRegs)
         }
@@ -58,6 +58,12 @@ final class GuestRasterState {
         var stencilReadMask: UInt32
         var stencilWriteMask: UInt32
         var alphaTestEnable: Bool
+        var vteCntl: UInt32
+        var viewportScale: [Float]   // xyz effective
+        var viewportOffset: [Float]  // xyz effective (+win offset)
+        var windowOffset: (x: Int, y: Int)
+        var scissorTL: (x: Int, y: Int)  // offset applied
+        var scissorBR: (x: Int, y: Int)  // exclusive
 
         var samples: Int { [1, 2, 4, 4][msaa] }
         var depthOnly: Bool { edramMode == 5 }
@@ -87,8 +93,64 @@ final class GuestRasterState {
             "\(depthBase)/\(surfacePitch)x\(height)/\(samples)"
         }
 
+        var viewportXYEnabled: Bool { vteCntl & 0xF == 0xF }
+        /// Metal viewport or nil when not expressible (VTE XY not
+        /// all enabled, non-finite/zero, flipped X / non-flipped
+        /// Y). Mirror of fetch.py host_viewport.
+        func hostViewport()
+            -> (x: Double, y: Double, w: Double, h: Double,
+                znear: Double, zfar: Double)? {
+            guard viewportXYEnabled else { return nil }
+            let sx = Double(viewportScale[0])
+            let sy = Double(viewportScale[1])
+            let sz = Double(viewportScale[2])
+            let ox = Double(viewportOffset[0])
+            let oy = Double(viewportOffset[1])
+            let oz = Double(viewportOffset[2])
+            guard [sx, sy, sz, ox, oy, oz].allSatisfy({ $0.isFinite }),
+                  sx > 0, sy < 0 else { return nil }
+            return (ox - sx, oy + sy, 2 * sx, -2 * sy,
+                    min(max(oz, 0), 1), min(max(oz + sz, 0), 1))
+        }
+        /// Window scissor clamped to target; empty = fully out.
+        /// Screen scissor not captured (documented).
+        func scissorRect(targetW: Int, targetH: Int)
+            -> (x: Int, y: Int, w: Int, h: Int) {
+            let x0 = min(max(scissorTL.x, 0), targetW)
+            let y0 = min(max(scissorTL.y, 0), targetH)
+            let x1 = min(max(scissorBR.x, x0), targetW)
+            let y1 = min(max(scissorBR.y, y0), targetH)
+            return (x0, y0, x1 - x0, y1 - y0)
+        }
+
         static func decode(_ r: [UInt32]) -> RenderState? {
-            guard r.count == 16 else { return nil }
+            guard r.count == 27 else { return nil }
+            func s15(_ v: UInt32) -> Int {
+                let x = Int(v & 0x7FFF)
+                return x & 0x4000 != 0 ? x - 0x8000 : x
+            }
+            let vte = r[16]
+            let scale: [Float] = (0..<3).map {
+                vte >> UInt32(2 * $0) & 1 != 0
+                    ? Float(bitPattern: r[17 + 2 * $0]) : 1
+            }
+            var offset: [Float] = (0..<3).map {
+                vte >> UInt32(2 * $0 + 1) & 1 != 0
+                    ? Float(bitPattern: r[18 + 2 * $0]) : 0
+            }
+            let winOff = (x: s15(r[24]), y: s15(r[24] >> 16))
+            if r[23] >> 16 & 1 != 0 {
+                offset[0] += Float(winOff.x)
+                offset[1] += Float(winOff.y)
+            }
+            var tl = (x: Int(r[25] & 0x7FFF),
+                      y: Int((r[25] >> 16) & 0x7FFF))
+            var br = (x: Int(r[26] & 0x7FFF),
+                      y: Int((r[26] >> 16) & 0x7FFF))
+            if r[25] >> 31 == 0 {
+                tl = (tl.x + winOff.x, tl.y + winOff.y)
+                br = (br.x + winOff.x, br.y + winOff.y)
+            }
             return RenderState(
                 surfacePitch: Int(r[0] & 0x3FFF),
                 msaa: Int((r[0] >> 16) & 3),
@@ -108,7 +170,10 @@ final class GuestRasterState {
                 stencilRef: r[13] & 0xFF,
                 stencilReadMask: (r[13] >> 8) & 0xFF,
                 stencilWriteMask: (r[13] >> 16) & 0xFF,
-                alphaTestEnable: r[15] & 8 != 0)
+                alphaTestEnable: r[15] & 8 != 0,
+                vteCntl: vte, viewportScale: scale,
+                viewportOffset: offset, windowOffset: winOff,
+                scissorTL: tl, scissorBR: br)
         }
     }
 
@@ -190,6 +255,9 @@ final class GuestRasterState {
     var blendDraws = 0
     var depthDraws = 0
     var unsupportedState = 0
+    var viewportDraws = 0
+    var viewportUnsupported = 0
+    var scissoredDraws = 0
 
     func setBase(_ base: UnsafeMutablePointer<UInt8>) {
         lock.lock(); guestBase = base; lock.unlock()
@@ -252,7 +320,9 @@ final class GuestRasterState {
             + "\(resolvesExecuted)/\(resolvesSkipped) "
             + "rtClear \(rtClears) depthClear \(depthClears) "
             + "blend \(blendDraws) depth \(depthDraws) "
-            + "badState \(unsupportedState)"
+            + "badState \(unsupportedState) "
+            + "vport \(viewportDraws)/\(viewportUnsupported) "
+            + "scissorEmpty \(scissoredDraws)"
     }
 }
 
@@ -298,7 +368,7 @@ func applex360GpuDraw(_ base: UnsafeMutablePointer<UInt8>,
     // now; the pointers are only valid during this call.
     let regs = (0..<192).map { fetchRegs[$0] }
     let consts = (0..<2088).map { constRegs[$0] }
-    let stateSnapshot = (0..<16).map { stateRegs[$0] }
+    let stateSnapshot = (0..<27).map { stateRegs[$0] }
     state.queueDraw(.init(prim: prim, indexCount: indexCount,
                           srcSel: srcSel, indexBase: indexBase,
                           indexSize: indexSize,

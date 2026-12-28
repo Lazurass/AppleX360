@@ -70,14 +70,16 @@ the real thing — no fake stages, no "games run" claims before they do.
    hook + stats, vertex/texture fetch-constant decode exports;
    MSL vfetch reads guest memory via fetch constants (float/half
    exact, packed unsigned-normalized approx counted — signed/
-   normalized flags not decoded), tfetch 2D samples bound texture
-   array + swizzle/exp-adjust (1D/3D/cube counted); `x360/fetch.py`
+   normalized flags not decoded), tfetch 1D/2D/cube samples bound texture
+   arrays + swizzle/exp-adjust (3D counted); `x360/fetch.py`
    tested mirror (fetch constants, vertex formats, linear+tiled
    texture decode incl. DXT1/3/5/DXN/DXT5A, index decode,
    draw/SET_CONSTANT parse). Texture/EDRAM stage 🚧: tiled untile
    (XGAddress2DTiledOffset, bijection-tested), texture upload
    from draw fetch-constant snapshot (GuestTexture.swift mirror,
-   content-hash cache, base level only — mip chain counted),
+   content-hash cache over all faces/levels, authored mip
+   chains incl. packed mip tails + cube faces; 3D/stacked/
+   mip_min>0 loud counted),
    EDRAM resolve detection in hle.c (draw with RB_MODECONTROL
    copy mode; RB_COPY_* decode, stats, weak resolve hook, never
    queued as draw) + software resolve model in fetch.py (clear /
@@ -93,10 +95,15 @@ the real thing — no fake stages, no "games run" claims before they do.
    XenosUniforms (VS window to vertex, PS window to fragment,
    bool/loop/fetch shared; `x360/fetch.py pack_uniforms` tested
    mirror) — no more zeroed uniforms. EDRAM RT/blend/depth 🚧:
-   16-dword render-state snapshot per draw (surface/color0-3/
+   27-dword render-state snapshot per draw (surface/color0-3/
    depth info, RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_COLOR_MASK,
-   blend factor, RB_STENCILREFMASK, mode/color control; stats
-   for blend/depth/stencil/depth-only draws), guest cached
+   blend factor, RB_STENCILREFMASK, mode/color control,
+   PA_CL_VTE_CNTL + PA_CL_VPORT_XSCALE..ZOFFSET,
+   PA_SU_SC_MODE_CNTL, PA_SC_WINDOW_OFFSET + window scissor
+   TL/BR; stats for blend/depth/stencil/depth-only/viewport/
+   scissor draws), guest viewport + window scissor applied
+   (inexpressible viewport / empty scissor skipped+counted,
+   unset registers full-target counted), guest cached
    color+depth targets keyed (base tiles, base format, pitch,
    MSAA) RT0 only, pipeline blend equations + write mask
    (depth-only forces mask 0), depth-stencil state incl stencil
@@ -104,11 +111,13 @@ the real thing — no fake stages, no "games run" claims before they do.
    resolved texture, then post-resolve color/depth clears with
    D24FS8 20e4 / D24S8 clear decode), `x360/fetch.py`
    decode_render_state + software blend/depth model tested.
-   Honest limits: RT height from present size (else 720),
-   viewport/scissor/cull/alpha-test not captured, MRT1-3 not
-   rendered, tile aliasing across pitch/MSAA views not
-   modelled, depth-source resolve skipped. Next: mip-chain
-   upload, viewport/scissor — no fake frames.
+   Honest limits: RT height from max(present, scissor bottom,
+   viewport bottom) else 720, screen scissor/cull/alpha-test
+   not captured, MRT1-3 not rendered, tile aliasing across
+   pitch/MSAA views not modelled, depth-source resolve
+   skipped, per-fetch sampler state/LOD clamps not modelled
+   (one linear+mip sampler). Next: compile test — no fake
+   frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
    Mac/CI compile + failure report, `docs/COMPILE-TEST.md`

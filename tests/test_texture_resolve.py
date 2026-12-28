@@ -69,8 +69,8 @@ class TiledTest(unittest.TestCase):
         cache = TextureUploadCache()
         uploads = []
 
-        def uploader(plan, w, h, rgba):
-            uploads.append((plan, rgba))
+        def uploader(plan, faces):
+            uploads.append((plan, faces))
             return object()
 
         a, hit = cache.get_or_upload(mem, fetch, uploader)
@@ -87,12 +87,17 @@ class TiledTest(unittest.TestCase):
             cache.get_or_upload(mem, tex_fetch(fmt=63), uploader)
         self.assertEqual(cache.unsupported, 1)
 
-    def test_upload_plan_mips_counted(self):
+    def test_upload_plan_mip_chain_included(self):
         d = [2, 6 | 0x1000, 63 | (63 << 13), 0x688 << 1,
-             (1 << 2) | (3 << 6), 1 << 9]  # mip_min 1 mip_max 3
+             3 << 6, (1 << 9) | 0x8000]  # mip_max 3, mip addr
         plan = texture_upload_plan(decode_texture_fetch(d))
-        self.assertIn("mip-chain", plan.unsupported)
+        self.assertNotIn("mip-chain", plan.unsupported)
+        self.assertEqual(plan.mip_levels, 4)
         self.assertEqual((plan.width, plan.height), (64, 64))
+        # mip_min > 0: base absent, loud not garbage
+        d[4] = (1 << 2) | (3 << 6)
+        with self.assertRaises(FetchUnsupported):
+            texture_upload_plan(decode_texture_fetch(d))
 
 
 def resolve_regs(copy_command=0, clear_color=False, w=32, h=32,

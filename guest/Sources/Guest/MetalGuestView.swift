@@ -21,13 +21,19 @@ import SwiftUI
 /// then clears color/depth in the target when the copy-control
 /// clear bits say so; clear-only resolves fill the dest and
 /// clear the target. Depth-source resolves are counted skipped.
-/// RT height is not in the RB registers (scissor/viewport own
-/// it, not captured yet): present height, else 720 — a resolve
-/// dest taller than the target is counted skipped, never padded
-/// with invented pixels. EDRAM tile aliasing across pitch/MSAA
-/// views of the same tiles is not modelled (keys include pitch
-/// + samples). Viewport/scissor/cull/alpha-test are not applied
-/// yet. Present untiles a tiled frontbuffer or uploads linear
+/// RT height is not in the RB registers: max(present height,
+/// window-scissor bottom, viewport bottom), else 720 — a resolve
+/// dest taller than every matching target is counted skipped,
+/// never padded with invented pixels. EDRAM tile aliasing across
+/// pitch/MSAA views of the same tiles is not modelled (keys
+/// include pitch + samples). Viewport (PA_CL_VPORT_*/VTE) and
+/// window scissor (PA_SC_WINDOW_*) are applied per draw;
+/// inexpressible viewports and empty scissors skip + count,
+/// unset (all-zero) registers fall back to full target counted.
+/// Screen scissor/cull/alpha-test are not applied yet. Textures
+/// upload authored mip chains and cube faces (GuestTexture);
+/// one linear sampler with mip filtering (per-fetch sampler
+/// state / LOD clamps not modelled). Present untiles a tiled frontbuffer or uploads linear
 /// BGRA8 (documented assumption); with no frontbuffer yet the
 /// last EDRAM target is blitted so real draws are visible.
 struct MetalGuestView: UIViewRepresentable {
@@ -73,6 +79,7 @@ struct MetalGuestView: UIViewRepresentable {
         private var guestBuffer: MTLBuffer?
         private var guestBufferTried = false
         private var placeholder: MTLTexture?
+        private var placeholderCube: MTLTexture?
         private var sampler: MTLSamplerState?
         private var textureCache: [String: MTLTexture] = [:]
         private(set) var framesPresented = 0
@@ -294,8 +301,18 @@ struct MetalGuestView: UIViewRepresentable {
 
         // MARK: EDRAM targets
 
-        private func targetHeight(presentHeight: UInt32) -> Int {
-            presentHeight > 0 ? min(Int(presentHeight), 8192) : 720
+        private func targetHeight(
+            state: GuestRasterState.RenderState? = nil,
+            presentHeight: UInt32) -> Int {
+            var height = presentHeight > 0
+                ? Int(presentHeight) : 0
+            if let state {
+                height = max(height, state.scissorBR.y)
+                if let vp = state.hostViewport() {
+                    height = max(height, Int(vp.y + vp.h))
+                }
+            }
+            return height > 0 ? min(height, 8192) : 720
         }
 
         private func colorTarget(
@@ -303,7 +320,8 @@ struct MetalGuestView: UIViewRepresentable {
             state: GuestRasterState.RenderState,
             presentHeight: UInt32
         ) -> (key: String, target: ColorTarget)? {
-            let height = targetHeight(presentHeight: presentHeight)
+            let height = targetHeight(state: state,
+                                      presentHeight: presentHeight)
             let width = state.surfacePitch
             guard width > 0, width <= 8192,
                   let format = hostFormat(state.colorFormats[0])
@@ -394,58 +412,95 @@ struct MetalGuestView: UIViewRepresentable {
         }
 
         /// Upload (or reuse) textures for one draw's fetch-constant
-        /// snapshot. Returns 32 textures; unsupported slots get the
-        /// placeholder and are counted.
+        /// snapshot: authored mip chains + cube faces. Returns
+        /// (32 2D textures for tex[], 32 cube textures for
+        /// tex_cube[]); unsupported slots get placeholders and
+        /// are counted. Cache key includes content hash over all
+        /// faces/levels, so guest writes re-upload.
         private func textures(
             device: MTLDevice,
             base: UnsafeMutablePointer<UInt8>,
-            fetchRegs: [UInt32]) -> [MTLTexture] {
+            fetchRegs: [UInt32])
+            -> (tex2d: [MTLTexture], cube: [MTLTexture]) {
             let state = GuestRasterState.shared
-            var out: [MTLTexture] = []
+            var out2d: [MTLTexture] = []
+            var outCube: [MTLTexture] = []
+            func placeholders() {
+                if let placeholder { out2d.append(placeholder) }
+                if let placeholderCube {
+                    outCube.append(placeholderCube)
+                }
+            }
             for slot in 0..<32 {
                 let d = Array(fetchRegs[(slot * 6)..<(slot * 6 + 6)])
                 guard let fetch = GuestTexture.decodeFetch(d),
                       fetch.valid else {
-                    if let placeholder { out.append(placeholder) }
+                    placeholders()
                     continue
                 }
                 guard let hash = GuestTexture.sourceHash(
                         base: base, fetch: fetch) else {
                     state.textureUnsupported += 1
-                    if let placeholder { out.append(placeholder) }
+                    placeholders()
                     continue
                 }
-                let key = "\(fetch.baseAddress)-\(fetch.width)x"
-                    + "\(fetch.height)-\(fetch.format)-"
-                    + "\(fetch.tiled)-\(fetch.endian)-\(hash)"
+                let key = "\(fetch.baseAddress)-\(fetch.mipAddress)-"
+                    + "\(fetch.width)x\(fetch.height)-"
+                    + "\(fetch.format)-\(fetch.tiled)-"
+                    + "\(fetch.endian)-\(fetch.pitchTexels)-"
+                    + "\(fetch.swizzle)-\(fetch.dimension)-"
+                    + "\(fetch.packedMips)-"
+                    + "\(GuestTexture.effectiveMipMax(fetch))-\(hash)"
+                let isCube = fetch.dimension == 3
                 if let cached = textureCache[key] {
                     state.textureCacheHits += 1
-                    out.append(cached)
+                    if isCube {
+                        if let placeholder { out2d.append(placeholder) }
+                        outCube.append(cached)
+                    } else {
+                        out2d.append(cached)
+                        if let placeholderCube {
+                            outCube.append(placeholderCube)
+                        }
+                    }
                     continue
                 }
-                guard let decoded = GuestTexture.decodeRGBA8(
-                        base: base, fetch: fetch) else {
+                guard let faces = GuestTexture.decodeAllLevels(
+                        base: base, fetch: fetch),
+                      let base0 = faces.first?.first else {
                     state.textureUnsupported += 1
-                    if let placeholder { out.append(placeholder) }
+                    placeholders()
                     continue
                 }
+                let levels = faces[0].count
                 let td = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm, width: decoded.width,
-                    height: decoded.height, mipmapped: false)
+                    pixelFormat: .rgba8Unorm, width: base0.width,
+                    height: base0.height, mipmapped: levels > 1)
+                td.mipmapLevelCount = levels
+                if isCube {
+                    td.textureType = .typeCube
+                    td.arrayLength = 6
+                }
                 td.usage = [.shaderRead]
                 guard let tex = device.makeTexture(descriptor: td)
                 else {
                     state.textureUnsupported += 1
-                    if let placeholder { out.append(placeholder) }
+                    placeholders()
                     continue
                 }
-                decoded.rgba.withUnsafeBytes { buf in
-                    if let ptr = buf.baseAddress {
-                        tex.replace(
-                            region: MTLRegionMake2D(
-                                0, 0, decoded.width, decoded.height),
-                            mipmapLevel: 0, withBytes: ptr,
-                            bytesPerRow: decoded.width * 4)
+                for (face, levelImages) in faces.enumerated() {
+                    for (level, img) in levelImages.enumerated() {
+                        img.rgba.withUnsafeBytes { buf in
+                            if let ptr = buf.baseAddress {
+                                tex.replace(
+                                    region: MTLRegionMake2D(
+                                        0, 0, img.width, img.height),
+                                    mipmapLevel: level, slice: face,
+                                    withBytes: ptr,
+                                    bytesPerRow: img.width * 4,
+                                    bytesPerImage: img.rgba.count)
+                            }
+                        }
                     }
                 }
                 if textureCache.count > 512 {
@@ -453,9 +508,17 @@ struct MetalGuestView: UIViewRepresentable {
                 }
                 textureCache[key] = tex
                 state.textureUploads += 1
-                out.append(tex)
+                if isCube {
+                    if let placeholder { out2d.append(placeholder) }
+                    outCube.append(tex)
+                } else {
+                    out2d.append(tex)
+                    if let placeholderCube {
+                        outCube.append(placeholderCube)
+                    }
+                }
             }
-            return out
+            return (out2d, outCube)
         }
 
         /// Pack one stage's XenosUniforms from a draw snapshot.
@@ -510,9 +573,16 @@ struct MetalGuestView: UIViewRepresentable {
                     pixelFormat: .bgra8Unorm, width: 1, height: 1,
                     mipmapped: false)
                 placeholder = device.makeTexture(descriptor: td)
+                let cd = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm, width: 1, height: 1,
+                    mipmapped: false)
+                cd.textureType = .typeCube
+                cd.arrayLength = 6
+                placeholderCube = device.makeTexture(descriptor: cd)
                 let sd = MTLSamplerDescriptor()
                 sd.minFilter = .linear
                 sd.magFilter = .linear
+                sd.mipFilter = .linear
                 sampler = device.makeSamplerState(descriptor: sd)
             }
             var buffer: MTLCommandBuffer?
@@ -631,11 +701,47 @@ struct MetalGuestView: UIViewRepresentable {
                     encoder.setBlendColor(
                         red: f[0], green: f[1], blue: f[2],
                         alpha: f[3])
-                    encoder.setViewport(MTLViewport(
-                        originX: 0, originY: 0,
-                        width: Double(target.width),
-                        height: Double(target.height),
-                        znear: 0, zfar: 1))
+                    // Window scissor (all-zero BR = unset/full).
+                    if renderState.scissorBR.x == 0
+                        && renderState.scissorBR.y == 0 {
+                        encoder.setScissorRect(MTLScissorRect(
+                            x: 0, y: 0, width: target.width,
+                            height: target.height))
+                    } else {
+                        let sc = renderState.scissorRect(
+                            targetW: target.width,
+                            targetH: target.height)
+                        guard sc.w > 0, sc.h > 0 else {
+                            state.scissoredDraws += 1
+                            state.skippedDraws += 1
+                            continue
+                        }
+                        encoder.setScissorRect(MTLScissorRect(
+                            x: sc.x, y: sc.y, width: sc.w,
+                            height: sc.h))
+                    }
+                    if let vp = renderState.hostViewport() {
+                        state.viewportDraws += 1
+                        encoder.setViewport(MTLViewport(
+                            originX: vp.x, originY: vp.y,
+                            width: vp.w, height: vp.h,
+                            znear: vp.znear, zfar: vp.zfar))
+                    } else if renderState.viewportXYEnabled {
+                        // Enabled but inexpressible (flipped):
+                        // skip + count, never render mirrored.
+                        state.viewportUnsupported += 1
+                        state.skippedDraws += 1
+                        continue
+                    } else {
+                        // VTE XY not enabled / registers unset:
+                        // full-target fallback, counted.
+                        state.viewportUnsupported += 1
+                        encoder.setViewport(MTLViewport(
+                            originX: 0, originY: 0,
+                            width: Double(target.width),
+                            height: Double(target.height),
+                            znear: 0, zfar: 1))
+                    }
                     encoder.setVertexBuffer(vsUniforms, offset: 0,
                                             index: 0)
                     encoder.setVertexBuffer(mem, offset: 0, index: 1)
@@ -645,10 +751,10 @@ struct MetalGuestView: UIViewRepresentable {
                                               index: 1)
                     let texs = textures(device: device, base: base,
                                         fetchRegs: draw.fetchRegs)
-                    if texs.count == 32 {
-                        encoder.setFragmentTextures(texs,
+                    if texs.tex2d.count == 32 {
+                        encoder.setFragmentTextures(texs.tex2d,
                                                     range: 0..<32)
-                        encoder.setVertexTextures(texs,
+                        encoder.setVertexTextures(texs.tex2d,
                                                   range: 0..<32)
                     } else if let placeholder {
                         encoder.setFragmentTextures(
@@ -657,6 +763,19 @@ struct MetalGuestView: UIViewRepresentable {
                         encoder.setVertexTextures(
                             Array(repeating: placeholder, count: 32),
                             range: 0..<32)
+                    }
+                    if texs.cube.count == 32 {
+                        encoder.setFragmentTextures(texs.cube,
+                                                    range: 32..<64)
+                        encoder.setVertexTextures(texs.cube,
+                                                  range: 32..<64)
+                    } else if let placeholderCube {
+                        encoder.setFragmentTextures(
+                            Array(repeating: placeholderCube,
+                                  count: 32), range: 32..<64)
+                        encoder.setVertexTextures(
+                            Array(repeating: placeholderCube,
+                                  count: 32), range: 32..<64)
                     }
                     if let sampler {
                         encoder.setFragmentSamplerState(sampler,
@@ -719,11 +838,20 @@ struct MetalGuestView: UIViewRepresentable {
                 state.resolvesSkipped += 1
                 return
             }
-            let height = targetHeight(presentHeight: presentHeight)
-            let key = "\(resolve.colorBase)/"
+            // Matching target may have been keyed at a different
+            // height (scissor/viewport/present): pick the
+            // shortest matching base/format/pitch/samples target
+            // that covers the dest.
+            let prefix = "\(resolve.colorBase)/"
                 + "\(GuestRasterState.RenderState.baseFormat(resolve.colorFormat))/"
-                + "\(resolve.surfacePitch)x\(height)/\(resolve.samples)"
-            let target = colorTargets[key]
+                + "\(resolve.surfacePitch)x"
+            let suffix = "/\(resolve.samples)"
+            let target = colorTargets
+                .filter { $0.key.hasPrefix(prefix)
+                          && $0.key.hasSuffix(suffix)
+                          && $0.value.width >= w
+                          && $0.value.height >= h }
+                .values.min(by: { $0.height < $1.height })
             var executed = false
             if !resolve.copies {
                 guard resolve.clearsColor else {

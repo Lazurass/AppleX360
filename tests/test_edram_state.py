@@ -114,7 +114,7 @@ class EdramStateTests(unittest.TestCase):
 
     def test_short_snapshot_loud(self):
         with self.assertRaises(fetch.FetchUnsupported):
-            fetch.decode_render_state([0] * 15)
+            fetch.decode_render_state([0] * 26)
 
 
 if __name__ == "__main__":
