@@ -9,9 +9,10 @@ formats incl. DXT1/3/5 block decompression, texture-upload planning
 resolve (clear / copy / MSAA box downsample into a tiled guest
 destination), index buffers, and PM4 DRAW_INDX family + SET_CONSTANT
 packet payloads. Authored mip chains (incl. packed mip tails),
-cube faces (base + mips), viewport/scissor register decode, and
-EDRAM render-target / blend / depth-stencil decode + a software
-blend/depth model ARE done here, mirroring the guest Metal RT.
+cube faces (base + mips), viewport/scissor register decode,
+EDRAM render-target / MRT blend+mask / depth-stencil / cull /
+alpha-test decode + a software blend/depth model, and per-fetch
+sampler-state decode ARE done here, mirroring the guest Metal RT.
 3D/stacked arrays and actual rasterization are NOT — unsupported
 input raises FetchUnsupported instead of returning wrong pixels.
 Nothing in this module claims a frame was rendered.
@@ -157,6 +158,69 @@ def decode_texture_fetch(dwords, slot=0):
         border_color=d5 & 3, dimension=dimension,
         packed_mips=bool((d5 >> 11) & 1),
         mip_address=(d5 & 0xFFFFF000))
+
+
+CLAMP_MODES = ("repeat", "mirroredRepeat", "clampToEdge",
+               "mirrorClampToEdge", "clampToHalfway",
+               "mirrorClampToHalfway", "clampToBorder",
+               "mirrorClampToBorder")
+TEXTURE_FILTERS = ("point", "linear", "baseMap", "useFetchConst")
+BORDER_COLORS = ("abgrBlack", "abgrWhite", "acbycrBlack",
+                 "acbcrBlack")
+
+
+@dataclass
+class SamplerState:
+    clamp: tuple          # CLAMP_MODES names, x/y/z
+    mag_filter: str
+    min_filter: str
+    mip_filter: str
+    aniso_max: int        # 1 = disabled
+    lod_bias: float       # fetch lod_bias / 32
+    mip_min: int
+    mip_max: int          # baseMap mip filter pins max = min
+    border_color: str
+    unsupported: tuple    # host-inexpressible pieces, counted
+
+
+def sampler_state(fetch):
+    """Per-fetch sampler state. Metal has no halfway clamp, no
+    mirror-clamp-to-border and no sampler LOD bias: those land in
+    `unsupported` (guest shell counts them and uses the closest
+    address mode, never silently exact)."""
+    unsupported = []
+    clamp = tuple(CLAMP_MODES[c & 7] for c in fetch.clamp)
+    for axis, mode in zip("xyz", clamp):
+        if mode in ("clampToHalfway", "mirrorClampToHalfway",
+                    "mirrorClampToBorder"):
+            unsupported.append(f"clamp-{axis}-{mode}")
+    mag = TEXTURE_FILTERS[fetch.mag_filter & 3]
+    minf = TEXTURE_FILTERS[fetch.min_filter & 3]
+    mip = TEXTURE_FILTERS[fetch.mip_filter & 3]
+    if mag in ("baseMap", "useFetchConst"):
+        unsupported.append(f"mag-filter-{mag}")
+    if minf in ("baseMap", "useFetchConst"):
+        unsupported.append(f"min-filter-{minf}")
+    if mip == "useFetchConst":
+        unsupported.append("mip-filter-useFetchConst")
+    if fetch.aniso == 0:
+        aniso = 1
+    elif 1 <= fetch.aniso <= 5:
+        aniso = 1 << (fetch.aniso - 1)
+    else:
+        aniso = 1
+        unsupported.append(f"aniso-{fetch.aniso}")
+    if fetch.lod_bias:
+        unsupported.append("lod-bias")
+    mip_max = fetch.mip_min if mip == "baseMap" else max(
+        fetch.mip_max, fetch.mip_min)
+    return SamplerState(
+        clamp=clamp, mag_filter=mag, min_filter=minf,
+        mip_filter=mip, aniso_max=aniso,
+        lod_bias=fetch.lod_bias / 32.0, mip_min=fetch.mip_min,
+        mip_max=mip_max,
+        border_color=BORDER_COLORS[fetch.border_color & 3],
+        unsupported=tuple(unsupported))
 
 
 # ---- vertex formats --------------------------------------------------
@@ -977,23 +1041,29 @@ def software_resolve(memory, resolve, src_rgba8=None, src_w=0,
 
 # ---- EDRAM render target / blend / depth state ---------------------
 # Register indices (Xenia numbering). The draw hook in generated
-# hle.c snapshots these 27 dwords per draw (state_regs, in this
+# hle.c snapshots these 31 dwords per draw (state_regs, in this
 # order): surface, color0..3 info, depth info, depth control,
 # blend control RT0, color mask, blend factor RGBA (float bits),
 # stencil ref/mask, mode control, color control, PA_CL_VTE_CNTL,
 # PA_CL_VPORT_XSCALE..ZOFFSET (6 float-bit dwords),
 # PA_SU_SC_MODE_CNTL, PA_SC_WINDOW_OFFSET,
-# PA_SC_WINDOW_SCISSOR_TL/BR. Guest shell
+# PA_SC_WINDOW_SCISSOR_TL/BR, RB_ALPHA_REF (float bits),
+# blend control RT1..RT3. Guest shell
 # (GuestRaster.swift / MetalGuestView.swift) decodes the same
-# layout into a cached Metal EDRAM color+depth target, pipeline
-# blend/write-mask state and a depth-stencil state. Only RT0 is
-# rendered by the shell today; RT1-3 info is decoded/carried so a
-# resolve can name its source surface, MRT draws are not faked.
+# layout into cached Metal EDRAM color (MRT0-3) + depth targets,
+# per-RT pipeline blend/write-mask state, depth-stencil state,
+# cull mode/front facing and alpha test. RB_COLOR_MASK carries
+# one write-mask nibble per RT (bits 4*rt..4*rt+3); a zero
+# nibble means that RT is not written by the draw.
 REG_RB_COLOR_MASK = 0x2104
 REG_RB_BLEND_RED = 0x2105    # ..ALPHA 0x2108, float bits
 REG_RB_STENCILREFMASK = 0x210D
 REG_RB_DEPTHCONTROL = 0x2200
 REG_RB_BLENDCONTROL0 = 0x2201
+# Blend controls are NOT contiguous: color control, PA mode and
+# VTE sit between them (Xenia register numbering).
+REG_RB_BLENDCONTROL_REGS = (0x2201, 0x2203, 0x2204, 0x2207)
+REG_RB_ALPHA_REF = 0x210E  # float bits
 REG_RB_COLORCONTROL = 0x2202
 REG_PA_SC_WINDOW_OFFSET = 0x2080
 REG_PA_SC_WINDOW_SCISSOR_TL = 0x2081
@@ -1002,7 +1072,7 @@ REG_PA_CL_VPORT_XSCALE = 0x210F  # +1 XOFFSET +2 YSCALE +3 YOFFSET
                                  # +4 ZSCALE +5 ZOFFSET (float bits)
 REG_PA_SU_SC_MODE_CNTL = 0x2205
 REG_PA_CL_VTE_CNTL = 0x2206
-STATE_SNAPSHOT_DWORDS = 27
+STATE_SNAPSHOT_DWORDS = 31
 EDRAM_MODE_COLOR_DEPTH = 4
 EDRAM_MODE_DEPTH_ONLY = 5
 
@@ -1050,6 +1120,24 @@ class StencilFace:
 
 
 @dataclass
+class BlendState:
+    src: str
+    op: str
+    dst: str
+    src_alpha: str
+    op_alpha: str
+    dst_alpha: str
+
+    @property
+    def enable(self):
+        return not (self.src == "one" and self.dst == "zero"
+                    and self.op == "add"
+                    and self.src_alpha == "one"
+                    and self.dst_alpha == "zero"
+                    and self.op_alpha == "add")
+
+
+@dataclass
 class RenderState:
     surface_pitch: int       # RB_SURFACE_INFO bits 0-13 (pixels)
     msaa: int                # bits 16-17: 0 1x, 1 2x, 2 4x
@@ -1065,7 +1153,9 @@ class RenderState:
     blend_src_alpha: str
     blend_op_alpha: str
     blend_dst_alpha: str
-    write_mask: int          # RB_COLOR_MASK bits 0-3 (R,G,B,A)
+    write_mask: int          # RB_COLOR_MASK RT0 nibble (R,G,B,A)
+    blend_controls: tuple    # BlendState per RT0-3
+    write_masks: tuple       # RB_COLOR_MASK nibble per RT0-3
     blend_factor: tuple      # RB_BLEND_RED..ALPHA floats
     # Depth / stencil
     stencil_enable: bool
@@ -1077,8 +1167,12 @@ class RenderState:
     stencil_ref: int
     stencil_read_mask: int
     stencil_write_mask: int
-    alpha_test_enable: bool  # RB_COLORCONTROL bit 3 (not applied)
-    alpha_func: str
+    alpha_test_enable: bool  # RB_COLORCONTROL bit 3
+    alpha_func: str          # bits 0-2
+    alpha_ref: float         # RB_ALPHA_REF float bits
+    cull_front: bool         # PA_SU_SC_MODE_CNTL bit 0
+    cull_back: bool          # bit 1
+    front_face_cw: bool      # bit 2 (FACE: front = clockwise)
     # Viewport / scissor (PA_*)
     vte_cntl: int            # PA_CL_VTE_CNTL enables bits 0-5
     viewport_scale: tuple    # (x, y, z) effective (disabled = 1)
@@ -1104,6 +1198,30 @@ class RenderState:
                     and self.blend_src_alpha == "one"
                     and self.blend_dst_alpha == "zero"
                     and self.blend_op_alpha == "add")
+
+    @property
+    def active_color_targets(self):
+        """RTs this draw writes: nonzero mask nibble, not
+        depth-only. Empty = depth/stencil-only draw."""
+        if self.depth_only:
+            return ()
+        return tuple(rt for rt in range(4) if self.write_masks[rt])
+
+    @property
+    def host_cull_mode(self):
+        if self.cull_front and self.cull_back:
+            return "both"  # no Metal mode: shell skips polygonal
+        if self.cull_front:
+            return "front"
+        if self.cull_back:
+            return "back"
+        return "none"
+
+    def alpha_pass(self, alpha):
+        """Alpha test on oC0.a: pass iff alpha <func> alpha_ref."""
+        if not self.alpha_test_enable:
+            return True
+        return compare_pass(self.alpha_func, alpha, self.alpha_ref)
 
     def color_key(self, rt=0):
         """Host EDRAM surface identity: (base tiles, base format,
@@ -1175,7 +1293,7 @@ def _blend_op(code):
 
 
 def decode_render_state(state_regs):
-    """Decode the 27-dword draw state snapshot (order above).
+    """Decode the 31-dword draw state snapshot (order above).
     Unknown blend factor/op codes raise FetchUnsupported so the
     caller counts the draw skipped instead of blending wrong."""
     if len(state_regs) != STATE_SNAPSHOT_DWORDS:
@@ -1185,6 +1303,7 @@ def decode_render_state(state_regs):
     r = [v & 0xFFFFFFFF for v in state_regs]
     surface, color = r[0], r[1:5]
     depth_info, depth_ctl, blend_ctl = r[5], r[6], r[7]
+    blend_ctls = (r[7], r[28], r[29], r[30])
     def f32(v):
         return struct.unpack("<f", struct.pack("<I", v))[0]
     def s15(v):
@@ -1203,6 +1322,13 @@ def decode_render_state(state_regs):
     if not r[25] >> 31:  # window_offset_disable clear
         sc_tl = (sc_tl[0] + win_off[0], sc_tl[1] + win_off[1])
         sc_br = (sc_br[0] + win_off[0], sc_br[1] + win_off[1])
+    blends = tuple(BlendState(
+        src=_blend_factor(c & 0x1F), op=_blend_op((c >> 5) & 7),
+        dst=_blend_factor((c >> 8) & 0x1F),
+        src_alpha=_blend_factor((c >> 16) & 0x1F),
+        op_alpha=_blend_op((c >> 21) & 7),
+        dst_alpha=_blend_factor((c >> 24) & 0x1F))
+        for c in blend_ctls)
     front = _stencil_face(depth_ctl >> 8)
     back = (_stencil_face(depth_ctl >> 20)
             if depth_ctl & 0x80 else front)
@@ -1214,13 +1340,15 @@ def decode_render_state(state_regs):
         depth_base=depth_info & 0xFFF,
         depth_format=(depth_info >> 16) & 0xF,
         edram_mode=r[14] & 7,
-        blend_src=_blend_factor(blend_ctl & 0x1F),
-        blend_op=_blend_op((blend_ctl >> 5) & 7),
-        blend_dst=_blend_factor((blend_ctl >> 8) & 0x1F),
-        blend_src_alpha=_blend_factor((blend_ctl >> 16) & 0x1F),
-        blend_op_alpha=_blend_op((blend_ctl >> 21) & 7),
-        blend_dst_alpha=_blend_factor((blend_ctl >> 24) & 0x1F),
+        blend_src=blends[0].src, blend_op=blends[0].op,
+        blend_dst=blends[0].dst,
+        blend_src_alpha=blends[0].src_alpha,
+        blend_op_alpha=blends[0].op_alpha,
+        blend_dst_alpha=blends[0].dst_alpha,
         write_mask=r[8] & 0xF,
+        blend_controls=blends,
+        write_masks=tuple((r[8] >> (4 * rt)) & 0xF
+                          for rt in range(4)),
         blend_factor=tuple(
             struct.unpack("<f", struct.pack("<I", v))[0]
             for v in r[9:13]),
@@ -1235,13 +1363,16 @@ def decode_render_state(state_regs):
         stencil_write_mask=(r[13] >> 16) & 0xFF,
         alpha_test_enable=bool(r[15] & 8),
         alpha_func=COMPARE_FUNCS[r[15] & 7],
+        alpha_ref=f32(r[27]),
+        cull_front=bool(r[23] & 1), cull_back=bool(r[23] & 2),
+        front_face_cw=bool(r[23] & 4),
         vte_cntl=vte, viewport_scale=scale,
         viewport_offset=tuple(offset), window_offset=win_off,
         scissor_tl=sc_tl, scissor_br=sc_br)
 
 
 def state_snapshot_from_regs(regs):
-    """Build the 27-dword snapshot from a register file mapping /
+    """Build the 31-dword snapshot from a register file mapping /
     sequence (same order hle.c emits)."""
     idx = [REG_RB_SURFACE_INFO, *REG_RB_COLOR_INFO_REGS,
            REG_RB_DEPTH_INFO, REG_RB_DEPTHCONTROL,
@@ -1253,7 +1384,8 @@ def state_snapshot_from_regs(regs):
            *[REG_PA_CL_VPORT_XSCALE + i for i in range(6)],
            REG_PA_SU_SC_MODE_CNTL, REG_PA_SC_WINDOW_OFFSET,
            REG_PA_SC_WINDOW_SCISSOR_TL,
-           REG_PA_SC_WINDOW_SCISSOR_BR]
+           REG_PA_SC_WINDOW_SCISSOR_BR, REG_RB_ALPHA_REF,
+           *REG_RB_BLENDCONTROL_REGS[1:]]
     return [regs[i] & 0xFFFFFFFF for i in idx]
 
 
@@ -1304,21 +1436,22 @@ def _factor_value(name, src, dst, factor, alpha_channel):
     raise FetchUnsupported(f"blend factor {name}")
 
 
-def blend_pixel(state, src, dst):
-    """Software model of one RT0 blend (float RGBA in/out, no
+def blend_pixel(state, src, dst, rt=0):
+    """Software model of one RT blend (float RGBA in/out, no
     format clamp — the host attachment clamps). Write mask and
     depth-only mode are applied; min/max ignore factors on real
     hardware paths in some drivers, here factors apply first
     (documented model, matches D3D/Metal equation shape)."""
     if state.depth_only:
         return tuple(dst)
-    sf = _factor_value(state.blend_src, src, dst,
+    blend = state.blend_controls[rt]
+    sf = _factor_value(blend.src, src, dst,
                        state.blend_factor, False)
-    df = _factor_value(state.blend_dst, src, dst,
+    df = _factor_value(blend.dst, src, dst,
                        state.blend_factor, False)
-    saf = _factor_value(state.blend_src_alpha, src, dst,
+    saf = _factor_value(blend.src_alpha, src, dst,
                         state.blend_factor, True)
-    daf = _factor_value(state.blend_dst_alpha, src, dst,
+    daf = _factor_value(blend.dst_alpha, src, dst,
                         state.blend_factor, True)
 
     def combine(op, s, d):
@@ -1334,13 +1467,13 @@ def blend_pixel(state, src, dst):
 
     out = []
     for c in range(4):
-        if not (state.write_mask >> c) & 1:
+        if not (state.write_masks[rt] >> c) & 1:
             out.append(dst[c])
         elif c < 3:
-            out.append(combine(state.blend_op,
+            out.append(combine(blend.op,
                                src[c] * sf[c], dst[c] * df[c]))
         else:
-            out.append(combine(state.blend_op_alpha,
+            out.append(combine(blend.op_alpha,
                                src[c] * saf[c], dst[c] * daf[c]))
     return tuple(out)
 
@@ -1370,13 +1503,15 @@ def depth_clear_value(depth_clear, depth_format):
 VS_ALU_REG_BASE = 0x4000
 PS_ALU_REG_BASE = 0x4400
 CONST_SNAPSHOT_DWORDS = 2088
-UNIFORM_BYTES = (256 + 2 + 8 + 48) * 16  # XenosUniforms in MSL
+UNIFORM_BYTES = (256 + 2 + 8 + 48 + 1) * 16  # XenosUniforms in MSL
 
 
-def pack_uniforms(const_regs, fetch_regs, pixel):
+def pack_uniforms(const_regs, fetch_regs, pixel,
+                  alpha_ref=0.0, alpha_func=7, alpha_enable=False):
     """Pack one stage's XenosUniforms buffer (little-endian bytes):
     c[256] vec4 from the VS (pixel=False) or PS ALU window,
-    bools[2] uint4, loops[8] uint4, fetch[48] uint4. Mirrors
+    bools[2] uint4, loops[8] uint4, fetch[48] uint4, then
+    alpha_ref/alpha_func/alpha_enable/pad. Mirrors
     MetalGuestView.fillUniforms. Raises FetchUnsupported on a
     short snapshot instead of silently zero-filling."""
     if len(const_regs) != CONST_SNAPSHOT_DWORDS:
@@ -1390,4 +1525,6 @@ def pack_uniforms(const_regs, fetch_regs, pixel):
     words = (list(alu) + list(const_regs[2048:2056])
              + list(const_regs[2056:2088]) + list(fetch_regs))
     return struct.pack("<%dI" % len(words),
-                       *[w & 0xFFFFFFFF for w in words])
+                       *[w & 0xFFFFFFFF for w in words]) + struct.pack(
+        "<fIII", alpha_ref, alpha_func & 7,
+        1 if alpha_enable else 0, 0)

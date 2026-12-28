@@ -95,28 +95,35 @@ the real thing — no fake stages, no "games run" claims before they do.
    XenosUniforms (VS window to vertex, PS window to fragment,
    bool/loop/fetch shared; `x360/fetch.py pack_uniforms` tested
    mirror) — no more zeroed uniforms. EDRAM RT/blend/depth 🚧:
-   27-dword render-state snapshot per draw (surface/color0-3/
-   depth info, RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_COLOR_MASK,
-   blend factor, RB_STENCILREFMASK, mode/color control,
-   PA_CL_VTE_CNTL + PA_CL_VPORT_XSCALE..ZOFFSET,
-   PA_SU_SC_MODE_CNTL, PA_SC_WINDOW_OFFSET + window scissor
-   TL/BR; stats for blend/depth/stencil/depth-only/viewport/
-   scissor draws), guest viewport + window scissor applied
-   (inexpressible viewport / empty scissor skipped+counted,
-   unset registers full-target counted), guest cached
-   color+depth targets keyed (base tiles, base format, pitch,
-   MSAA) RT0 only, pipeline blend equations + write mask
-   (depth-only forces mask 0), depth-stencil state incl stencil
+   31-dword render-state snapshot per draw (surface/color0-3/
+   depth info, RB_DEPTHCONTROL, RB_BLENDCONTROL0-3,
+   RB_COLOR_MASK nibble per RT, blend factor, RB_STENCILREFMASK,
+   mode/color control, PA_CL_VTE_CNTL +
+   PA_CL_VPORT_XSCALE..ZOFFSET, PA_SU_SC_MODE_CNTL,
+   PA_SC_WINDOW_OFFSET + window scissor TL/BR, RB_ALPHA_REF;
+   stats for blend/depth/stencil/depth-only/viewport/scissor/
+   MRT/cull/alpha-test draws), guest viewport + window scissor
+   applied (inexpressible viewport / empty scissor
+   skipped+counted, unset registers full-target counted),
+   guest cached MRT color+depth targets keyed (base tiles,
+   base format, pitch, MSAA) per active RT (nonzero mask
+   nibble; MRT shader variants write exactly those
+   [[color(n)]]), per-RT pipeline blend equations + write
+   masks (depth-only attaches RT0 mask 0), cull mode/front
+   facing (cull-both polygonal skipped+counted), alpha test
+   discard (func + RB_ALPHA_REF in uniforms), per-fetch
+   sampler array (clamp/filters/aniso/LOD clamps/border;
+   halfway + mirror-border clamp and LOD bias counted
+   approximations, tfetch filter overrides not decoded),
+   depth-stencil state incl stencil
    faces, ordered draw/resolve queue (resolve copies the target
    resolved texture, then post-resolve color/depth clears with
    D24FS8 20e4 / D24S8 clear decode), `x360/fetch.py`
    decode_render_state + software blend/depth model tested.
    Honest limits: RT height from max(present, scissor bottom,
-   viewport bottom) else 720, screen scissor/cull/alpha-test
-   not captured, MRT1-3 not rendered, tile aliasing across
-   pitch/MSAA views not modelled, depth-source resolve
-   skipped, per-fetch sampler state/LOD clamps not modelled
-   (one linear+mip sampler). Next: compile test — no fake
+   viewport bottom) else 720, screen scissor not captured,
+   tile aliasing across pitch/MSAA views not modelled,
+   depth-source resolve skipped. Next: compile test — no fake
    frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable

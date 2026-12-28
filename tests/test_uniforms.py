@@ -24,11 +24,11 @@ class PackUniforms(unittest.TestCase):
         self.assertEqual(len(consts), CONST_SNAPSHOT_DWORDS)
         self.assertEqual(len(pack_uniforms(consts, fetch, False)),
                          UNIFORM_BYTES)
-        self.assertEqual(UNIFORM_BYTES, 5024)
+        self.assertEqual(UNIFORM_BYTES, 5040)
 
     def test_vertex_stage_gets_vs_window(self):
         consts, fetch = snapshot()
-        words = struct.unpack("<1256I",
+        words = struct.unpack("<1260I",
                               pack_uniforms(consts, fetch, False))
         self.assertEqual(words[0], 0xA0000000)        # c0.x
         self.assertEqual(words[1023], 0xA0000000 + 1023)  # c255.w
@@ -39,7 +39,7 @@ class PackUniforms(unittest.TestCase):
 
     def test_pixel_stage_gets_ps_window(self):
         consts, fetch = snapshot()
-        words = struct.unpack("<1256I",
+        words = struct.unpack("<1260I",
                               pack_uniforms(consts, fetch, True))
         self.assertEqual(words[0], 0xB0000000)
         self.assertEqual(words[1023], 0xB0000000 + 1023)

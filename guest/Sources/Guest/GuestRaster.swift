@@ -12,8 +12,9 @@ import Foundation
 /// preserved: a resolve copies the EDRAM target the preceding
 /// draws rendered, then optionally clears it) for MetalGuestView
 /// to encode/execute; draws carry fetch-constant + uniform +
-/// 27-dword render-state snapshots (surface/color/depth info,
-/// blend/depth/stencil control, viewport/scissor — layout mirrors hle.c and
+/// 31-dword render-state snapshots (surface/color/depth info,
+/// per-RT blend/depth/stencil control, cull, alpha test,
+/// viewport/scissor — layout mirrors hle.c and
 /// x360/fetch.py decode_render_state). Present stores the
 /// frontbuffer descriptor (tiled frontbuffers are untiled; linear
 /// assumed BGRA8). Skips are counted, never faked as rendered.
@@ -34,14 +35,14 @@ final class GuestRasterState {
         // 2088 dwords: [0..<1024] VS ALU, [1024..<2048] PS ALU,
         // [2048..<2056] bools, [2056..<2088] loops.
         var constRegs: [UInt32]
-        var stateRegs: [UInt32]  // 27 dwords, see RenderState
+        var stateRegs: [UInt32]  // 31 dwords, see RenderState
         var state: RenderState? {
             RenderState.decode(stateRegs)
         }
     }
 
-    /// Decoded RB_* render state for one draw (RT0 rendered;
-    /// RT1-3 carried for resolve source identity, MRT not faked).
+    /// Decoded RB_* render state for one draw (MRT0-3: a nonzero
+    /// RB_COLOR_MASK nibble = that RT is written).
     struct RenderState {
         var surfacePitch: Int
         var msaa: Int
@@ -50,14 +51,19 @@ final class GuestRasterState {
         var depthBase: Int
         var depthFormat: Int
         var edramMode: Int
-        var blendControl: UInt32
-        var writeMask: UInt32
+        var blendControls: [UInt32]  // per RT0-3
+        var writeMasks: [UInt32]     // mask nibble per RT0-3
         var blendFactor: [Float]
         var depthControl: UInt32
         var stencilRef: UInt32
         var stencilReadMask: UInt32
         var stencilWriteMask: UInt32
         var alphaTestEnable: Bool
+        var alphaFunc: UInt32
+        var alphaRef: Float
+        var cullFront: Bool
+        var cullBack: Bool
+        var frontFaceCW: Bool
         var vteCntl: UInt32
         var viewportScale: [Float]   // xyz effective
         var viewportOffset: [Float]  // xyz effective (+win offset)
@@ -72,14 +78,18 @@ final class GuestRasterState {
             depthEnable && depthControl & 4 != 0
         }
         var stencilEnable: Bool { depthControl & 1 != 0 }
-        var blendEnable: Bool {
-            let c = blendControl
+        var activeColorTargets: [Int] {
+            depthOnly ? [] : (0..<4).filter { writeMasks[$0] != 0 }
+        }
+        func blendEnable(rt: Int) -> Bool {
+            let c = blendControls[rt]
             return !(c & 0x1F == 1 && (c >> 5) & 7 == 0
                      && (c >> 8) & 0x1F == 0
                      && (c >> 16) & 0x1F == 1
                      && (c >> 21) & 7 == 0
                      && (c >> 24) & 0x1F == 0)
         }
+        var blendEnable: Bool { blendEnable(rt: 0) }
         /// Base format: gamma/view formats share the base surface.
         static func baseFormat(_ fmt: Int) -> Int {
             [1: 0, 10: 2, 12: 3][fmt] ?? fmt
@@ -124,7 +134,7 @@ final class GuestRasterState {
         }
 
         static func decode(_ r: [UInt32]) -> RenderState? {
-            guard r.count == 27 else { return nil }
+            guard r.count == 31 else { return nil }
             func s15(_ v: UInt32) -> Int {
                 let x = Int(v & 0x7FFF)
                 return x & 0x4000 != 0 ? x - 0x8000 : x
@@ -161,8 +171,10 @@ final class GuestRasterState {
                 depthBase: Int(r[5] & 0xFFF),
                 depthFormat: Int((r[5] >> 16) & 0xF),
                 edramMode: Int(r[14] & 7),
-                blendControl: r[7],
-                writeMask: r[8] & 0xF,
+                blendControls: [r[7], r[28], r[29], r[30]],
+                writeMasks: (0..<4).map {
+                    (r[8] >> UInt32(4 * $0)) & 0xF
+                },
                 blendFactor: (9...12).map {
                     Float(bitPattern: r[$0])
                 },
@@ -171,6 +183,10 @@ final class GuestRasterState {
                 stencilReadMask: (r[13] >> 8) & 0xFF,
                 stencilWriteMask: (r[13] >> 16) & 0xFF,
                 alphaTestEnable: r[15] & 8 != 0,
+                alphaFunc: r[15] & 7,
+                alphaRef: Float(bitPattern: r[27]),
+                cullFront: r[23] & 1 != 0, cullBack: r[23] & 2 != 0,
+                frontFaceCW: r[23] & 4 != 0,
                 vteCntl: vte, viewportScale: scale,
                 viewportOffset: offset, windowOffset: winOff,
                 scissorTL: tl, scissorBR: br)
@@ -227,14 +243,16 @@ final class GuestRasterState {
     }
 
     struct Shader {
-        var msl: String
+        var msl: String  // default variant (VS, or PS RT0)
         var pixel: Bool
         var unsupported: [String]
+        var words: [UInt32] = []  // for MRT variant retranslation
     }
 
     private let lock = NSLock()
     private(set) var guestBase: UnsafeMutablePointer<UInt8>?
     private(set) var shaders: [UInt32: Shader] = [:]
+    private var shaderVariants: [String: String] = [:]
     private(set) var queue: [QueueItem] = []
     private(set) var presentFB: UInt32 = 0
     private(set) var presentWidth: UInt32 = 0
@@ -258,6 +276,9 @@ final class GuestRasterState {
     var viewportDraws = 0
     var viewportUnsupported = 0
     var scissoredDraws = 0
+    var mrtDraws = 0
+    var culledDraws = 0
+    var samplerApprox = 0
 
     func setBase(_ base: UnsafeMutablePointer<UInt8>) {
         lock.lock(); guestBase = base; lock.unlock()
@@ -270,6 +291,24 @@ final class GuestRasterState {
     func shader(hash: UInt32) -> Shader? {
         lock.lock(); defer { lock.unlock() }
         return shaders[hash]
+    }
+
+    /// MSL for a pixel shader writing exactly `colorTargets`
+    /// (MRT mask); retranslated from stored microcode, cached.
+    func pixelShaderMSL(hash: UInt32, colorTargets: Int) -> String? {
+        if colorTargets == 1 { return shader(hash: hash)?.msl }
+        let key = "\(hash)/\(colorTargets)"
+        lock.lock()
+        if let hit = shaderVariants[key] {
+            lock.unlock(); return hit
+        }
+        let words = shaders[hash]?.words ?? []
+        lock.unlock()
+        guard !words.isEmpty else { return nil }
+        let result = ShaderTranslator.translate(
+            dwords: words, pixel: true, colorTargets: colorTargets)
+        lock.lock(); shaderVariants[key] = result.msl; lock.unlock()
+        return result.msl
     }
 
     func queueDraw(_ draw: Draw) {
@@ -322,7 +361,8 @@ final class GuestRasterState {
             + "blend \(blendDraws) depth \(depthDraws) "
             + "badState \(unsupportedState) "
             + "vport \(viewportDraws)/\(viewportUnsupported) "
-            + "scissorEmpty \(scissoredDraws)"
+            + "scissorEmpty \(scissoredDraws) mrt \(mrtDraws) "
+            + "culled \(culledDraws) sampApprox \(samplerApprox)"
     }
 }
 
@@ -346,7 +386,8 @@ func applex360ShaderLoaded(_ base: UnsafeMutablePointer<UInt8>,
                                             pixel: type != 0)
     state.storeShader(hash: hash,
                       shader: .init(msl: result.msl, pixel: type != 0,
-                                    unsupported: result.unsupported))
+                                    unsupported: result.unsupported,
+                                    words: words))
     print("[applex360] shader \(type != 0 ? "ps" : "vs") "
         + "hash=\(String(hash, radix: 16)) fetch=\(result.fetchCount) "
         + "unsupported=\(result.unsupported)")
@@ -368,7 +409,7 @@ func applex360GpuDraw(_ base: UnsafeMutablePointer<UInt8>,
     // now; the pointers are only valid during this call.
     let regs = (0..<192).map { fetchRegs[$0] }
     let consts = (0..<2088).map { constRegs[$0] }
-    let stateSnapshot = (0..<27).map { stateRegs[$0] }
+    let stateSnapshot = (0..<31).map { stateRegs[$0] }
     state.queueDraw(.init(prim: prim, indexCount: indexCount,
                           srcSel: srcSel, indexBase: indexBase,
                           indexSize: indexSize,

@@ -7,10 +7,13 @@ import SwiftUI
 /// Honest scope: queued draws render into a cached host EDRAM
 /// color target keyed by (RB_COLOR_INFO base tiles, base format,
 /// RB_SURFACE_INFO pitch, MSAA) with a cached depth-stencil
-/// target keyed by (RB_DEPTH_INFO base, pitch, MSAA) — RT0 only,
-/// MRT1-3 are decoded/carried but not rendered (not faked).
-/// Pipeline state carries RB_BLENDCONTROL0 blend equations +
-/// RB_COLOR_MASK write mask (depth-only mode forces mask 0);
+/// target keyed by (RB_DEPTH_INFO base, pitch, MSAA). MRT0-3:
+/// every RT with a nonzero RB_COLOR_MASK nibble gets its own
+/// cached target + pipeline attachment (shader retranslated as
+/// an MRT variant writing exactly those [[color(n)]] outputs);
+/// depth-only draws attach RT0 with write mask 0.
+/// Pipeline state carries per-RT RB_BLENDCONTROL0-3 blend
+/// equations + RB_COLOR_MASK nibble write masks;
 /// depth-stencil state carries RB_DEPTHCONTROL test/write/func
 /// + stencil faces and RB_STENCILREFMASK ref/masks. Unknown
 /// blend factor/op or color format = draw skipped + counted.
@@ -30,10 +33,17 @@ import SwiftUI
 /// window scissor (PA_SC_WINDOW_*) are applied per draw;
 /// inexpressible viewports and empty scissors skip + count,
 /// unset (all-zero) registers fall back to full target counted.
-/// Screen scissor/cull/alpha-test are not applied yet. Textures
-/// upload authored mip chains and cube faces (GuestTexture);
-/// one linear sampler with mip filtering (per-fetch sampler
-/// state / LOD clamps not modelled). Present untiles a tiled frontbuffer or uploads linear
+/// Screen scissor is not captured yet. Cull (PA_SU_SC_MODE_CNTL
+/// front/back/FACE) and alpha test (RB_COLORCONTROL func +
+/// RB_ALPHA_REF, discard in the pixel shader) are applied;
+/// cull-both polygonal draws are skipped + counted (exact: no
+/// rasterization). Textures upload authored mip chains and cube
+/// faces (GuestTexture) with a per-fetch-constant sampler array
+/// (clamp/filters/aniso/LOD clamps/border from the fetch
+/// constant; halfway + mirror-border clamp and LOD bias have
+/// no Metal sampler equivalent = counted approximations).
+/// tfetch-instruction filter overrides are not decoded.
+/// Present untiles a tiled frontbuffer or uploads linear
 /// BGRA8 (documented assumption); with no frontbuffer yet the
 /// last EDRAM target is blitted so real draws are visible.
 struct MetalGuestView: UIViewRepresentable {
@@ -80,7 +90,8 @@ struct MetalGuestView: UIViewRepresentable {
         private var guestBufferTried = false
         private var placeholder: MTLTexture?
         private var placeholderCube: MTLTexture?
-        private var sampler: MTLSamplerState?
+        private var samplerCache: [String: MTLSamplerState] = [:]
+        private var defaultSampler: MTLSamplerState?
         private var textureCache: [String: MTLTexture] = [:]
         private(set) var framesPresented = 0
 
@@ -229,20 +240,29 @@ struct MetalGuestView: UIViewRepresentable {
         private func pipeline(
             device: MTLDevice, vsHash: UInt32, psHash: UInt32,
             state: GuestRasterState.RenderState,
-            format: MTLPixelFormat
+            formats: [Int: MTLPixelFormat], active: [Int]
         ) -> MTLRenderPipelineState? {
-            let mask = state.depthOnly ? 0 : state.writeMask
-            let key = "\(vsHash)/\(psHash)/\(format.rawValue)/"
-                + "\(state.samples)/\(state.blendControl)/\(mask)"
+            let mask = active.reduce(0) { $0 | (1 << $1) }
+            let key = "\(vsHash)/\(psHash)/\(mask)/"
+                + active.map {
+                    "\(formats[$0]?.rawValue ?? 0)/"
+                        + "\(state.blendControls[$0])/"
+                        + "\(state.writeMasks[$0])"
+                }.joined(separator: ",")
+                + "/\(state.samples)"
             if let p = pipelines[key] { return p }
             if failedPipelines.contains(key) { return nil }
             let raster = GuestRasterState.shared
+            // MRT variant writes exactly the active [[color(n)]];
+            // RT0-only / depth-only keep the plain float4 shader.
+            let psMSL = raster.pixelShaderMSL(
+                hash: psHash, colorTargets: mask == 0 ? 1 : mask)
             guard let vs = raster.shader(hash: vsHash),
-                  let ps = raster.shader(hash: psHash),
+                  let psMSL,
                   let vsLib = try? device.makeLibrary(
                       source: vs.msl, options: nil),
                   let psLib = try? device.makeLibrary(
-                      source: ps.msl, options: nil),
+                      source: psMSL, options: nil),
                   let vfn = vsLib.makeFunction(name: "xenos_vs"),
                   let pfn = psLib.makeFunction(name: "xenos_ps")
             else {
@@ -256,39 +276,47 @@ struct MetalGuestView: UIViewRepresentable {
             desc.depthAttachmentPixelFormat = .depth32Float_stencil8
             desc.stencilAttachmentPixelFormat =
                 .depth32Float_stencil8
-            let att = desc.colorAttachments[0]!
-            att.pixelFormat = format
-            var writeMask: MTLColorWriteMask = []
-            if mask & 1 != 0 { writeMask.insert(.red) }
-            if mask & 2 != 0 { writeMask.insert(.green) }
-            if mask & 4 != 0 { writeMask.insert(.blue) }
-            if mask & 8 != 0 { writeMask.insert(.alpha) }
-            att.writeMask = writeMask
-            if state.blendEnable {
-                let c = state.blendControl
-                guard let src = blendFactor(c & 0x1F, alpha: false),
-                      let op = blendOp((c >> 5) & 7),
-                      let dst = blendFactor((c >> 8) & 0x1F,
-                                            alpha: false),
-                      let srcA = blendFactor((c >> 16) & 0x1F,
-                                             alpha: true),
-                      let opA = blendOp((c >> 21) & 7),
-                      let dstA = blendFactor((c >> 24) & 0x1F,
-                                             alpha: true)
-                else {
-                    // Unknown factor/op: counted by caller via
-                    // failed pipeline, never blended wrong.
+            for rt in active.isEmpty ? [0] : active {
+                guard let format = formats[rt] else {
                     failedPipelines.insert(key)
-                    raster.unsupportedState += 1
                     return nil
                 }
-                att.isBlendingEnabled = true
-                att.sourceRGBBlendFactor = src
-                att.rgbBlendOperation = op
-                att.destinationRGBBlendFactor = dst
-                att.sourceAlphaBlendFactor = srcA
-                att.alphaBlendOperation = opA
-                att.destinationAlphaBlendFactor = dstA
+                let att = desc.colorAttachments[rt]!
+                att.pixelFormat = format
+                let m = active.isEmpty ? 0 : state.writeMasks[rt]
+                var writeMask: MTLColorWriteMask = []
+                if m & 1 != 0 { writeMask.insert(.red) }
+                if m & 2 != 0 { writeMask.insert(.green) }
+                if m & 4 != 0 { writeMask.insert(.blue) }
+                if m & 8 != 0 { writeMask.insert(.alpha) }
+                att.writeMask = writeMask
+                if !active.isEmpty && state.blendEnable(rt: rt) {
+                    let c = state.blendControls[rt]
+                    guard let src = blendFactor(c & 0x1F,
+                                                alpha: false),
+                          let op = blendOp((c >> 5) & 7),
+                          let dst = blendFactor((c >> 8) & 0x1F,
+                                                alpha: false),
+                          let srcA = blendFactor((c >> 16) & 0x1F,
+                                                 alpha: true),
+                          let opA = blendOp((c >> 21) & 7),
+                          let dstA = blendFactor((c >> 24) & 0x1F,
+                                                 alpha: true)
+                    else {
+                        // Unknown factor/op in an active RT:
+                        // counted, never blended wrong.
+                        failedPipelines.insert(key)
+                        raster.unsupportedState += 1
+                        return nil
+                    }
+                    att.isBlendingEnabled = true
+                    att.sourceRGBBlendFactor = src
+                    att.rgbBlendOperation = op
+                    att.destinationRGBBlendFactor = dst
+                    att.sourceAlphaBlendFactor = srcA
+                    att.alphaBlendOperation = opA
+                    att.destinationAlphaBlendFactor = dstA
+                }
             }
             guard let p = try? device.makeRenderPipelineState(
                 descriptor: desc) else {
@@ -317,16 +345,16 @@ struct MetalGuestView: UIViewRepresentable {
 
         private func colorTarget(
             device: MTLDevice,
-            state: GuestRasterState.RenderState,
+            state: GuestRasterState.RenderState, rt: Int = 0,
             presentHeight: UInt32
         ) -> (key: String, target: ColorTarget)? {
             let height = targetHeight(state: state,
                                       presentHeight: presentHeight)
             let width = state.surfacePitch
             guard width > 0, width <= 8192,
-                  let format = hostFormat(state.colorFormats[0])
+                  let format = hostFormat(state.colorFormats[rt])
             else { return nil }
-            let key = state.colorKey(height: height)
+            let key = state.colorKey(rt: rt, height: height)
             if let cached = colorTargets[key] {
                 return (key, cached)
             }
@@ -365,7 +393,7 @@ struct MetalGuestView: UIViewRepresentable {
                 color: color, resolved: resolved, width: width,
                 height: height, samples: state.samples,
                 format: format,
-                guestFormat: state.colorFormats[0])
+                guestFormat: state.colorFormats[rt])
             colorTargets[key] = target
             return (key, target)
         }
@@ -411,20 +439,108 @@ struct MetalGuestView: UIViewRepresentable {
             return guestBuffer
         }
 
+        /// Per-fetch-constant sampler. Halfway / mirror-border
+        /// clamp and LOD bias have no Metal sampler equivalent:
+        /// closest mode + approximation counted once per distinct
+        /// sampler state created (mirrors
+        /// fetch.py sampler_state unsupported list).
+        private func samplerState(
+            device: MTLDevice, fetch: GuestTexture.Fetch
+        ) -> MTLSamplerState? {
+            let key = "\(fetch.clampModes)/\(fetch.magFilter)/"
+                + "\(fetch.minFilter)/\(fetch.mipFilter)/"
+                + "\(fetch.aniso)/\(fetch.mipMin)/"
+                + "\(fetch.mipMax)/\(fetch.borderColor)"
+            if let hit = samplerCache[key] { return hit }
+            let raster = GuestRasterState.shared
+            let desc = MTLSamplerDescriptor()
+            func address(_ mode: UInt32) -> MTLSamplerAddressMode {
+                switch mode {
+                case 0: return .repeat
+                case 1: return .mirroredRepeat
+                case 2: return .clampToEdge
+                case 3: return .mirrorClampToEdge
+                case 4:
+                    raster.samplerApprox += 1
+                    return .clampToEdge  // halfway: no equivalent
+                case 5:
+                    raster.samplerApprox += 1
+                    return .mirrorClampToEdge
+                case 6: return .clampToBorderColor
+                default:
+                    raster.samplerApprox += 1
+                    return .mirrorClampToEdge  // mirror-to-border
+                }
+            }
+            desc.sAddressMode = address(fetch.clampModes[0])
+            desc.tAddressMode = address(fetch.clampModes[1])
+            desc.rAddressMode = address(fetch.clampModes[2])
+            func filter(_ code: UInt32) -> MTLSamplerMinMagFilter {
+                switch code {
+                case 0: return .nearest
+                case 1: return .linear
+                default:
+                    raster.samplerApprox += 1
+                    return .linear  // baseMap/useFetchConst in const
+                }
+            }
+            desc.magFilter = filter(fetch.magFilter)
+            desc.minFilter = filter(fetch.minFilter)
+            switch fetch.mipFilter {
+            case 0: desc.mipFilter = .nearest
+            case 1: desc.mipFilter = .linear
+            case 2: desc.mipFilter = .notMipmapped  // baseMap
+            default:
+                raster.samplerApprox += 1
+                desc.mipFilter = .linear
+            }
+            switch fetch.aniso {
+            case 0, 1: desc.maxAnisotropy = 1
+            case 2: desc.maxAnisotropy = 2
+            case 3: desc.maxAnisotropy = 4
+            case 4: desc.maxAnisotropy = 8
+            case 5: desc.maxAnisotropy = 16
+            default:
+                raster.samplerApprox += 1
+                desc.maxAnisotropy = 1
+            }
+            desc.lodMinClamp = Float(fetch.mipMin)
+            desc.lodMaxClamp = fetch.mipFilter == 2
+                ? Float(fetch.mipMin)
+                : Float(max(fetch.mipMax, fetch.mipMin))
+            switch fetch.borderColor {
+            case 0: desc.borderColor = .opaqueBlack
+            case 1: desc.borderColor = .opaqueWhite
+            default:
+                raster.samplerApprox += 1
+                desc.borderColor = .opaqueBlack  // YCbCr variants
+            }
+            if fetch.lodBias != 0 {
+                // No sampler LOD bias in Metal (per-sample only).
+                raster.samplerApprox += 1
+            }
+            let made = device.makeSamplerState(descriptor: desc)
+            if let made { samplerCache[key] = made }
+            return made
+        }
+
         /// Upload (or reuse) textures for one draw's fetch-constant
         /// snapshot: authored mip chains + cube faces. Returns
         /// (32 2D textures for tex[], 32 cube textures for
-        /// tex_cube[]); unsupported slots get placeholders and
-        /// are counted. Cache key includes content hash over all
-        /// faces/levels, so guest writes re-upload.
+        /// tex_cube[], 32 samplers for samp[]); unsupported slots
+        /// get placeholders and are counted. Cache key includes
+        /// content hash over all faces/levels, so guest writes
+        /// re-upload.
         private func textures(
             device: MTLDevice,
             base: UnsafeMutablePointer<UInt8>,
             fetchRegs: [UInt32])
-            -> (tex2d: [MTLTexture], cube: [MTLTexture]) {
+            -> (tex2d: [MTLTexture], cube: [MTLTexture],
+                samplers: [MTLSamplerState]) {
             let state = GuestRasterState.shared
             var out2d: [MTLTexture] = []
             var outCube: [MTLTexture] = []
+            var outSamplers: [MTLSamplerState] = []
             func placeholders() {
                 if let placeholder { out2d.append(placeholder) }
                 if let placeholderCube {
@@ -436,7 +552,15 @@ struct MetalGuestView: UIViewRepresentable {
                 guard let fetch = GuestTexture.decodeFetch(d),
                       fetch.valid else {
                     placeholders()
+                    if let defaultSampler {
+                        outSamplers.append(defaultSampler)
+                    }
                     continue
+                }
+                if let samp = samplerState(device: device,
+                                           fetch: fetch)
+                    ?? defaultSampler {
+                    outSamplers.append(samp)
                 }
                 guard let hash = GuestTexture.sourceHash(
                         base: base, fetch: fetch) else {
@@ -518,7 +642,7 @@ struct MetalGuestView: UIViewRepresentable {
                     }
                 }
             }
-            return (out2d, outCube)
+            return (out2d, outCube, outSamplers)
         }
 
         /// Pack one stage's XenosUniforms from a draw snapshot.
@@ -542,6 +666,17 @@ struct MetalGuestView: UIViewRepresentable {
                 dst.advanced(by: (256 + 2 + 8) * 16).copyMemory(
                     from: base, byteCount: 192 * 4)
             }
+            // Alpha test tail: ref/func/enable/pad (5040 bytes).
+            let tail = dst.advanced(by: (256 + 2 + 8 + 48) * 16)
+            let st = draw.state
+            tail.storeBytes(of: st?.alphaRef ?? 0, as: Float.self)
+            tail.advanced(by: 4).storeBytes(
+                of: st?.alphaFunc ?? 7, as: UInt32.self)
+            tail.advanced(by: 8).storeBytes(
+                of: (st?.alphaTestEnable ?? false)
+                    ? UInt32(1) : UInt32(0), as: UInt32.self)
+            tail.advanced(by: 12).storeBytes(of: UInt32(0),
+                                             as: UInt32.self)
         }
 
         // MARK: ordered queue execution
@@ -583,7 +718,8 @@ struct MetalGuestView: UIViewRepresentable {
                 sd.minFilter = .linear
                 sd.magFilter = .linear
                 sd.mipFilter = .linear
-                sampler = device.makeSamplerState(descriptor: sd)
+                defaultSampler = device.makeSamplerState(
+                    descriptor: sd)
             }
             var buffer: MTLCommandBuffer?
             var encoder: MTLRenderCommandEncoder?
@@ -616,26 +752,57 @@ struct MetalGuestView: UIViewRepresentable {
                           let prim = primType(draw.prim),
                           draw.indexCount > 0,
                           draw.constRegs.count == 2088,
-                          draw.fetchRegs.count == 192,
-                          let (key, target) = colorTarget(
-                              device: device, state: renderState,
-                              presentHeight: presentHeight),
+                          draw.fetchRegs.count == 192
+                    else {
+                        state.skippedDraws += 1
+                        continue
+                    }
+                    let polygonal = [4, 5, 6, 8, 13, 14]
+                        .contains(draw.prim)
+                    if polygonal && renderState.cullFront
+                        && renderState.cullBack {
+                        // Exact: nothing rasterizes.
+                        state.culledDraws += 1
+                        continue
+                    }
+                    let active = renderState.activeColorTargets
+                    var targets: [Int: (key: String,
+                                        target: ColorTarget)] = [:]
+                    var formats: [Int: MTLPixelFormat] = [:]
+                    for rt in active.isEmpty ? [0] : active {
+                        if let made = colorTarget(
+                            device: device, state: renderState,
+                            rt: rt, presentHeight: presentHeight) {
+                            targets[rt] = made
+                            formats[rt] = made.target.format
+                        }
+                    }
+                    guard targets.count
+                            == (active.isEmpty ? 1 : active.count),
+                          let primary = targets[active.first ?? 0],
                           let depth = depthTarget(
                               device: device, state: renderState,
-                              width: target.width,
-                              height: target.height),
+                              width: primary.target.width,
+                              height: primary.target.height),
                           let pipe = pipeline(
                               device: device, vsHash: draw.vsHash,
                               psHash: draw.psHash,
                               state: renderState,
-                              format: target.format),
+                              formats: formats, active: active),
                           let depthStencil = depthState(
                               device: device, state: renderState)
                     else {
                         state.skippedDraws += 1
                         continue
                     }
-                    let passKey = key + "|"
+                    let target = primary.target
+                    if active.count > 1
+                        || (!active.isEmpty && !active.contains(0)) {
+                        state.mrtDraws += 1
+                    }
+                    let passKey = targets.keys.sorted().map {
+                        "\($0):\(targets[$0]!.key)"
+                    }.joined(separator: ",") + "|"
                         + renderState.depthKey(
                             height: target.height)
                     if encoder == nil || encoderKey != passKey {
@@ -646,14 +813,18 @@ struct MetalGuestView: UIViewRepresentable {
                             continue
                         }
                         let pass = MTLRenderPassDescriptor()
-                        let att = pass.colorAttachments[0]!
-                        att.texture = target.color
-                        att.loadAction = .load
-                        if target.samples > 1 {
-                            att.resolveTexture = target.resolved
-                            att.storeAction = .multisampleResolve
-                        } else {
-                            att.storeAction = .store
+                        for (rt, entry) in targets {
+                            let att = pass.colorAttachments[rt]!
+                            att.texture = entry.target.color
+                            att.loadAction = .load
+                            if entry.target.samples > 1 {
+                                att.resolveTexture =
+                                    entry.target.resolved
+                                att.storeAction =
+                                    .multisampleResolve
+                            } else {
+                                att.storeAction = .store
+                            }
                         }
                         pass.depthAttachment.texture = depth
                         pass.depthAttachment.loadAction = .load
@@ -664,14 +835,15 @@ struct MetalGuestView: UIViewRepresentable {
                         encoder = cmd.makeRenderCommandEncoder(
                             descriptor: pass)
                         encoderKey = passKey
-                        lastColorKey = key
+                        lastColorKey = targets[0]?.key
+                            ?? primary.key
                     }
                     guard let encoder else {
                         state.skippedDraws += 1
                         continue
                     }
                     let uniformBytes =
-                        256 * 16 + 2 * 16 + 8 * 16 + 48 * 16
+                        256 * 16 + 2 * 16 + 8 * 16 + 48 * 16 + 16
                     guard let vsUniforms = device.makeBuffer(
                               length: uniformBytes,
                               options: .storageModeShared),
@@ -701,6 +873,15 @@ struct MetalGuestView: UIViewRepresentable {
                     encoder.setBlendColor(
                         red: f[0], green: f[1], blue: f[2],
                         alpha: f[3])
+                    // Guest window space is Y-down; FACE bit set
+                    // = front faces wind clockwise there.
+                    encoder.setFrontFacing(
+                        renderState.frontFaceCW
+                            ? .clockwise : .counterClockwise)
+                    encoder.setCullMode(
+                        !polygonal ? .none
+                            : renderState.cullFront ? .front
+                            : renderState.cullBack ? .back : .none)
                     // Window scissor (all-zero BR = unset/full).
                     if renderState.scissorBR.x == 0
                         && renderState.scissorBR.y == 0 {
@@ -777,11 +958,18 @@ struct MetalGuestView: UIViewRepresentable {
                             Array(repeating: placeholderCube,
                                   count: 32), range: 32..<64)
                     }
-                    if let sampler {
-                        encoder.setFragmentSamplerState(sampler,
-                                                        index: 0)
-                        encoder.setVertexSamplerState(sampler,
-                                                      index: 0)
+                    if texs.samplers.count == 32 {
+                        encoder.setFragmentSamplerStates(
+                            texs.samplers, range: 0..<32)
+                        encoder.setVertexSamplerStates(
+                            texs.samplers, range: 0..<32)
+                    } else if let defaultSampler {
+                        encoder.setFragmentSamplerStates(
+                            Array(repeating: defaultSampler,
+                                  count: 32), range: 0..<32)
+                        encoder.setVertexSamplerStates(
+                            Array(repeating: defaultSampler,
+                                  count: 32), range: 0..<32)
                     }
                     if draw.srcSel == 2 {  // auto
                         encoder.drawPrimitives(
@@ -822,9 +1010,9 @@ struct MetalGuestView: UIViewRepresentable {
 
         /// One resolve, after prior draws are flushed. Copy reads
         /// the matching EDRAM target (src select names RT0-3;
-        /// only RT0 is rendered, so RT1-3 sources have no target
-        /// and are counted skipped unless a target with that
-        /// base/format/pitch/msaa exists from an RT0 draw).
+        /// MRT draws render every active RT, so any RT source
+        /// with a matching base/format/pitch/msaa target copies;
+        /// otherwise counted skipped).
         private func executeResolve(
             device: MTLDevice,
             base: UnsafeMutablePointer<UInt8>,

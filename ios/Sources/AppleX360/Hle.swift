@@ -10972,14 +10972,16 @@ HLE_GRP(XamShowMarketplacePurchaseOrderUIEx, HLE_ERR_CANCELLED)
  * the Metal guest shell, and vertex/texture fetch-constant decode
  * exports, EDRAM resolve detection (draw with RB_MODECONTROL
  * edram_mode==6 is a resolve: RB_COPY_* decoded, weak resolve hook,
- * never queued as a draw), and a 27-dword render-state snapshot
- * per draw (surface/color0-3/depth info, depth+blend control,
- * color mask, blend factor, stencil ref/mask, mode/color control,
- * PA_CL_VTE_CNTL + PA_CL_VPORT_XSCALE..ZOFFSET, PA_SU_SC_MODE_CNTL,
- * PA_SC_WINDOW_OFFSET + window scissor TL/BR)
- * so the guest shell can bind a real EDRAM color+depth target
- * with blend/write-mask/depth-stencil state and apply the guest
- * viewport/window scissor. Screen scissor is not captured
+ * never queued as a draw), and a 31-dword render-state snapshot
+ * per draw (surface/color0-3/depth info, depth+blend control
+ * RT0-3, color mask, blend factor, stencil ref/mask, mode/color
+ * control, PA_CL_VTE_CNTL + PA_CL_VPORT_XSCALE..ZOFFSET,
+ * PA_SU_SC_MODE_CNTL, PA_SC_WINDOW_OFFSET + window scissor TL/BR,
+ * RB_ALPHA_REF)
+ * so the guest shell can bind real EDRAM MRT color+depth targets
+ * with per-RT blend/write-mask/depth-stencil state, cull mode and
+ * alpha test, and apply the guest viewport/window scissor.
+ * Screen scissor is not captured
  * (register index not verified). Tiled untile/texture
  * upload/resolve execution live in the guest shell
  * (GuestTexture.swift) + tested
@@ -11012,6 +11014,7 @@ static struct {
     uint64_t uniform_snapshots, state_snapshots;
     uint64_t draws_blend, draws_depth_test, draws_stencil;
     uint64_t draws_depth_only, draws_viewport, draws_scissor;
+    uint64_t draws_mrt, draws_cull, draws_alpha_test;
     uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t last_prim, last_index_count, last_index_base;
     uint32_t last_resolve_dest, last_resolve_w, last_resolve_h;
@@ -11029,6 +11032,7 @@ typedef struct {
     uint64_t state_snapshots, draws_blend, draws_depth_test;
     uint64_t draws_stencil, draws_depth_only;
     uint64_t draws_viewport, draws_scissor;
+    uint64_t draws_mrt, draws_cull, draws_alpha_test;
     uint64_t resolves, resolve_clears, resolve_bad;
     uint32_t width, height, ring_dwords, ring_rptr;
     uint32_t last_surface_pitch, last_msaa, last_edram_mode;
@@ -11057,6 +11061,9 @@ void applex360_gpu_stats(AppleX360GpuStats *out) {
     out->draws_depth_only = gpu.draws_depth_only;
     out->draws_viewport = gpu.draws_viewport;
     out->draws_scissor = gpu.draws_scissor;
+    out->draws_mrt = gpu.draws_mrt;
+    out->draws_cull = gpu.draws_cull;
+    out->draws_alpha_test = gpu.draws_alpha_test;
     out->last_surface_pitch = gpu_regs[0x2000] & 0x3FFF;
     out->last_msaa = (gpu_regs[0x2000] >> 16) & 3;
     out->last_edram_mode = gpu_regs[0x2208] & 7;
@@ -11139,7 +11146,7 @@ int applex360_gpu_texture_fetch(int slot, AppleX360TextureFetch *out) {
  * [1024..2047] PS ALU c0-c255 (0x4400), [2048..2055] bool
  * constants (0x4900), [2056..2087] loop constants (0x4908).
  * The shell copies it and uploads per-stage XenosUniforms.
- * state_regs: render-state snapshot, 27 dwords valid only during
+ * state_regs: render-state snapshot, 31 dwords valid only during
  * the call: [0] RB_SURFACE_INFO 0x2000, [1..4] RB_COLOR{,1,2,3}
  * _INFO 0x2001/0x2003/0x2004/0x2005 (non-contiguous: depth info
  * sits between RT0 and RT1), [5] RB_DEPTH_INFO 0x2002,
@@ -11150,10 +11157,14 @@ int applex360_gpu_texture_fetch(int slot, AppleX360TextureFetch *out) {
  * [16] PA_CL_VTE_CNTL 0x2206, [17..22] PA_CL_VPORT_XSCALE..
  * ZOFFSET 0x210F..0x2114 (float bits), [23] PA_SU_SC_MODE_CNTL
  * 0x2205, [24] PA_SC_WINDOW_OFFSET 0x2080, [25] PA_SC_WINDOW
- * _SCISSOR_TL 0x2081, [26] PA_SC_WINDOW_SCISSOR_BR 0x2082.
- * The shell copies it and binds a cached EDRAM color+depth
- * target with pipeline blend/mask + depth-stencil state and
- * applies viewport/window scissor
+ * _SCISSOR_TL 0x2081, [26] PA_SC_WINDOW_SCISSOR_BR 0x2082,
+ * [27] RB_ALPHA_REF 0x210E (float bits), [28..30]
+ * RB_BLENDCONTROL1..3 0x2203/0x2204/0x2207 (non-contiguous).
+ * RB_COLOR_MASK [8] carries one write-mask nibble per RT.
+ * The shell copies it and binds cached EDRAM MRT color+depth
+ * targets with per-RT pipeline blend/mask + depth-stencil state,
+ * cull mode/front facing and alpha test, and applies
+ * viewport/window scissor
  * (x360/fetch.py decode_render_state is the tested mirror). */
 __attribute__((weak)) void applex360_gpu_draw(
         uint8_t *base, uint32_t prim, uint32_t index_count,
@@ -11424,7 +11435,7 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
     memcpy(&const_snapshot[2056], &gpu_regs[0x4908], 32 * 4);
     gpu.uniform_snapshots++;
     /* Render-state snapshot (see hook comment for layout). */
-    static uint32_t state_snapshot[27];
+    static uint32_t state_snapshot[31];
     state_snapshot[0] = gpu_regs[0x2000];
     state_snapshot[1] = gpu_regs[0x2001];
     state_snapshot[2] = gpu_regs[0x2003];
@@ -11452,6 +11463,10 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
     state_snapshot[24] = gpu_regs[0x2080];
     state_snapshot[25] = gpu_regs[0x2081];
     state_snapshot[26] = gpu_regs[0x2082];
+    state_snapshot[27] = gpu_regs[0x210E];
+    state_snapshot[28] = gpu_regs[0x2203];
+    state_snapshot[29] = gpu_regs[0x2204];
+    state_snapshot[30] = gpu_regs[0x2207];
     gpu.state_snapshots++;
     if ((state_snapshot[16] & 0xF) == 0xF) gpu.draws_viewport++;
     if (state_snapshot[26] != 0) gpu.draws_scissor++;
@@ -11465,6 +11480,11 @@ static void gpu_draw_packet(uint8_t *base, uint32_t opcode,
     if (state_snapshot[6] & 2) gpu.draws_depth_test++;
     if (state_snapshot[6] & 1) gpu.draws_stencil++;
     if ((state_snapshot[14] & 7) == 5) gpu.draws_depth_only++;
+    /* MRT = a mask nibble beyond RT0 is written (not depth-only). */
+    if ((state_snapshot[8] & 0xFFF0) && (state_snapshot[14] & 7) != 5)
+        gpu.draws_mrt++;
+    if (state_snapshot[23] & 3) gpu.draws_cull++;
+    if (state_snapshot[15] & 8) gpu.draws_alpha_test++;
     applex360_gpu_draw(base, prim, index_count, src_sel, index_base,
                        index_size, index_32bit, endian,
                        gpu.shader_hash[0], gpu.shader_hash[1],

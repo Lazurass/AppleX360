@@ -8,9 +8,13 @@ for the common ALU/fetch surface. Fetch helpers are real MSL now
 buffer using the fetch constants in XenosUniforms (float/half
 formats exact; packed formats unsigned-normalized approximation,
 counted unsupported because signed/normalized instruction flags are
-not decoded yet), tfetch 1D/2D/cube samples bound texture arrays and
-applies fetch-constant swizzle + exponent adjust (other dimensions
-counted unsupported). Unknown opcodes emit a loud comment and flip
+not decoded yet), tfetch 1D/2D/cube samples bound texture arrays with a
+per-fetch-constant sampler array and applies fetch-constant
+swizzle + exponent adjust (other dimensions counted unsupported).
+Pixel shaders emit MRT variants (color_targets mask -> struct
+with exactly those [[color(n)]] outputs; default RT0 float4) and
+alpha test (RB_COLORCONTROL func + RB_ALPHA_REF in uniforms,
+discard on oC0.a). Unknown opcodes emit a loud comment and flip
 ok=False. MSL is still uncompiled by Metal until a guest build
 runs it; nothing here claims a rendered frame.
 
@@ -78,7 +82,24 @@ struct XenosUniforms {
     uint4 bools[2];
     uint4 loops[8];
     uint4 fetch[48];
+    float alpha_ref;
+    uint alpha_func;
+    uint alpha_enable;
+    uint pad;
 };
+static bool xenos_alpha_pass(float a, constant XenosUniforms &u) {
+    if (u.alpha_enable == 0u) return true;
+    switch (u.alpha_func) {
+    case 0u: return false;
+    case 1u: return a < u.alpha_ref;
+    case 2u: return a == u.alpha_ref;
+    case 3u: return a <= u.alpha_ref;
+    case 4u: return a > u.alpha_ref;
+    case 5u: return a != u.alpha_ref;
+    case 6u: return a >= u.alpha_ref;
+    default: return true;
+    }
+}
 static uint xenos_swap(uint v, uint e) {
     if (e == 1) return ((v >> 8) & 0x00FF00FFu) | ((v << 8) & 0xFF00FF00u);
     if (e == 2) return (v >> 24) | ((v >> 8) & 0xFF00u)
@@ -336,6 +357,7 @@ class Stats:
     alu: int = 0
     fetch: int = 0
     unsupported: list = field(default_factory=list)
+    writes_color_targets: int = 0  # oC0-3 export mask (pixel)
 
     @property
     def ok(self):
@@ -401,6 +423,7 @@ class _Emitter:
     def export_target(self, dest):
         if self.pixel:
             if dest < 4:
+                self.stats.writes_color_targets |= 1 << dest
                 return f"out_color[{dest}]"
             if dest == 61:
                 return None  # depth export not built
@@ -565,15 +588,15 @@ class _Emitter:
         elif f.opcode == 1:
             if f.dimension == 1:  # 2D: real sample + swizzle/exp
                 expr = (f"xenos_tex_result(tex[{f.const_index}]"
-                        f".sample(samp, r[{f.src}].xy), u, "
+                        f".sample(samp[{f.const_index}], r[{f.src}].xy), u, "
                         f"{f.const_index})")
             elif f.dimension == 0:  # 1D uploaded as 2D height 1
                 expr = (f"xenos_tex_result(tex[{f.const_index}]"
-                        f".sample(samp, float2(r[{f.src}].x, 0.5)), "
+                        f".sample(samp[{f.const_index}], float2(r[{f.src}].x, 0.5)), "
                         f"u, {f.const_index})")
             elif f.dimension == 3:  # cube direction in r.xyz
                 expr = (f"xenos_tex_result(tex_cube[{f.const_index}]"
-                        f".sample(samp, r[{f.src}].xyz), u, "
+                        f".sample(samp[{f.const_index}], r[{f.src}].xyz), u, "
                         f"{f.const_index})")
             else:
                 self.stats.unsupported.append(
@@ -621,8 +644,10 @@ def reachable_cf(dwords):
     return [seen[k] for k in sorted(seen)]
 
 
-def translate(dwords, pixel):
-    """Return (msl_source, Stats). dwords: host-order uint32 list."""
+def translate(dwords, pixel, color_targets=1):
+    """Return (msl_source, Stats). dwords: host-order uint32 list.
+    color_targets: MRT mask of [[color(n)]] outputs to emit for a
+    pixel shader (1 = plain RT0 float4 return)."""
     cfs = reachable_cf(dwords)
     em = _Emitter(pixel)
     em.stats.cf = len(cfs)
@@ -717,9 +742,20 @@ def translate(dwords, pixel):
                 "    device const uint *guest_mem [[buffer(1)]],\n"
                 "    array<texture2d<float>, 32> tex [[texture(0)]],\n"
                 "    array<texturecube<float>, 32> tex_cube [[texture(32)]],\n"
-                "    sampler samp [[sampler(0)]]) {\n")
+                "    array<sampler, 32> samp [[sampler(0)]]) {\n")
     if pixel:
-        sig = (f"{kind} float4 {name}(\n"
+        if not 1 <= color_targets <= 15:
+            raise ValueError(f"color_targets mask {color_targets}")
+        if color_targets == 1:
+            ret = "float4"
+            pre = ""
+        else:
+            ret = "XenosFragmentOut"
+            fields = "".join(
+                f"    float4 color{rt} [[color({rt})]];\n"
+                for rt in range(4) if color_targets >> rt & 1)
+            pre = f"struct XenosFragmentOut {{\n{fields}}};\n"
+        sig = (pre + f"{kind} {ret} {name}(\n"
                "    XenosVarying in [[stage_in]],\n" + bindings +
                "    float4 out_color[4] = {float4(0), float4(0),"
                " float4(0), float4(0)};")
@@ -767,7 +803,16 @@ def translate(dwords, pixel):
     loop.append("    }")
     if pixel:
         tail = ("    if (killed) discard_fragment();\n"
-                "    return out_color[0];\n}")
+                "    if (!xenos_alpha_pass(out_color[0].a, u)) "
+                "discard_fragment();\n")
+        if color_targets == 1:
+            tail += "    return out_color[0];\n}"
+        else:
+            assigns = "".join(
+                f"    outv.color{rt} = out_color[{rt}];\n"
+                for rt in range(4) if color_targets >> rt & 1)
+            tail += ("    XenosFragmentOut outv;\n" + assigns
+                     + "    return outv;\n}")
     else:
         tail = ("    XenosVarying outv;\n"
                 "    outv.position = out_position;\n"

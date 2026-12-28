@@ -113,12 +113,12 @@ class ShaderTest(unittest.TestCase):
         msl, stats = translate(program([[w0, w1, 1 << 16]], 1),
                                pixel=True)  # dimension 1 = 2D
         self.assertTrue(stats.ok, stats.unsupported)
-        self.assertIn("tex[3].sample(samp, r[0].xy)", msl)
+        self.assertIn("tex[3].sample(samp[3], r[0].xy)", msl)
         self.assertIn("xenos_tex_result", msl)
         msl, stats = translate(program([[w0, w1, 3 << 16]], 1),
                                pixel=True)  # cube
         self.assertTrue(stats.ok, stats.unsupported)
-        self.assertIn("tex_cube[3].sample(samp, r[0].xyz)", msl)
+        self.assertIn("tex_cube[3].sample(samp[3], r[0].xyz)", msl)
         self.assertIn("array<texturecube<float>, 32> tex_cube "
                       "[[texture(32)]]", msl)
         msl, stats = translate(program([[w0, w1, 0]], 1),

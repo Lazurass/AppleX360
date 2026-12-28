@@ -241,7 +241,7 @@ struct GuestView: View {
                 Section("About") {
                     Text("Per-game settings for title \(titleID). "
                          + "Graphics options apply to the Metal "
-                         + "EDRAM layer (render target + blend/depth state + resolve; RT0 only).")
+                         + "EDRAM layer (MRT render targets + blend/depth/cull/alpha/sampler state + resolve).")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

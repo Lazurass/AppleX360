@@ -14,6 +14,11 @@ import Foundation
 /// (mipMin > 0) and unknown formats return nil and are counted
 /// by the caller as unsupported (placeholder bound), never faked.
 /// Swizzle/exp-adjust stay in the MSL tfetch path, not here.
+/// Sampler fields (clamp/filters/aniso/lod/border) decode here;
+/// MetalGuestView builds a per-slot MTLSamplerState from them
+/// (mirror of fetch.py sampler_state; halfway/mirror-border
+/// clamp + lod bias have no Metal sampler equivalent and are
+/// counted approximations there).
 enum GuestTexture {
     struct Fetch {
         var type: UInt32
@@ -31,6 +36,13 @@ enum GuestTexture {
         var mipAddress: UInt32
         var mipMin: UInt32
         var mipMax: UInt32
+        var clampModes: [UInt32]  // x/y/z, 0-7
+        var magFilter: UInt32
+        var minFilter: UInt32
+        var mipFilter: UInt32
+        var aniso: UInt32
+        var lodBias: Int          // 32nds
+        var borderColor: UInt32
         var valid: Bool { type == 2 && width > 0 && height > 0 }
     }
 
@@ -63,7 +75,19 @@ enum GuestTexture {
             packedMips: (d[5] >> 11) & 1 != 0,
             mipAddress: d[5] & 0xFFFFF000,
             mipMin: (d[4] >> 2) & 0xF,
-            mipMax: (d[4] >> 6) & 0xF)
+            mipMax: (d[4] >> 6) & 0xF,
+            clampModes: (0..<3).map {
+                (d[0] >> UInt32(10 + 3 * $0)) & 7
+            },
+            magFilter: (d[3] >> 19) & 3,
+            minFilter: (d[3] >> 21) & 3,
+            mipFilter: (d[3] >> 23) & 3,
+            aniso: (d[3] >> 25) & 7,
+            lodBias: {
+                let v = Int((d[4] >> 12) & 0x3FF)
+                return v & 0x200 != 0 ? v - 0x400 : v
+            }(),
+            borderColor: d[5] & 3)
     }
 
     /// XGAddress2DTiledOffset element index; pitch in elements,

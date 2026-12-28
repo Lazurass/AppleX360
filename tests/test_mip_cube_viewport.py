@@ -173,9 +173,9 @@ def state_regs(**kw):
 
 
 class ViewportScissorTest(unittest.TestCase):
-    def test_snapshot_27_and_viewport(self):
+    def test_snapshot_31_and_viewport(self):
         snap = state_regs()
-        self.assertEqual(len(snap), 27)
+        self.assertEqual(len(snap), 31)
         st = fetch.decode_render_state(snap)
         self.assertEqual(st.viewport_scale, (640.0, -360.0, 0.5))
         self.assertEqual(st.viewport_offset, (640.0, 360.0, 0.25))

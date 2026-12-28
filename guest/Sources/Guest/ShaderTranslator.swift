@@ -8,8 +8,11 @@ import Foundation
 /// Fetch helpers are real MSL (raster/fetch stage): vfetch reads
 /// guest memory via fetch constants (float/half exact, packed
 /// unsigned-normalized approximation counted in `unsupported`),
-/// tfetch 1D/2D/cube samples bound texture arrays with fetch-constant
-/// swizzle/exp-adjust (other dimensions counted). MSL uncompiled
+/// tfetch 1D/2D/cube samples bound texture arrays with a
+/// per-fetch-constant sampler array + fetch-constant
+/// swizzle/exp-adjust (other dimensions counted). Pixel shaders
+/// emit MRT variants (colorTargets mask) and alpha test discard.
+/// MSL uncompiled
 /// by Metal until a guest build runs it.
 /// Unknown opcodes emit loud comments, never fake results.
 /// Mirror of x360/shader.py (tested there with synthetic ucode).
@@ -61,7 +64,24 @@ struct XenosUniforms {
     uint4 bools[2];
     uint4 loops[8];
     uint4 fetch[48];
+    float alpha_ref;
+    uint alpha_func;
+    uint alpha_enable;
+    uint pad;
 };
+static bool xenos_alpha_pass(float a, constant XenosUniforms &u) {
+    if (u.alpha_enable == 0u) return true;
+    switch (u.alpha_func) {
+    case 0u: return false;
+    case 1u: return a < u.alpha_ref;
+    case 2u: return a == u.alpha_ref;
+    case 3u: return a <= u.alpha_ref;
+    case 4u: return a > u.alpha_ref;
+    case 5u: return a != u.alpha_ref;
+    case 6u: return a >= u.alpha_ref;
+    default: return true;
+    }
+}
 static uint xenos_swap(uint v, uint e) {
     if (e == 1) return ((v >> 8) & 0x00FF00FFu) | ((v << 8) & 0xFF00FF00u);
     if (e == 2) return (v >> 24) | ((v >> 8) & 0xFF00u)
@@ -218,7 +238,8 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
         return seen.keys.sorted().map { seen[$0]! }
     }
 
-    static func translate(dwords: [UInt32], pixel: Bool) -> Result {
+    static func translate(dwords: [UInt32], pixel: Bool,
+                          colorTargets: Int = 1) -> Result {
         var unsupported: [String] = []
         var execBlocks = 0, aluCount = 0, fetchCount = 0
         let cfs = reachableCF(dwords)
@@ -440,14 +461,14 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
                 let slot = bits(w[0], 20, 5)
                 if bits(w[2], 16, 2) == 1 {  // 2D
                     expr = "xenos_tex_result(tex[\(slot)]"
-                        + ".sample(samp, r[\(src)].xy), u, \(slot))"
+                        + ".sample(samp[\(slot)], r[\(src)].xy), u, \(slot))"
                 } else if bits(w[2], 16, 2) == 0 {  // 1D as 2D h=1
                     expr = "xenos_tex_result(tex[\(slot)]"
-                        + ".sample(samp, float2(r[\(src)].x, 0.5)), "
+                        + ".sample(samp[\(slot)], float2(r[\(src)].x, 0.5)), "
                         + "u, \(slot))"
                 } else if bits(w[2], 16, 2) == 3 {  // cube
                     expr = "xenos_tex_result(tex_cube[\(slot)]"
-                        + ".sample(samp, r[\(src)].xyz), u, \(slot))"
+                        + ".sample(samp[\(slot)], r[\(src)].xyz), u, \(slot))"
                 } else {
                     unsupported.append("tfetch-dim\(bits(w[2], 16, 2))")
                     expr = "float4(0) /* UNSUPPORTED tfetch dimension */"
@@ -549,9 +570,19 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
             device const uint *guest_mem [[buffer(1)]],
             array<texture2d<float>, 32> tex [[texture(0)]],
             array<texturecube<float>, 32> tex_cube [[texture(32)]],
-            sampler samp [[sampler(0)]]) {
+            array<sampler, 32> samp [[sampler(0)]]) {
         """
-        var msl = mslHeader + "\(kind) \(pixel ? "float4" : "XenosVarying") \(name)(\n"
+        var pre = ""
+        var ret = pixel ? "float4" : "XenosVarying"
+        if pixel && colorTargets != 1 {
+            ret = "XenosFragmentOut"
+            pre = "struct XenosFragmentOut {\n"
+            for rt in 0..<4 where colorTargets >> rt & 1 != 0 {
+                pre += "    float4 color\(rt) [[color(\(rt))]];\n"
+            }
+            pre += "};\n"
+        }
+        var msl = mslHeader + pre + "\(kind) \(ret) \(name)(\n"
         if pixel {
             msl += "    XenosVarying in [[stage_in]],\n" + bindings + "\n"
             msl += "    float4 out_color[4] = {float4(0), float4(0), "
@@ -585,13 +616,26 @@ static float4 xenos_tex_result(float4 v, constant XenosUniforms &u,
         msl += "        switch (pc) {\n"
         msl += body.joined(separator: "\n") + "\n"
         msl += "        default: pc = -1; break;\n        }\n    }\n"
-        msl += pixel
-            ? "    if (killed) discard_fragment();\n    return out_color[0];\n}\n"
-            : "    XenosVarying outv;\n"
+        if pixel {
+            msl += "    if (killed) discard_fragment();\n"
+                + "    if (!xenos_alpha_pass(out_color[0].a, u)) "
+                + "discard_fragment();\n"
+            if colorTargets == 1 {
+                msl += "    return out_color[0];\n}\n"
+            } else {
+                msl += "    XenosFragmentOut outv;\n"
+                for rt in 0..<4 where colorTargets >> rt & 1 != 0 {
+                    msl += "    outv.color\(rt) = out_color[\(rt)];\n"
+                }
+                msl += "    return outv;\n}\n"
+            }
+        } else {
+            msl += "    XenosVarying outv;\n"
                 + "    outv.position = out_position;\n"
                 + "    for (int i = 0; i < 16; i++) "
                 + "outv.interp[i] = out_interp[i];\n"
                 + "    return outv;\n}\n"
+        }
         return Result(msl: msl, cfCount: cfs.count, execBlocks: execBlocks,
                       aluCount: aluCount, fetchCount: fetchCount,
                       unsupported: unsupported)

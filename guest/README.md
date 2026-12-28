@@ -15,10 +15,14 @@ fetch-constant snapshot
 chains incl. packed tails + cube faces, content-hash cache
 over all faces/levels — unsupported slots bind a placeholder
 and are counted; tfetch 1D/2D/cube sample bound arrays), renders draws into a cached host EDRAM
-color+depth target (keyed by RB_COLOR_INFO/RB_DEPTH_INFO base +
-format, RB_SURFACE_INFO pitch/MSAA; RT0 only) with
-RB_BLENDCONTROL0 blend + RB_COLOR_MASK write mask in the
-pipeline and RB_DEPTHCONTROL/RB_STENCILREFMASK depth-stencil
+MRT color+depth targets (keyed by RB_COLOR_INFO/RB_DEPTH_INFO
+base + format, RB_SURFACE_INFO pitch/MSAA; every RT with a
+nonzero RB_COLOR_MASK nibble, MRT shader variants) with
+per-RT RB_BLENDCONTROL0-3 blend + mask nibbles in the
+pipeline, cull mode/front facing, alpha-test discard,
+per-fetch sampler array (clamp/filters/aniso/LOD/border;
+halfway/mirror-border/LOD-bias counted approximations), and
+RB_DEPTHCONTROL/RB_STENCILREFMASK depth-stencil
 state (unknown blend factor/op or color format = skipped +
 counted), executes draws/resolves in guest issue order
 (resolve copies the EDRAM target into the tiled guest dest,
@@ -28,9 +32,9 @@ frontbuffers untiled (linear assumed BGRA8). Guest viewport
 (PA_CL_VPORT_*/VTE) and window scissor (PA_SC_WINDOW_*) apply
 per draw (inexpressible/empty skipped + counted, unset =
 full target counted); RT height is max(present, scissor
-bottom, viewport bottom) else 720. Screen scissor/cull/
-alpha-test are not captured yet, per-fetch sampler state is
-not modelled (one linear+mip sampler), and EDRAM tile
+bottom, viewport bottom) else 720. Screen scissor is not
+captured yet, tfetch filter overrides are not decoded, and
+EDRAM tile
 aliasing across pitch/MSAA views is not modelled.
 The shell is honest about that on screen.
 

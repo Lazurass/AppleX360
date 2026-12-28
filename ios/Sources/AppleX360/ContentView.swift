@@ -743,7 +743,7 @@ struct ContentView: View {
                                 hle = Hle.generate(libraries: libraries,
                                                    weakStubs: weak)
                                 if let hle {
-                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file/content-saves/Win32/crypto/XAM-local/offline-net/GPU-CP+draw/fetch+uniforms+EDRAM-state+viewport/scissor) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
+                                    await uiLog("[hle] hle.c \(hle.hleBytes) bytes: \(hle.implementedImports)/\(hle.functionImports) real HLE (memory/threads/file/content-saves/Win32/crypto/XAM-local/offline-net/GPU-CP+draw/fetch+uniforms+EDRAM-state+viewport/scissor+MRT/cull/alpha/sampler) + \(hle.functionImports - hle.implementedImports) \(weak ? "weak" : "loud") stubs + \(hle.variableImports) variable imports (slots patched at boot)")
                                     await uiLog("[hle] loud stubs: \(hle.loudStubs.isEmpty ? "none" : hle.loudStubs.joined(separator: ", "))")
                                 } else {
                                     await uiLog("[hle] hle.c generation failed")
