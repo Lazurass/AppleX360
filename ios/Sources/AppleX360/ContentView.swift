@@ -762,7 +762,7 @@ struct ContentView: View {
                                 await uiLog("[export] bundling compile export (hashing chunks)…")
                                 if let bundle = ExportBundle.generate(profile: profile, titleID: titleIDHex, translated: translated, hle: hle) {
                                     await uiLog("[export] bundle ready -> Files/AppleX360/\(bundle.folderName) (\(bundle.files) files, \(bundle.bytes) bytes, SHA-256 per file)")
-                                    await uiLog("[export] Mac/CI: tools/package_guest_ipa.sh --export \(bundle.folderName) --out Guest-unsigned.ipa")
+                                    await uiLog("[export] Mac/CI: sh tools/package_guest_ipa.sh --export \(bundle.folderName) --out Guest-unsigned.ipa")
                                 } else {
                                     await uiLog("[export] bundle failed: a source file is missing — no partial bundle")
                                 }

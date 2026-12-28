@@ -177,7 +177,7 @@ class CompilePrepTests(unittest.TestCase):
     def test_headless_link_and_boot(self):
         out = os.path.join(self.export, "guest-headless")
         proc = subprocess.run(
-            [os.path.join(ROOT, "tools", "compile_lifted.sh"),
+            ["sh", os.path.join(ROOT, "tools", "compile_lifted.sh"),
              "--dir", self.export, "--jobs", "2", "--opt", "0",
              "--link", out],
             capture_output=True, text=True)
@@ -192,7 +192,7 @@ class CompilePrepTests(unittest.TestCase):
         self.assertIn("bring-up only", boot.stderr)
         # Re-link: headless object must not duplicate-symbol.
         proc2 = subprocess.run(
-            [os.path.join(ROOT, "tools", "compile_lifted.sh"),
+            ["sh", os.path.join(ROOT, "tools", "compile_lifted.sh"),
              "--dir", self.export, "--jobs", "2", "--opt", "0",
              "--link", out],
             capture_output=True, text=True)
@@ -212,7 +212,7 @@ class EmbedTemplateTests(unittest.TestCase):
             ROOT, "tools", "embed_guest_template.sh")
 
     def run_script(self, *args):
-        return subprocess.run([self.script, *args],
+        return subprocess.run(["sh", self.script, *args],
                               capture_output=True, text=True)
 
     def test_embed_verify_and_stamp(self):

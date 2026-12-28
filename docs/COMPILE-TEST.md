@@ -35,7 +35,7 @@ faster and weaker; `--json-out FILE` saves the report.
 ## 3. Compile
 
 ```sh
-tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1
+sh tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1
 ```
 
 Parallel, resumable (up-to-date objects skipped), keeps going past
@@ -52,7 +52,7 @@ the resume skip makes re-runs cheap.
 ## 4. Link + headless boot
 
 ```sh
-tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1 \
+sh tools/compile_lifted.sh --dir /path/to/export --jobs 8 --opt 1 \
   --link /path/to/export/guest-headless
 /path/to/export/guest-headless /path/to/export/basefile.pe
 ```

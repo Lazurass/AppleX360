@@ -29,16 +29,24 @@ the embedded copy. `--verify-only` checks an existing embed;
 Exact workflow change (`.github/workflows/build-ipa.yml`):
 add `guest/**` and `tools/embed_guest_template.sh` to the push
 paths (else guest-shell changes never rebuild the template),
-and insert before **Package IPA**:
+and insert before **Package IPA** (full prep, acceptance
+checks, failure table, and rollback: docs/WORKFLOW-EMBED.md —
+edit the remote file in place; the local workflow copy is
+stale and must not be pasted over it):
 
 ```yaml
       - name: Embed guest template
         run: |
-          APP=$(find ios/DerivedData -name "AppleX360.app" -type d | head -1)
-          test -n "$APP"
-          tools/embed_guest_template.sh --builder-app "$APP"
-          tools/embed_guest_template.sh --builder-app "$APP" --verify-only
+          APP="ios/DerivedData/Build/Products/Release-iphoneos/AppleX360.app"
+          test -d "$APP"
+          sh tools/embed_guest_template.sh --builder-app "$APP"
+          sh tools/embed_guest_template.sh --builder-app "$APP" --verify-only
+          du -sh "$APP/GuestTemplate.app"
 ```
+
+Plus a verify-in-IPA step after **Package IPA** (exact zip
+entries for the template's `Info.plist`, `AX360Template.json`,
+and `Guest` executable; snippet in docs/WORKFLOW-EMBED.md).
 
 Risks to verify on the first embedded build, honestly: the
 external signer must preserve the nested `GuestTemplate.app`

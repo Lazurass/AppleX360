@@ -335,13 +335,13 @@ def prep(export_dir: str, *, verify_hashes: bool = True,
 
     jobs = min(8, host["cpus"] or 4)
     commands = [
-        f"tools/compile_lifted.sh --dir {export_dir} "
+        f"sh tools/compile_lifted.sh --dir {export_dir} "
         f"--jobs {jobs} --opt 1 --link {export_dir}/guest-headless",
         f"APPLEX360_GAME_DIR={export_dir} "
         f"{export_dir}/guest-headless {export_dir}/basefile.pe",
-        f"tools/compile_lifted.sh --dir {export_dir} --ios "
+        f"sh tools/compile_lifted.sh --dir {export_dir} --ios "
         f"--jobs {jobs} --opt 1   # Mac only",
-        f"tools/package_guest_ipa.sh --export {export_dir} "
+        f"sh tools/package_guest_ipa.sh --export {export_dir} "
         "--out ~/Guest-unsigned.ipa   # Mac only",
     ]
     return {

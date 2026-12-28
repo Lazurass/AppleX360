@@ -504,13 +504,13 @@ enum GuestRuntime {
                 "# prep first (hash/chunk gate + sample syntax compile):",
                 "python3 -m x360.compile_prep --export . --sample 3",
                 "# host compile + link + headless boot (bring-up evidence):",
-                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1 --link ./guest-headless",
+                "sh tools/compile_lifted.sh --dir . --jobs 8 --opt 1 --link ./guest-headless",
                 "./guest-headless ./basefile.pe",
                 "# bring-up only: add --weak-stubs for log+return-0 "
                     + "stubs (never a release claim)",
                 "# iOS objects + package (Mac only):",
-                "tools/compile_lifted.sh --dir . --ios --jobs 8 --opt 1",
-                "tools/package_guest_ipa.sh --export . --out Guest-unsigned.ipa",
+                "sh tools/compile_lifted.sh --dir . --ios --jobs 8 --opt 1",
+                "sh tools/package_guest_ipa.sh --export . --out Guest-unsigned.ipa",
             ],
         ]
         guard let manifestData = try? JSONSerialization.data(

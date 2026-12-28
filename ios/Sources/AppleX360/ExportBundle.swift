@@ -152,12 +152,12 @@ enum ExportBundle {
             "commands": [
                 "python3 -m x360.compile_prep --export <export> "
                     + "--sample 3",
-                "tools/compile_lifted.sh --dir <export> "
+                "sh tools/compile_lifted.sh --dir <export> "
                     + "--jobs 8 --opt 1 --link <export>/guest-headless",
                 "<export>/guest-headless <export>/basefile.pe",
-                "tools/compile_lifted.sh --dir <export> --ios "
+                "sh tools/compile_lifted.sh --dir <export> --ios "
                     + "--jobs 8 --opt 1",
-                "tools/package_guest_ipa.sh --export <export> "
+                "sh tools/package_guest_ipa.sh --export <export> "
                     + "--out Guest-unsigned.ipa",
             ],
         ]
@@ -190,11 +190,11 @@ enum ExportBundle {
 
         ```sh
         python3 -m x360.compile_prep --export /path/to/\(folderName) --sample 3
-        tools/compile_lifted.sh --dir /path/to/\(folderName) --jobs 8 --opt 1 \
+        sh tools/compile_lifted.sh --dir /path/to/\(folderName) --jobs 8 --opt 1 \
             --link /path/to/\(folderName)/guest-headless
         /path/to/\(folderName)/guest-headless /path/to/\(folderName)/basefile.pe
-        tools/compile_lifted.sh --dir /path/to/\(folderName) --ios --jobs 8 --opt 1
-        tools/package_guest_ipa.sh --export /path/to/\(folderName) \\
+        sh tools/compile_lifted.sh --dir /path/to/\(folderName) --ios --jobs 8 --opt 1
+        sh tools/package_guest_ipa.sh --export /path/to/\(folderName) \\
             --out Guest-unsigned.ipa
         ```
 

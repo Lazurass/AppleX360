@@ -296,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"weak_stubs={facts['weak_stubs']}")
         if args.dry_run:
             print("dry-run: nothing written. Next on Mac/CI: "
-                  "tools/package_guest_ipa.sh --export <dir> "
+                  "sh tools/package_guest_ipa.sh --export <dir> "
                   "--out Guest-unsigned.ipa")
             return 0
         if not args.app or not args.out:

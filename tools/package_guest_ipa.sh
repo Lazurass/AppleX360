@@ -87,7 +87,7 @@ else
   if [ "$SKIP_COMPILE" != 1 ]; then
     WEAKFLAG=""; [ "$WEAK" = 1 ] && WEAKFLAG="--weak-stubs"
     # shellcheck disable=SC2086
-    "$ROOT/tools/compile_lifted.sh" --dir "$EXPORT" --ios \
+    sh "$ROOT/tools/compile_lifted.sh" --dir "$EXPORT" --ios \
       --jobs "$JOBS" --opt "$OPT" $WEAKFLAG || exit 2
   fi
   ls "$EXPORT"/obj/*.o >/dev/null 2>&1 || {
@@ -108,10 +108,11 @@ else
   fi
   # Link every lifted/runtime/hle object explicitly (no glob in
   # Xcode build settings). -all_load keeps dispatch-referenced
-  # sub_ symbols from being dead-stripped.
+  # sub_ symbols from being dead-stripped; -Wl,-export_dynamic
+  # keeps applex360_boot visible to GuestBoot dlsym in Release.
   OBJECTS=$(ls "$EXPORT"/obj/*.o | tr '\n' ' ')
   cat >> "$STAGE/guest/project.yml" <<EOF
-        OTHER_LDFLAGS: "\$(inherited) -all_load $OBJECTS -lm -lc++"
+        OTHER_LDFLAGS: "\$(inherited) -all_load -Wl,-export_dynamic $OBJECTS -lm -lc++"
 EOF
   (cd "$STAGE/guest" && xcodegen generate >/dev/null) || exit 2
   xcodebuild -project "$STAGE/guest/Guest.xcodeproj" -scheme Guest \

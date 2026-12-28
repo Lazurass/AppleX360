@@ -320,7 +320,7 @@ class Pipeline:
                 "lifted-*.c + runtime.c + hle.c + basefile.pe + "
                 "compile-manifest.json); run BUILD in the app, copy "
                 "the *-compile-export folder here, then: "
-                "tools/compile_lifted.sh --dir <export> --ios")
+                "sh tools/compile_lifted.sh --dir <export> --ios")
         try:
             facts = validate_export(export)
         except PackageError as exc:
@@ -333,7 +333,7 @@ class Pipeline:
             raise StageNotBuilt(
                 f"export valid ({len(facts['chunks'])} chunks) but "
                 f"{len(objects)}/{expected} objects compiled; run on "
-                f"Mac/CI: tools/compile_lifted.sh --dir {export} "
+                f"Mac/CI: sh tools/compile_lifted.sh --dir {export} "
                 "--ios --jobs 8 --opt 1")
         self.state["facts"]["compile"] = {
             "export": export, "objects": len(objects),
@@ -364,7 +364,7 @@ class Pipeline:
         if app is None:
             raise StageNotBuilt(
                 "no guest .app in workdir; on Mac/CI run: "
-                "tools/package_guest_ipa.sh --export <export> "
+                "sh tools/package_guest_ipa.sh --export <export> "
                 "--out Guest-unsigned.ipa (compiles + builds shell "
                 "+ packages). No fake IPA.")
         out = os.path.join(self.workdir, "Guest-unsigned.ipa")
