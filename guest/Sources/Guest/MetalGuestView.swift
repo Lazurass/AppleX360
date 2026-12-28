@@ -457,7 +457,7 @@ struct MetalGuestView: UIViewRepresentable {
             func address(_ mode: UInt32) -> MTLSamplerAddressMode {
                 switch mode {
                 case 0: return .repeat
-                case 1: return .mirroredRepeat
+                case 1: return .mirrorRepeat
                 case 2: return .clampToEdge
                 case 3: return .mirrorClampToEdge
                 case 4:
@@ -1109,10 +1109,17 @@ struct MetalGuestView: UIViewRepresentable {
                 state.rtClears += 1
             }
             if resolve.clearsDepth {
-                let depthKey = "\(resolve.depthBase)/"
-                    + "\(resolve.surfacePitch)x\(height)"
-                    + "/\(resolve.samples)"
-                if let depth = depthTargets[depthKey],
+                // Depth targets are keyed by the EDRAM target
+                // height (present/scissor/viewport), which can
+                // differ from the resolve dest height h; the
+                // clear pass attaches depth beside target.color,
+                // so dimensions must match the target exactly.
+                let depthKey = target.map {
+                    "\(resolve.depthBase)/"
+                        + "\(resolve.surfacePitch)x\($0.height)"
+                        + "/\(resolve.samples)"
+                }
+                if let depthKey, let depth = depthTargets[depthKey],
                    let target {
                     clearDepth(device: device, depth: depth,
                                target: target, resolve: resolve)
