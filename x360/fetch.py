@@ -788,3 +788,36 @@ def software_resolve(memory, resolve, src_rgba8=None, src_w=0,
             memory[off:off + 4] = swap_dword(dword, endian) \
                 .to_bytes(4, "little")
     return w * h
+
+
+# ---- uniform upload ---------------------------------------------------
+# Xenos constant register windows (dword indices): VS ALU c0-c255 at
+# 0x4000 (1024 dwords), PS ALU c0-c255 at 0x4400 (1024), fetch
+# constants at 0x4800 (192), bool constants at 0x4900 (8 dwords =
+# 256 bits), loop constants at 0x4908 (32). The draw hook snapshot
+# (hle.c const_regs) packs them as [VS ALU 1024][PS ALU 1024]
+# [bools 8][loops 32] = 2088 dwords; fetch regs travel separately.
+VS_ALU_REG_BASE = 0x4000
+PS_ALU_REG_BASE = 0x4400
+CONST_SNAPSHOT_DWORDS = 2088
+UNIFORM_BYTES = (256 + 2 + 8 + 48) * 16  # XenosUniforms in MSL
+
+
+def pack_uniforms(const_regs, fetch_regs, pixel):
+    """Pack one stage's XenosUniforms buffer (little-endian bytes):
+    c[256] vec4 from the VS (pixel=False) or PS ALU window,
+    bools[2] uint4, loops[8] uint4, fetch[48] uint4. Mirrors
+    MetalGuestView.fillUniforms. Raises FetchUnsupported on a
+    short snapshot instead of silently zero-filling."""
+    if len(const_regs) != CONST_SNAPSHOT_DWORDS:
+        raise FetchUnsupported(
+            f"const snapshot {len(const_regs)} dwords, "
+            f"want {CONST_SNAPSHOT_DWORDS}")
+    if len(fetch_regs) != 192:
+        raise FetchUnsupported(
+            f"fetch snapshot {len(fetch_regs)} dwords, want 192")
+    alu = const_regs[1024:2048] if pixel else const_regs[0:1024]
+    words = (list(alu) + list(const_regs[2048:2056])
+             + list(const_regs[2056:2088]) + list(fetch_regs))
+    return struct.pack("<%dI" % len(words),
+                       *[w & 0xFFFFFFFF for w in words])

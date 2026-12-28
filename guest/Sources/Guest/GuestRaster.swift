@@ -8,8 +8,9 @@ import Foundation
 /// defaults.
 ///
 /// Honest scope: shaders are translated to MSL and cached by hash,
-/// draws are queued (with a fetch-constant snapshot for texture
-/// upload) for MetalGuestView to encode only when both pipelines
+/// draws are queued (with fetch-constant + uniform snapshots for
+/// texture/uniform upload) for MetalGuestView to encode only when
+/// both pipelines
 /// compile, resolves are queued for execution into tiled guest
 /// destinations, present stores the frontbuffer descriptor (tiled
 /// frontbuffers are untiled; linear assumed BGRA8). Draw/resolve
@@ -30,6 +31,9 @@ final class GuestRasterState {
         var vsHash: UInt32
         var psHash: UInt32
         var fetchRegs: [UInt32]  // 192 dwords, window 0x4800
+        // 2088 dwords: [0..<1024] VS ALU, [1024..<2048] PS ALU,
+        // [2048..<2056] bools, [2056..<2088] loops.
+        var constRegs: [UInt32]
     }
 
     struct Resolve {
@@ -69,6 +73,7 @@ final class GuestRasterState {
     var encodedDraws = 0
     var skippedDraws = 0
     var presentedFrames = 0
+    var uniformUploads = 0
     var textureUploads = 0
     var textureCacheHits = 0
     var textureUnsupported = 0
@@ -136,6 +141,7 @@ final class GuestRasterState {
         lock.lock(); defer { lock.unlock() }
         return "shaders \(shaders.count) encoded \(encodedDraws) "
             + "skipped \(skippedDraws) presented \(presentedFrames) "
+            + "uniforms \(uniformUploads) "
             + "tex up \(textureUploads) hit \(textureCacheHits) "
             + "unsup \(textureUnsupported) resolve "
             + "\(resolvesExecuted)/\(resolvesSkipped)"
@@ -175,18 +181,20 @@ func applex360GpuDraw(_ base: UnsafeMutablePointer<UInt8>,
                       _ indexSize: UInt32, _ index32Bit: UInt32,
                       _ endian: UInt32, _ vsHash: UInt32,
                       _ psHash: UInt32,
-                      _ fetchRegs: UnsafePointer<UInt32>) {
+                      _ fetchRegs: UnsafePointer<UInt32>,
+                      _ constRegs: UnsafePointer<UInt32>) {
     let state = GuestRasterState.shared
     state.setBase(base)
-    // Copy the 192-dword fetch-constant snapshot now; the pointer
-    // is only valid during this call.
+    // Copy the fetch-constant + uniform snapshots now; the
+    // pointers are only valid during this call.
     let regs = (0..<192).map { fetchRegs[$0] }
+    let consts = (0..<2088).map { constRegs[$0] }
     state.queueDraw(.init(prim: prim, indexCount: indexCount,
                           srcSel: srcSel, indexBase: indexBase,
                           indexSize: indexSize,
                           index32Bit: index32Bit != 0, endian: endian,
                           vsHash: vsHash, psHash: psHash,
-                          fetchRegs: regs))
+                          fetchRegs: regs, constRegs: consts))
 }
 
 @_cdecl("applex360_gpu_present")

@@ -7,7 +7,10 @@ overrides the weak hle.c hooks (shader MSL cache by hash, draw +
 resolve queues, present descriptor), `MetalGuestView` compiles
 VS/PS pipelines from cached MSL, encodes queued draws when
 pipeline + guest-memory buffer succeed (skips counted), uploads
-textures from each draw's fetch-constant snapshot
+per-draw per-stage uniforms from each draw's constant snapshot
+(VS ALU window to the vertex buffer, PS window to fragment,
+bool/loop/fetch shared), uploads textures from each draw's
+fetch-constant snapshot
 (`GuestTexture.swift`: tiled untile + DXT decode, content-hash
 cache, base level only — unsupported slots bind a placeholder
 and are counted), executes EDRAM resolves (clear fills the tiled

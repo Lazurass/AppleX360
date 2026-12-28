@@ -263,6 +263,30 @@ struct MetalGuestView: UIViewRepresentable {
             }
         }
 
+        /// Pack one stage's XenosUniforms from a draw snapshot.
+        /// c[256] <- VS or PS ALU window; bools/loops/fetch shared.
+        private static func fillUniforms(
+            _ buffer: MTLBuffer,
+            draw: GuestRasterState.Draw, pixel: Bool
+        ) {
+            let dst = buffer.contents()
+            let aluBase = pixel ? 1024 : 0
+            draw.constRegs.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                dst.copyMemory(from: base + aluBase,
+                               byteCount: 1024 * 4)
+                dst.advanced(by: 256 * 16).copyMemory(
+                    from: base + 2048, byteCount: 8 * 4)
+                dst.advanced(by: (256 + 2) * 16).copyMemory(
+                    from: base + 2056, byteCount: 32 * 4)
+            }
+            draw.fetchRegs.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                dst.advanced(by: (256 + 2 + 8) * 16).copyMemory(
+                    from: base, byteCount: 192 * 4)
+            }
+        }
+
         private func encodeDraws(view: MTKView,
                                  descriptor: MTLRenderPassDescriptor,
                                  buffer: MTLCommandBuffer) -> Int {
@@ -288,10 +312,12 @@ struct MetalGuestView: UIViewRepresentable {
                 sd.magFilter = .linear
                 sampler = device.makeSamplerState(descriptor: sd)
             }
-            // XenosUniforms: c[256] + bools[2] + loops[8] + fetch[48]
+            // XenosUniforms: c[256] + bools[2] + loops[8] + fetch[48].
+            // Uploaded per draw, per stage from the draw's uniform
+            // snapshot: vertex buffer gets the VS ALU window,
+            // fragment buffer the PS window; bool/loop/fetch
+            // windows are shared by both stages.
             let uniformBytes = 256 * 16 + 2 * 16 + 8 * 16 + 48 * 16
-            let uniforms = device.makeBuffer(length: uniformBytes,
-                                             options: .storageModeShared)
             for draw in draws {
                 guard let prim = primType(draw.prim),
                       let pipe = pipeline(device: device,
@@ -302,10 +328,29 @@ struct MetalGuestView: UIViewRepresentable {
                     state.skippedDraws += 1
                     continue
                 }
+                guard draw.constRegs.count == 2088,
+                      draw.fetchRegs.count == 192,
+                      let vsUniforms = device.makeBuffer(
+                          length: uniformBytes,
+                          options: .storageModeShared),
+                      let psUniforms = device.makeBuffer(
+                          length: uniformBytes,
+                          options: .storageModeShared)
+                else {
+                    state.skippedDraws += 1
+                    continue
+                }
+                Self.fillUniforms(vsUniforms, draw: draw,
+                                  pixel: false)
+                Self.fillUniforms(psUniforms, draw: draw,
+                                  pixel: true)
+                state.uniformUploads += 1
                 encoder.setRenderPipelineState(pipe)
-                encoder.setVertexBuffer(uniforms, offset: 0, index: 0)
+                encoder.setVertexBuffer(vsUniforms, offset: 0,
+                                        index: 0)
                 encoder.setVertexBuffer(mem, offset: 0, index: 1)
-                encoder.setFragmentBuffer(uniforms, offset: 0, index: 0)
+                encoder.setFragmentBuffer(psUniforms, offset: 0,
+                                          index: 0)
                 encoder.setFragmentBuffer(mem, offset: 0, index: 1)
                 let texs = textures(device: device, base: base,
                                     fetchRegs: draw.fetchRegs)

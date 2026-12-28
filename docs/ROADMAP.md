@@ -18,13 +18,24 @@ the real thing — no fake stages, no "games run" claims before they do.
    sub_, indirect-call trace), weak-symbol stubs with opt-in
    log+return-0 bring-up mode (default loud), profile
    furthest-stage + hints files (`profiles/*.hints.json`) done;
-   real HLE core in generated `hle.c` (96 exports: pool/physical/
-   virtual memory, ExCreateThread host threads, events/semaphores/
-   mutants/critical sections/spinlocks, Nt file I/O mapped to
-   `$APPLEX360_GAME_DIR`, time/TLS/strings/DbgPrint, local-profile
-   XAM user/video; variable-import slots patched at boot, main
-   stack/PCR set by `applex360_hle_init`) done — remaining imports
-   stay loud stubs; XMA audio, D3D/shaders, content/input next.
+   real HLE core in generated `hle.c` (357 named exports: pool/
+   physical/virtual memory, ExCreateThread host threads, events/
+   semaphores/mutants/critical sections/spinlocks/RW locks, timers,
+   object manager (duplicate/reference/directory/symbolic links/
+   IO completion), Nt file I/O mapped to `$APPLEX360_GAME_DIR`
+   (scatter/gather, directory query, share access), time/TLS/
+   strings/DbgPrint, XeCrypt SHA1/MD5/HMAC/RC4/random, Rtl string/
+   time/case helpers, XConfig + title-global storage, local-profile
+   XAM user/video/input(not-connected)/content(empty local store,
+   enumerators end ERROR_NO_MORE_FILES)/notify/loader launch-data/
+   Show*UI (ERROR_CANCELLED, no guide UI), NetDll/XNet documented
+   offline errors (no Live, never fake sockets); variable-import
+   slots patched at boot, main stack/PCR set by
+   `applex360_hle_init`) done — remaining imports stay loud stubs
+   (IRP pair IoBuildSynchronousFsdRequest/IoCompleteRequest named
+   only); XMA audio, D3D, real content/input next. Deadpool count
+   was 93/259 before this expansion; new on-device count pending
+   next log (only the imported subset counts).
    Translator: Deadpool's last 25 unimplemented closed (vslb/vslw/
    vcmpgtub/vupkhsh/vupklsh implemented; invalid rld/op31-xo827/
    vmx-xo1030/op6-shift10/11 data words padding-counted, loud if
@@ -67,9 +78,13 @@ the real thing — no fake stages, no "games run" claims before they do.
    present. Guest shell: GuestRaster hooks cache MSL by hash,
    queue draws/resolves, Metal view compiles pipelines, encodes
    draws when pipeline + guest-memory buffer succeed (skips
-   counted). Next: EDRAM render target/blend/depth state,
-   uniforms upload from register windows, mip-chain upload —
-   no fake frames.
+   counted). Uniforms upload 🚧: draw hook carries a 2088-dword
+   constant snapshot (VS ALU 0x4000 / PS ALU 0x4400 / bools
+   0x4900 / loops 0x4908), Metal view uploads per-draw per-stage
+   XenosUniforms (VS window to vertex, PS window to fragment,
+   bool/loop/fetch shared; `x360/fetch.py pack_uniforms` tested
+   mirror) — no more zeroed uniforms. Next: EDRAM render
+   target/blend/depth state, mip-chain upload — no fake frames.
 7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
    Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
    Mac/CI compile + failure report, `docs/COMPILE-TEST.md`
