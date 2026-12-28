@@ -48,8 +48,15 @@ the real thing — no fake stages, no "games run" claims before they do.
    ops, export masks (const 0/1), predication, pc-switch control
    flow. Fetch helpers (`xenos_vfetch`/`xenos_tfetch`), raster/
    EDRAM, texture upload to Metal next — no fake frames.
-7. **Compile + package** — unsigned guest IPA + data folder out, sign
-   externally, iOS 17+.
+7. **Compile + package** 🚧 chunks now 500 units (~122 × ~3 MB at
+   Deadpool scale), `tools/compile_lifted.sh` parallel/resumable
+   Mac/CI compile + failure report, `docs/COMPILE-TEST.md`
+   checklist, instruction reference tests
+   (`tests/test_instruction_reference.py`: rlwinm/addic./carry/
+   cmp/VMX/bctr vs PPC values, compile-and-run). First real
+   Deadpool compile/boot still pending export to Mac/CI —
+   coverage ≠ correctness until then. Unsigned guest IPA +
+   data folder out, sign externally, iOS 17+.
 
 First target profile gets picked only after stages 2–3 work on a real dump.
 

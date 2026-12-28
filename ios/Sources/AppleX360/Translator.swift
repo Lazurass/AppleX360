@@ -16,7 +16,7 @@ import Foundation
 /// entry-PC switch and every entry point is a tiny wrapper, so
 /// 88k Deadpool entries cost wrappers, not another ~700 MB of C.
 /// Output is chunked: lifted.h (preamble + prototypes) +
-/// lifted-N.c, 5,000 emission units each. This writes C text only;
+/// lifted-N.c, 500 emission units each (~3 MB/file at Deadpool scale, so clang -O1 parallel compile stays memory-sane). This writes C text only;
 /// compiling it and the runtime/HLE are not built yet.
 enum Translator {
     struct NameCount {
@@ -318,7 +318,7 @@ enum Translator {
     """
 
     /// Translate ALL discovered functions to Documents/lifted.h +
-    /// lifted-N.c chunks (5,000 functions each), streamed: pass 1
+    /// lifted-N.c chunks (500 emission units each), streamed: pass 1
     /// counts + collects prototypes, pass 2 decodes again per
     /// function, so 55k functions never sit in memory as one string.
     /// progress(done, total, phase) fires every 5,000 functions.
@@ -559,8 +559,8 @@ enum Translator {
 
         guard let docs = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else { return nil }
-        // Chunked output: lifted.h + lifted-N.c (5,000 funcs each) so
-        // no single ~374 MB lifted.c. Remove stale output first.
+        // Chunked output: lifted.h + lifted-N.c (500 units each, ~3 MB
+        // a file) so parallel clang stays memory-sane. Remove stale first.
         let fm = FileManager.default
         if let old = try? fm.contentsOfDirectory(atPath: docs.path) {
             for name in old where name == "lifted.c" || name == "lifted.h"
@@ -568,7 +568,7 @@ enum Translator {
                 try? fm.removeItem(at: docs.appendingPathComponent(name))
             }
         }
-        let perChunk = 5000
+        let perChunk = 500
         let chunks = (units.count + perChunk - 1) / perChunk
         var bytes = 0
         // lifted.h: preamble + all prototypes, included by each chunk.

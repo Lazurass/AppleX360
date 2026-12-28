@@ -333,15 +333,18 @@ def decode(word: int, pc: int = 0) -> Instruction:
                    f"(int64_t)({si} << 16));", rt=rt, ra=ra, si=si)
     if op == 12:  # addic
         return ins("addic", f"addic r{rt}, r{ra}, {si}",
-                   f"ctx->r[{rt}] = ctx->r[{ra}] + ({si});",
+                   f"ctx->r[{rt}] = PPC_ADD_CA(ctx, ctx->r[{ra}], "
+                   f"(uint64_t)(int64_t)({si}), 0);",
                    rt=rt, ra=ra, si=si)
     if op == 13:  # addic. (records CR0)
         return ins("addic.", f"addic. r{rt}, r{ra}, {si}",
-                   f"ctx->r[{rt}] = ctx->r[{ra}] + ({si});"
+                   f"ctx->r[{rt}] = PPC_ADD_CA(ctx, ctx->r[{ra}], "
+                   f"(uint64_t)(int64_t)({si}), 0);"
                    + _cr0_from_result(rt), rt=rt, ra=ra, si=si)
     if op == 8:  # subfic
         return ins("subfic", f"subfic r{rt}, r{ra}, {si}",
-                   f"ctx->r[{rt}] = (uint64_t)({si}) - ctx->r[{ra}];",
+                   f"ctx->r[{rt}] = PPC_ADD_CA(ctx, ~ctx->r[{ra}], "
+                   f"(uint64_t)(int64_t)({si}), 1);",
                    rt=rt, ra=ra, si=si)
     if op == 7:  # mulli
         return ins("mulli", f"mulli r{rt}, r{ra}, {si}",

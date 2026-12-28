@@ -422,7 +422,7 @@ enum GuestRuntime {
         // MARK: compile-manifest.json
         var chunkEntries: [[String: Any]] = []
         var sources = ["lifted.h"]
-        let perChunk = 5000
+        let perChunk = 500
         for index in 0..<translated.chunks {
             let name = "lifted-\(index).c"
             sources.append(name)
@@ -501,8 +501,9 @@ enum GuestRuntime {
             "suggestedCommands": [
                 "# bring-up only: add -DAPPLEX360_WEAK_STUBS=1 for "
                     + "log+return-0 stubs (never a release claim)",
-                "clang -O2 -arch arm64 -c lifted-*.c runtime.c hle.c",
-                "clang -arch arm64 lifted-*.o runtime.o hle.o -lm -o guest",
+                "# parallel, resumable, failure-reporting (tools/compile_lifted.sh):",
+                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1",
+                "tools/compile_lifted.sh --dir . --jobs 8 --opt 1 --link guest",
             ],
         ]
         guard let manifestData = try? JSONSerialization.data(
