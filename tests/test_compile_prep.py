@@ -212,8 +212,10 @@ class EmbedTemplateTests(unittest.TestCase):
             ROOT, "tools", "embed_guest_template.sh")
 
     def run_script(self, *args):
+        env = dict(os.environ, GITHUB_SHA="testcommit123")
         return subprocess.run(["sh", self.script, *args],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              env=env)
 
     def test_embed_verify_and_stamp(self):
         # Signature junk on the source must be stripped, and the
@@ -234,6 +236,11 @@ class EmbedTemplateTests(unittest.TestCase):
         self.assertTrue(os.path.exists(sig))  # source untouched
         with open(os.path.join(dest, "AX360Template.json")) as f:
             stamp = json.load(f)
+        self.assertEqual(stamp["format"], 2)
+        self.assertEqual(stamp["dispatch_format_version"], 2)
+        self.assertEqual(stamp["template_commit"],
+                         "testcommit123")
+        self.assertEqual(len(stamp["runtime_build_id"]), 64)
         self.assertFalse(stamp["playable"])
         self.assertFalse(stamp["compiled_guest_code"])
         verify = self.run_script("--builder-app", self.builder,
@@ -250,6 +257,24 @@ class EmbedTemplateTests(unittest.TestCase):
                                "--verify-only")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("no GuestTemplate.app", proc.stderr)
+
+    def test_stale_stamp_verify_refused(self):
+        proc = self.run_script("--builder-app", self.builder,
+                               "--guest-app", self.guest)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        stamp_path = os.path.join(
+            self.builder, "GuestTemplate.app",
+            "AX360Template.json")
+        with open(stamp_path) as f:
+            stamp = json.load(f)
+        stamp["format"] = 1
+        with open(stamp_path, "w") as f:
+            json.dump(stamp, f)
+        verify = self.run_script("--builder-app", self.builder,
+                                 "--verify-only")
+        self.assertEqual(verify.returncode, 2)
+        self.assertIn("stamp", verify.stderr)
 
     def test_game_tainted_template_refused(self):
         data = os.path.join(self.guest, "GameData")

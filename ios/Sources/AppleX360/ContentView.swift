@@ -824,7 +824,7 @@ struct ContentView: View {
                                         imageBase: imageBase) {
                                     case .linked(let linked):
                                         guestCodeLinked = true
-                                        await uiLog("[link] GuestCode.dylib linked: \(linked.dylibBytes) bytes, dispatch \(linked.dispatchCount), external stubs \(linked.externalStubs), relocs patched \(linked.relocsPatched), trampolines \(linked.trampolines) in \(linked.trampolineIslands) islands, max branch delta \(linked.maxBranchDelta) — zero undefined symbols, parse-back verified")
+                                        await uiLog("[link] GuestCode.dylib linked: \(linked.dylibBytes) bytes, dispatch \(linked.dispatchCount), external stubs \(linked.externalStubs), relocs patched \(linked.relocsPatched), trampolines \(linked.trampolines) in \(linked.trampolineIslands) islands, range_bodies=\(linked.rangeBodies) dispatch_format_version=2, max branch delta \(linked.maxBranchDelta) — zero undefined symbols, parse-back verified")
                                         await uiLog("[compile] Compile stays orange: linked but not boot-proven — playable:false until the signed guest boots to its first stub/crash-diag line. No fake green.")
                                     case .failed(let reason):
                                         await uiLog("[link] FAILED: \(reason) — no GuestCode.dylib, package will be export-only")

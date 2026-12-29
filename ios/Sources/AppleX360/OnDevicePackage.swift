@@ -9,12 +9,24 @@ import Foundation
 ///   manifest; the shell becomes that game's player because
 ///   ExportedGame/manifest.json exists. No compiler runs.
 /// - Atomic staging: build in a staging folder, verify, then
-///   move into place. A failed/cancelled package leaves the
-///   previous IPA as it was (iBuilder) — with one logged
+///   move into place. A failed package quarantines the previous
+///   IPA to <title>-unsigned.ipa.stale (package() wrapper), so
+///   a stale build can never be re-signed as the new one — the
+///   beta99-102 version-skew crash was indistinguishable from a
+///   fresh package for exactly that reason. One logged
 ///   exception: when free space only fits the new IPA after
 ///   removing the previous one, the preflight removes it first
 ///   instead of dying mid-zip (beta-87: silent restart ~3.5 min
 ///   into zipping a ~5.5 GB IPA, no progress logged).
+/// - Provenance: the template's AX360Template.json stamp
+///   (format 2, dispatch_format_version 2, known commit,
+///   runtime_build_id) is validated before packaging, the
+///   Documents template is never silently preferred over / used
+///   instead of a mismatched embedded one, the linked
+///   GuestCode.dylib must carry dispatch format version 2 in
+///   its title_info, and the manifest records builder/template
+///   commit, runtime_build_id, guestcode sha256 + dispatch row
+///   count so a guest crash log names exactly what booted.
 /// - Ad-hoc-export stamp: with no signing identity the package
 ///   is stamped signature=adhoc-export and is export-only; an
 ///   external signer (SideStore/AltStore/LiveContainer) re-signs
@@ -68,22 +80,239 @@ enum OnDevicePackage {
     </plist>
     """
 
-    /// Guest player template: embedded by CI as a bundle resource
-    /// (GuestTemplate.app), or dropped in Documents for testing.
-    private static func templateURL(docs: URL) -> URL? {
+    /// Validated AX360Template.json provenance stamp (format 2,
+    /// written by tools/embed_guest_template.sh). builder/
+    /// template commit fall back to `commit` (same CI checkout)
+    /// if a stamp predates those fields but is otherwise valid.
+    struct TemplateStamp {
+        let commit: String
+        let builderCommit: String
+        let templateCommit: String
+        let runtimeBuildID: String
+    }
+
+    enum TemplateSelection {
+        /// Template + validated stamp; `note` names a Documents
+        /// template that was present but deliberately not used.
+        case selected(URL, TemplateStamp, note: String?)
+        /// No template anywhere: honest .noTemplate.
+        case none
+        /// A template exists but its stamp is missing/stale/
+        /// incompatible: .failed with this reason, never a
+        /// silent fallback to another (possibly older) shell.
+        case invalid(String)
+    }
+
+    /// Parse + validate one template's stamp. Returns the stamp
+    /// or a human-readable stale-template reason.
+    private static func templateStamp(
+        _ template: URL, label: String)
+        -> (stamp: TemplateStamp?, problem: String?) {
+        let stampURL = template.appendingPathComponent(
+            "AX360Template.json")
+        guard let data = try? Data(contentsOf: stampURL),
+              let object = try? JSONSerialization.jsonObject(
+                with: data),
+              let stamp = object as? [String: Any] else {
+            return (nil, "\(label) template has no readable "
+                    + "AX360Template.json stamp (unstamped/"
+                    + "pre-format-2 shell)")
+        }
+        func intField(_ key: String) -> Int? {
+            (stamp[key] as? NSNumber)?.intValue
+        }
+        func stringField(_ key: String) -> String? {
+            guard let value = stamp[key] as? String,
+                  !value.isEmpty, value != "unknown"
+            else { return nil }
+            return value
+        }
+        let format = intField("format")
+        guard format == 2 else {
+            let shown = format.map { "\($0)" } ?? "missing"
+            return (nil, "\(label) template stamp format "
+                    + "\(shown) != 2 (stale template)")
+        }
+        let dispatchVersion = intField("dispatch_format_version")
+        guard dispatchVersion == 2 else {
+            let shown = dispatchVersion.map { "\($0)" }
+                ?? "missing"
+            return (nil, "\(label) template stamp "
+                    + "dispatch_format_version \(shown) != 2 "
+                    + "(stale template)")
+        }
+        guard let commit = stringField("commit") else {
+            return (nil, "\(label) template stamp commit "
+                    + "missing/unknown (unprovenanced template)")
+        }
+        guard let runtimeID = stringField("runtime_build_id"),
+              runtimeID.count == 64,
+              runtimeID.allSatisfy({ $0.isHexDigit }) else {
+            return (nil, "\(label) template stamp "
+                    + "runtime_build_id missing/not a sha256 "
+                    + "digest (stale template)")
+        }
+        return (TemplateStamp(
+            commit: commit,
+            builderCommit: stringField("builder_commit") ?? commit,
+            templateCommit: stringField("template_commit") ?? commit,
+            runtimeBuildID: runtimeID), nil)
+    }
+
+    /// Guest player template selection with provenance gate.
+    /// Embedded (CI) template is preferred. The Documents
+    /// fallback is used ONLY when its stamp is valid AND there
+    /// is no embedded template, or its stamp commit equals the
+    /// embedded stamp commit — a dropped-in old shell must never
+    /// silently shadow the builder's own runtime (that skew is
+    /// the recurring beta99-102 crash). An existing template
+    /// with an invalid stamp is .invalid, not .none, so the log
+    /// distinguishes "stale template" from "no template".
+    private static func templateSelection(docs: URL)
+        -> TemplateSelection {
         let fm = FileManager.default
-        var candidates: [URL] = []
-        if let embedded = Bundle.main.url(
-            forResource: "GuestTemplate", withExtension: "app") {
-            candidates.append(embedded)
+        func exists(_ url: URL?) -> URL? {
+            guard let url,
+                  fm.fileExists(atPath: url.appendingPathComponent(
+                    "Info.plist").path) else { return nil }
+            return url
         }
-        candidates.append(
+        let embedded = exists(Bundle.main.url(
+            forResource: "GuestTemplate", withExtension: "app"))
+        let dropped = exists(
             docs.appendingPathComponent("GuestTemplate.app"))
-        for candidate in candidates {
-            let plist = candidate.appendingPathComponent("Info.plist")
-            if fm.fileExists(atPath: plist.path) { return candidate }
+
+        if let embedded {
+            let (stamp, problem) = templateStamp(
+                embedded, label: "embedded")
+            guard let stamp else {
+                // Embedded exists but is stale/unprovenanced:
+                // do not fall back to Documents — its commit
+                // cannot be proven equal to the embedded one.
+                return .invalid(
+                    "stale template: \(problem ?? "invalid stamp")"
+                    + " — update the builder app; refusing to "
+                    + "package with an unprovenanced guest shell"
+                    + (dropped != nil
+                       ? " (Documents/GuestTemplate.app not used: "
+                           + "cannot prove it matches the embedded "
+                           + "template)"
+                       : ""))
+            }
+            var note: String? = nil
+            if let dropped {
+                let (droppedStamp, droppedProblem) = templateStamp(
+                    dropped, label: "Documents")
+                if let droppedStamp,
+                   droppedStamp.commit == stamp.commit {
+                    note = "Documents/GuestTemplate.app matches "
+                        + "embedded commit; using embedded template"
+                } else {
+                    note = "ignoring Documents/GuestTemplate.app "
+                        + "("
+                        + (droppedProblem
+                           ?? "commit \(droppedStamp?.commit ?? "?")"
+                               + " != embedded \(stamp.commit)")
+                        + "); using embedded template"
+                }
+            }
+            return .selected(embedded, stamp, note: note)
         }
-        return nil
+        if let dropped {
+            let (stamp, problem) = templateStamp(
+                dropped, label: "Documents")
+            guard let stamp else {
+                return .invalid(
+                    "stale template: \(problem ?? "invalid stamp")"
+                    + " — replace Documents/GuestTemplate.app "
+                    + "with a format-2 stamped template from the "
+                    + "current builder; refusing to package")
+            }
+            return .selected(dropped, stamp, note: nil)
+        }
+        return .none
+    }
+
+    /// Dispatch identity of a linked GuestCode.dylib, parsed
+    /// from its Mach-O __DATA segment: title_info sits at
+    /// __DATA+24, version at __DATA+28, dispatchCount at
+    /// __DATA+40 (GuestLinker / ax360rt.h layout). Nil = the
+    /// file does not parse as that layout at all.
+    private static func dispatchInfo(_ dylib: URL)
+        -> (version: Int, rowCount: Int)? {
+        guard let handle = try? FileHandle(
+            forReadingFrom: dylib) else { return nil }
+        defer { try? handle.close() }
+        func read(at offset: UInt64, count: Int) -> Data? {
+            do {
+                try handle.seek(toOffset: offset)
+            } catch {
+                return nil
+            }
+            guard let data = try? handle.read(upToCount: count),
+                  data.count == count else { return nil }
+            return data
+        }
+        func le32(_ data: Data, _ at: Int) -> UInt32 {
+            let base = data.startIndex + at
+            return UInt32(data[base])
+                | UInt32(data[base + 1]) << 8
+                | UInt32(data[base + 2]) << 16
+                | UInt32(data[base + 3]) << 24
+        }
+        func le64(_ data: Data, _ at: Int) -> UInt64 {
+            UInt64(le32(data, at))
+                | UInt64(le32(data, at + 4)) << 32
+        }
+        // mach_header_64 is 32 bytes; load commands follow.
+        guard let header = read(at: 0, count: 32),
+              le32(header, 0) == 0xFEED_FACF else { return nil }
+        let commandCount = Int(le32(header, 16))
+        let commandsBytes = Int(le32(header, 20))
+        guard commandCount > 0, commandCount <= 512,
+              commandsBytes >= 8, commandsBytes <= 1024 * 1024,
+              let commands = read(at: 32, count: commandsBytes)
+        else { return nil }
+        var dataFileOff: UInt64? = nil
+        var dataFileSize: UInt64 = 0
+        var offset = 0
+        for _ in 0..<commandCount {
+            guard offset + 8 <= commandsBytes else { return nil }
+            let command = le32(commands, offset)
+            let commandSize = Int(le32(commands, offset + 4))
+            guard commandSize >= 8,
+                  offset + commandSize <= commandsBytes
+            else { return nil }
+            // LC_SEGMENT_64 (0x19): segname at +8 (16 bytes,
+            // NUL-padded), fileoff at +40, filesize at +48.
+            if command == 0x19, commandSize >= 72 {
+                let nameBytes = (0..<16).map {
+                    commands[commands.startIndex + offset + 8 + $0]
+                }
+                let name = String(
+                    decoding: nameBytes.prefix { $0 != 0 },
+                    as: UTF8.self)
+                if name == "__DATA" {
+                    dataFileOff = le64(commands, offset + 40)
+                    dataFileSize = le64(commands, offset + 48)
+                    break
+                }
+            }
+            offset += commandSize
+        }
+        guard let dataFileOff, dataFileSize >= 48,
+              let titleInfo = read(at: dataFileOff + 24, count: 24)
+        else { return nil }
+        // title_info: magic +0, version +4, entry +8,
+        // imageBase +12, dispatchCount +16, externalCount +20.
+        let version = Int(le32(titleInfo, 4))
+        let rowCount = le32(titleInfo, 16)
+        // Rows are 16 bytes after the 48-byte __DATA prefix
+        // (hook slots + title_info); count must fit the segment.
+        guard rowCount > 0,
+              48 + UInt64(rowCount) * 16 <= dataFileSize
+        else { return nil }
+        return (version, Int(rowCount))
     }
 
     /// Fallback only: the IPA digest normally comes from
@@ -118,19 +347,87 @@ enum OnDevicePackage {
     /// thread — start, free-space preflight, throttled zip
     /// progress — so a multi-GB package is never silent; the
     /// caller hops to the main thread to display them.
+    ///
+    /// Failure quarantine: on .failed/.noTemplate any previous
+    /// Documents/<title>-unsigned.ipa is renamed to
+    /// <title>-unsigned.ipa.stale (replacing an older .stale),
+    /// so yesterday's IPA can never be re-signed and mistaken
+    /// for the build that just failed. Success is untouched.
     static func package(profile: Profiles.Profile,
                         titleID: String,
                         translated: Translator.Result,
                         hle: Hle.Result?,
                         progress: ((String) -> Void)? = nil)
         -> Outcome {
+        let outcome = packageImpl(profile: profile,
+                                  titleID: titleID,
+                                  translated: translated,
+                                  hle: hle, progress: progress)
+        switch outcome {
+        case .packaged(_, _, _, _, _, _):
+            return outcome
+        case .noTemplate, .failed(_):
+            let fm = FileManager.default
+            if let docs = fm.urls(for: .documentDirectory,
+                                  in: .userDomainMask).first {
+                let ipa = docs.appendingPathComponent(
+                    "\(profile.title)-unsigned.ipa")
+                let stale = docs.appendingPathComponent(
+                    "\(profile.title)-unsigned.ipa.stale")
+                if fm.fileExists(atPath: ipa.path) {
+                    try? fm.removeItem(at: stale)
+                    do {
+                        try fm.moveItem(at: ipa, to: stale)
+                        progress?("[package] package failed; "
+                                  + "quarantined previous "
+                                  + "\(ipa.lastPathComponent) -> "
+                                  + "\(stale.lastPathComponent) "
+                                  + "so it cannot be re-signed "
+                                  + "as this build")
+                    } catch {
+                        progress?("[package] package failed and "
+                                  + "quarantining previous "
+                                  + "\(ipa.lastPathComponent) "
+                                  + "failed: "
+                                  + error.localizedDescription
+                                  + " — do NOT sign it as this "
+                                  + "build")
+                    }
+                }
+            }
+            return outcome
+        }
+    }
+
+    private static func packageImpl(profile: Profiles.Profile,
+                                    titleID: String,
+                                    translated: Translator.Result,
+                                    hle: Hle.Result?,
+                                    progress: ((String) -> Void)? = nil)
+        -> Outcome {
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory,
                                  in: .userDomainMask).first else {
             return .failed("no Documents directory")
         }
-        guard let template = templateURL(docs: docs) else {
+        let template: URL
+        let stamp: TemplateStamp
+        switch templateSelection(docs: docs) {
+        case .none:
             return .noTemplate
+        case .invalid(let reason):
+            return .failed(reason)
+        case .selected(let url, let selectedStamp, let note):
+            template = url
+            stamp = selectedStamp
+            if let note {
+                progress?("[package] " + note)
+            }
+            progress?("[package] template provenance: commit "
+                      + "\(stamp.commit.prefix(12)) "
+                      + "runtime_build_id "
+                      + "\(stamp.runtimeBuildID.prefix(12))… "
+                      + "dispatch_format_version 2")
         }
         let basefile = docs.appendingPathComponent(
             "extracted/basefile.pe")
@@ -154,6 +451,10 @@ enum OnDevicePackage {
         let dylibBytes = fileSize(dylibSource)
         let linked = dylibBytes > 0
         let importsBytes = fileSize(importsSource)
+        // Provenance for the manifest; filled in the linked gate
+        // below ("none"/0 = honest export-only, no guest code).
+        var guestCodeSHA256 = "none"
+        var dispatchRowCount = 0
         if linked {
             // A linked package without imports.bin STOPs in the
             // guest by construction; refuse here instead.
@@ -179,6 +480,40 @@ enum OnDevicePackage {
                                + "arm64 MH_DYLIB (\(dylibBytes) "
                                + "bytes) — refusing to package")
             }
+            // Dispatch-format gate: a GuestCode.dylib left over
+            // from an older builder (title_info version != 2)
+            // must never package against a format-2 runtime —
+            // that silent skew is the beta99-102 crash. Parse
+            // failure is likewise fatal, not "unknown".
+            guard let dispatch = dispatchInfo(dylibSource) else {
+                return .failed("stale GuestCode.dylib: cannot "
+                               + "parse Mach-O __DATA/title_info "
+                               + "dispatch identity (\(dylibBytes) "
+                               + "bytes) — re-run Compile with the "
+                               + "current builder; refusing to "
+                               + "package")
+            }
+            guard dispatch.version == 2 else {
+                return .failed("stale GuestCode.dylib: "
+                               + "dispatch_format_version "
+                               + "\(dispatch.version) != 2 "
+                               + "(\(dispatch.rowCount) dispatch "
+                               + "rows) — re-run Compile with the "
+                               + "current builder; refusing to "
+                               + "package old guest code against a "
+                               + "format-2 runtime")
+            }
+            dispatchRowCount = dispatch.rowCount
+            guard let digest = sha256(dylibSource) else {
+                return .failed("GuestCode.dylib unreadable for "
+                               + "sha256 provenance — refusing to "
+                               + "package")
+            }
+            guestCodeSHA256 = digest
+            progress?("[package] GuestCode.dylib provenance: "
+                      + "sha256 \(digest.prefix(12))… "
+                      + "dispatch_format_version 2, "
+                      + "\(dispatchRowCount) dispatch rows")
         }
 
         // Game data, enumerated (not copied) from
@@ -492,6 +827,16 @@ enum OnDevicePackage {
                 "guestCode": linked
                     ? "Frameworks/GuestCode.dylib" : "none",
                 "guestCodeBytes": dylibBytes,
+                // Provenance (GuestBoot logs these verbatim into
+                // the crash log; a crash without them is
+                // unattributable to a builder/template/dylib).
+                "builder_commit": stamp.builderCommit,
+                "template_commit": stamp.templateCommit,
+                "runtime_build_id": stamp.runtimeBuildID,
+                "dispatch_format_version": 2,
+                "guestcode_sha256": guestCodeSHA256,
+                "guestcode_bytes": dylibBytes,
+                "dispatch_row_count": dispatchRowCount,
                 "importsBin": importsBytes > 0,
                 "gameData": "GameData/",
                 "gameFiles": gameFiles,
@@ -553,6 +898,9 @@ enum OnDevicePackage {
                 "Payload/\(appName).app/GameData/basefile.pe",
                 "Payload/\(appName).app/GameData/default.xex",
                 "Payload/\(appName).app/ExportedGame/manifest.json",
+                // Provenance stamp must travel into the guest
+                // IPA; GuestBoot reads it beside the manifest.
+                "Payload/\(appName).app/AX360Template.json",
             ]
             if linked {
                 required.append(

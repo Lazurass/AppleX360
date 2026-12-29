@@ -45,7 +45,13 @@ N_SECT = 0x0E
 BRANCH_RANGE = 1 << 27  # BL/B delta: -128MiB .. +128MiB-4
 
 TITLE_MAGIC = 0x41583336        # 'AX36'
-TITLE_VERSION = 1
+# Dispatch format version. v1: dispatch entry's second word was
+# reserved/0. v2 (beta-99 range dispatch): that word is
+# endGuestAddr (body end, 0 = wrapper). Mirrors AX360RT_TITLE_VERSION
+# in ax360rt.h / GuestLinker.titleVersion; the guest runtime rejects
+# any mismatch, so old/new runtime+dylib mixes fail loudly at boot
+# instead of silently losing range dispatch.
+TITLE_VERSION = 2
 IMPORTS_MAGIC = b"AXIM"        # guest runtime format
 IMPORTS_VERSION = 1
 
@@ -754,6 +760,8 @@ def link_object(obj, entry, image_base):
     stats = {
         "dylib_bytes": len(out),
         "dispatch_count": len(dispatch),
+        "range_bodies": sum(1 for guest in dispatch
+                            if body_ends.get(guest, 0) > guest),
         "external_stubs": len(external),
         "relocs_patched": patched,
         "max_branch_delta": max_delta,
@@ -864,14 +872,24 @@ def parse_dylib(data):
     dispatch = []
     table = exports["_applex360_dispatch_table"]
     for i in range(title[4]):
-        guest, reserved, text_offset = struct.unpack(
+        guest, end, text_offset = struct.unpack(
             "<IIQ", data_at(table + DISPATCH_ENTRY * i, DISPATCH_ENTRY))
-        dispatch.append((guest, reserved, text_offset))
-    guests = [guest for guest, _r, _t in dispatch]
+        dispatch.append((guest, end, text_offset))
+    guests = [guest for guest, _e, _t in dispatch]
     if guests != sorted(guests) or len(set(guests)) != len(guests):
         raise LinkError("dispatch table not strictly sorted")
     text_seg = segments["__TEXT"]
-    for guest, _reserved, text_offset in dispatch:
+    range_bodies = 0
+    for guest, end, text_offset in dispatch:
+        # Format v2 endGuestAddr: 0 = wrapper, else the 4-aligned
+        # body end past guestAddr (range dispatch). Anything else
+        # is a corrupt/skewed table, never silently tolerated.
+        if end != 0 and (end <= guest or end % 4):
+            raise LinkError(
+                "dispatch 0x%08x bad endGuestAddr 0x%08x (must be 0 "
+                "or 4-aligned past guestAddr)" % (guest, end))
+        if end > guest:
+            range_bodies += 1
         if not text_seg["vmaddr"] <= text_offset < \
                 text_seg["vmaddr"] + text_seg["vmsize"]:
             raise LinkError("dispatch 0x%08x textOffset outside __TEXT"
@@ -885,6 +903,7 @@ def parse_dylib(data):
                        "dispatch_count": title[4],
                        "external_count": title[5]},
         "dispatch": dispatch, "hook_slots": hooks,
+        "range_bodies": range_bodies,
     }
 
 
@@ -903,6 +922,12 @@ def verify_dylib(data, stats=None):
         if title["entry"] != stats["entry"] or \
                 title["image_base"] != stats["image_base"]:
             raise LinkError("title_info entry/imageBase mismatch")
+        if "range_bodies" in stats and \
+                parsed["range_bodies"] != stats["range_bodies"]:
+            raise LinkError("range_bodies mismatch: parse-back %d "
+                            "!= linked %d"
+                            % (parsed["range_bodies"],
+                               stats["range_bodies"]))
     return parsed
 
 
@@ -1021,9 +1046,11 @@ if __name__ == "__main__":
         sys.exit("[link] FAILED: %s" % exc)
     with open(sys.argv[2], "wb") as fh:
         fh.write(dylib)
-    print("[link] GuestCode.dylib %d bytes, dispatch %d, external "
+    print("[link] GuestCode.dylib %d bytes, dispatch %d "
+          "(range_bodies=%d), external "
           "stubs %d, relocs patched %d, max branch delta %d — linked, "
           "not boot-proven, playable:false"
           % (stats["dylib_bytes"], stats["dispatch_count"],
+             stats["range_bodies"],
              stats["external_stubs"], stats["relocs_patched"],
              stats["max_branch_delta"]))

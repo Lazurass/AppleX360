@@ -110,7 +110,7 @@ class TestLinkBasic(unittest.TestCase):
         self.assertFalse(self.stats["playable"])
         title = self.parsed["title_info"]
         self.assertEqual(title["magic"], 0x41583336)
-        self.assertEqual(title["version"], 1)
+        self.assertEqual(title["version"], 2)
         self.assertEqual(title["entry"], 0x82D7C338)
         self.assertEqual(title["image_base"], 0x82000000)
         self.assertEqual(title["dispatch_count"], 2)
@@ -238,6 +238,7 @@ class TestLinkFromBackend(unittest.TestCase):
         dispatch = {g: (end, t) for g, end, t in parsed["dispatch"]}
         self.assertNotIn(0x824CF280, dispatch)   # unregistered
         end, text_off = dispatch[0x824CF264]
+        self.assertEqual(_stats["range_bodies"], 1)
         self.assertEqual(end, 0x824CF264 + 0x40)
         # Jump table in the body: adr at +12 words (prologue 5 +
         # dispatch; movz/movk pairs for the 0x824cf264 start and

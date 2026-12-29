@@ -34,6 +34,7 @@ enum GuestLinker {
         let maxBranchDelta: Int
         let trampolines: Int
         let trampolineIslands: Int
+        let rangeBodies: Int
     }
 
     enum Outcome {
@@ -60,6 +61,14 @@ enum GuestLinker {
     private static let page = 16384  // iOS arm64 page size
     private static let branchRange = 1 << 27
     private static let titleMagic: UInt32 = 0x4158_3336  // 'AX36'
+    // Dispatch format version, mirrors AX360RT_TITLE_VERSION
+    // (ax360rt.h) / TITLE_VERSION (x360/link.py). v1: dispatch
+    // entry's second word was reserved/0. v2 (beta-99 range
+    // dispatch): that word is endGuestAddr (body end, 0 =
+    // wrapper). The guest runtime rejects any mismatch, so an
+    // old/new runtime+dylib mix fails loudly at boot instead of
+    // silently losing range dispatch.
+    private static let titleVersion: UInt32 = 2
     private static let importsMagic: UInt32 = 0x4D49_5841  // 'AXIM' bytes LE
 
     private static func docsURL() -> URL? {
@@ -918,7 +927,7 @@ enum GuestLinker {
         // __DATA: null hook slots, title_info, sorted dispatch.
         var data = Data(count: dataVmsize)
         put32(&data, 24, titleMagic)
-        put32(&data, 28, 1)                    // version
+        put32(&data, 28, titleVersion)         // format version
         put32(&data, 32, entry)
         put32(&data, 36, imageBase)
         put32(&data, 40, UInt32(dispatch.count))
@@ -1041,7 +1050,7 @@ enum GuestLinker {
         }
 
         // Parse-back gate before this is presented as linked.
-        try verify(url: tempURL, dispatchCount: dispatch.count,
+        let rangeBodies = try verify(url: tempURL, dispatchCount: dispatch.count,
                    externalCount: external.count, entry: entry,
                    imageBase: imageBase)
         return Result(dylibBytes: dylibSize,
@@ -1050,16 +1059,21 @@ enum GuestLinker {
                       relocsPatched: relocCount,
                       maxBranchDelta: maxDelta,
                       trampolines: trampolineCount,
-                      trampolineIslands: islands.count)
+                      trampolineIslands: islands.count,
+                      rangeBodies: rangeBodies)
     }
 
     /// Parse the written dylib back: MH_DYLIB, segments/prots,
     /// zero undefined-symbol machinery, export trie resolves the
     /// 3 contract symbols, title_info + sorted dispatch + null
-    /// hook slots. Throws Failure on any violation.
+    /// hook slots. Dispatch endGuestAddr (format v2) must be 0
+    /// (wrapper) or a 4-aligned address past its guestAddr.
+    /// Throws Failure on any violation; returns the range-body
+    /// count (rows with endGuestAddr > guestAddr).
+    @discardableResult
     private static func verify(url: URL, dispatchCount: Int,
                                externalCount: Int, entry: UInt32,
-                               imageBase: UInt32) throws {
+                               imageBase: UInt32) throws -> Int {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let header = [UInt8](try readExact(handle, offset: 0, count: 32))
@@ -1136,23 +1150,35 @@ enum GuestLinker {
               le64(data, 16) == 0 else {
             throw Failure(reason: "parse-back: hook slots not null")
         }
-        guard le32(data, 24) == titleMagic, le32(data, 28) == 1,
+        guard le32(data, 24) == titleMagic,
+              le32(data, 28) == titleVersion,
               le32(data, 32) == entry, le32(data, 36) == imageBase,
               Int(le32(data, 40)) == dispatchCount,
               Int(le32(data, 44)) == externalCount else {
             throw Failure(reason: "parse-back: title_info mismatch")
         }
         var previous: UInt32 = 0
+        var rangeBodies = 0
         for i in 0..<dispatchCount {
             let guest = le32(data, 48 + 16 * i)
+            let end = le32(data, 48 + 16 * i + 4)
             let textOffset = Int(le64(data, 48 + 16 * i + 8))
             guard i == 0 || guest > previous,
                   textOffset >= 0, textOffset < text.vmsize else {
                 throw Failure(
                     reason: "parse-back: dispatch not sorted/in range")
             }
+            guard end == 0 || (end > guest && end % 4 == 0) else {
+                throw Failure(
+                    reason: "parse-back: dispatch row "
+                        + "\(String(guest, radix: 16)) bad "
+                        + "endGuestAddr \(String(end, radix: 16)) "
+                        + "(must be 0 or 4-aligned past guestAddr)")
+            }
+            if end > guest { rangeBodies += 1 }
             previous = guest
         }
+        return rangeBodies
     }
 
     // MARK: - imports.bin

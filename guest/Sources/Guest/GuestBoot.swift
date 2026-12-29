@@ -105,6 +105,94 @@ enum GuestBoot {
             .appendingPathComponent(crashLogName)
     }
 
+    /// Packaged provenance: ExportedGame/manifest.json (written
+    /// by OnDevicePackage) + AX360Template.json (template stamp
+    /// from tools/embed_guest_template.sh), both at the bundle
+    /// root of a packaged guest. A crash log without these is
+    /// unattributable — the beta99-102 skew crash could not be
+    /// tied to a builder/template/dylib from its log alone.
+    private static var manifestURL: URL {
+        Bundle.main.bundleURL
+            .appendingPathComponent("ExportedGame/manifest.json")
+    }
+    private static var templateStampURL: URL {
+        Bundle.main.bundleURL
+            .appendingPathComponent("AX360Template.json")
+    }
+    private static func jsonObject(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(
+                with: data)
+        else { return nil }
+        return object as? [String: Any]
+    }
+    /// (provenance line for the crash-log header, manifest
+    /// dispatch_format_version if present). Manifest fields win;
+    /// the template stamp backs up builder/template/runtime;
+    /// anything absent is "unknown", never invented.
+    private static func provenance()
+        -> (line: String, dispatchFormatVersion: Int?) {
+        let manifest = jsonObject(manifestURL)
+        let stamp = jsonObject(templateStampURL)
+        func field(_ keys: [String],
+                   in dicts: [[String: Any]?]) -> String {
+            for dict in dicts {
+                guard let dict else { continue }
+                for key in keys {
+                    if let value = dict[key] as? String,
+                       !value.isEmpty {
+                        return value
+                    }
+                    if let value = dict[key] as? NSNumber {
+                        return value.stringValue
+                    }
+                }
+            }
+            return "unknown"
+        }
+        let line = "[applex360] provenance"
+            + " builder_commit="
+            + field(["builder_commit", "commit"],
+                    in: [manifest, stamp])
+            + " template_commit="
+            + field(["template_commit", "commit"],
+                    in: [manifest, stamp])
+            + " runtime_build_id="
+            + field(["runtime_build_id"], in: [manifest, stamp])
+            + " guestcode_sha256="
+            + field(["guestcode_sha256"], in: [manifest])
+            + " dispatch_format_version="
+            + field(["dispatch_format_version"], in: [manifest])
+            + " dispatch_row_count="
+            + field(["dispatch_row_count"], in: [manifest])
+            + " playable:false"
+        let version = (manifest?["dispatch_format_version"]
+            as? NSNumber)?.intValue
+        return (line, version)
+    }
+
+    /// Point the runtime crash dump at Documents/
+    /// applex360-crash.log and start it fresh with the boot +
+    /// provenance header. Rotates the previous boot's log aside:
+    /// appending forever made stale evidence look current.
+    /// Runtime redirects stderr into this file and heartbeats
+    /// into it, so a hang/kill still leaves the full boot trace
+    /// in Files. Must run before ax360rt_boot installs its
+    /// handler.
+    private static func prepareCrashLog(provenanceLine: String) {
+        guard let crashLogURL else { return }
+        setenv("APPLEX360_CRASH_LOG", crashLogURL.path, 1)
+        let prevURL = crashLogURL.deletingLastPathComponent()
+            .appendingPathComponent("applex360-crash.prev.log")
+        try? FileManager.default.removeItem(at: prevURL)
+        try? FileManager.default.moveItem(at: crashLogURL,
+                                          to: prevURL)
+        FileManager.default.createFile(
+            atPath: crashLogURL.path,
+            contents: Data(("[applex360] boot log\n"
+                            + provenanceLine + "\n").utf8))
+    }
+
     /// Recovered-crash line, or nil. Deliberately does NOT start
     /// with STOP: GuestView offers "Play again" on STOP, and a
     /// recovered crash poisons the process — retry means
@@ -193,6 +281,25 @@ enum GuestBoot {
             lock.lock(); started = false; lock.unlock()
         }
 
+        // Provenance gate, before any boot: a packaged manifest
+        // naming a dispatch format this runtime does not speak
+        // is a stale package (old dylib/template skew) — STOP
+        // loudly with the provenance in the crash log instead of
+        // crashing unattributably in guest code. Absent manifest
+        // / absent field (bare template, Mac route) proceeds to
+        // the existing honest STOPs below.
+        let prov = provenance()
+        if let version = prov.dispatchFormatVersion,
+           version != 2 {
+            prepareCrashLog(provenanceLine: prov.line)
+            unclaim()
+            return "STOP: stale package: manifest "
+                + "dispatch_format_version \(version) != 2 — "
+                + "repackage with the current builder (Compile + "
+                + "Package), do not re-sign this IPA. "
+                + prov.line
+        }
+
         guard exists(basefileURL), let dataDir = gameDataDir,
               let image = try? Data(contentsOf: basefileURL!),
               !image.isEmpty else {
@@ -222,24 +329,10 @@ enum GuestBoot {
                 withIntermediateDirectories: true)
             setenv("APPLEX360_SAVE_DIR", saveDirURL.path, 1)
         }
-        // Crash dump -> Documents/applex360-crash.log (Files).
-        // Must be set before ax360rt_boot installs its handler.
-        if let crashLogURL {
-            setenv("APPLEX360_CRASH_LOG", crashLogURL.path, 1)
-            // Rotate the previous boot's log aside and start
-            // fresh: appending forever made stale evidence look
-            // current. Runtime redirects stderr into this file
-            // and heartbeats into it, so a hang/kill still
-            // leaves the full boot trace in Files.
-            let prevURL = crashLogURL.deletingLastPathComponent()
-                .appendingPathComponent("applex360-crash.prev.log")
-            try? FileManager.default.removeItem(at: prevURL)
-            try? FileManager.default.moveItem(at: crashLogURL,
-                                              to: prevURL)
-            FileManager.default.createFile(
-                atPath: crashLogURL.path,
-                contents: Data("[applex360] boot log\n".utf8))
-        }
+        // Crash dump -> Documents/applex360-crash.log (Files),
+        // header carries the provenance line. Must be set before
+        // ax360rt_boot installs its handler.
+        prepareCrashLog(provenanceLine: prov.line)
 
         if exists(dylibURL) {
             guard exists(importsURL), let imports = importsURL else {

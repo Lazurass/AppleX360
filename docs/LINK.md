@@ -125,7 +125,7 @@ Exports (Mach-O names carry the leading underscore; `dlsym` the
 bare names):
 
 - `applex360_title_info` (`__DATA`): struct of 6× u32
-  `{magic = 0x41583336 ('AX36'), version = 1, entry, imageBase,
+  `{magic = 0x41583336 ('AX36'), version = 2, entry, imageBase,
   dispatchCount, externalCount}`.
 - `applex360_dispatch_table` (`__DATA`): `dispatchCount` entries
   `{u32 guestAddr, u32 endGuestAddr, u64 textOffset}` (endGuestAddr = body end for range dispatch, 0 for wrappers), sorted by

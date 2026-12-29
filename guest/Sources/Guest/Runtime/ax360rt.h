@@ -153,7 +153,14 @@ static inline void PPC_STORE16R(uint8_t *base, uint32_t ea, uint16_t v) {
  * Dispatch entries are sorted by guestAddr; textOffset is relative
  * to the dylib mach-header base (dladdr dli_fbase). */
 #define AX360RT_TITLE_MAGIC 0x41583336u /* "AX36" */
-#define AX360RT_TITLE_VERSION 1u
+/* Dispatch format version. v1: dispatch entry's second word was
+ * reserved/0. v2 (beta-99 range dispatch): that word is
+ * endGuestAddr (body end, 0 = wrapper). The bump is load-bearing:
+ * without it an old runtime silently ignored range bodies in a new
+ * dylib and a new runtime read reserved=0 as "no body" in an old
+ * dylib, so version skew was indistinguishable from a missing body
+ * (recurring indirect-call fatal). Boot rejects any mismatch. */
+#define AX360RT_TITLE_VERSION 2u
 
 typedef struct {
     uint32_t magic;         /* AX360RT_TITLE_MAGIC */
