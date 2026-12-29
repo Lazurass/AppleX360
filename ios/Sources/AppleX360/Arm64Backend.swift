@@ -1,6 +1,7 @@
 import Foundation
 
-/// On-device PPC -> AArch64 direct backend (integer core, v1).
+/// On-device PPC -> AArch64 direct backend (v2: integer core +
+/// scalar FPU + VMX/VMX128).
 ///
 /// Swift mirror of the Python ARM64 backend: literal
 /// instruction-by-instruction translation of every `.pdata`
@@ -10,21 +11,32 @@ import Foundation
 /// first real output — there is no clang on iOS, so the backend
 /// encodes instructions itself.
 ///
-/// Honest scope: integer core only (see decode). FPU, VMX128,
-/// carry forms, rld, traps, privileged and everything else are
-/// counted unsupported and emit BRK — loud if ever executed,
-/// never a silent miscompile. Even at 0 unsupported the object
-/// is NOT a playable build: runtime/HLE are not native-linked
-/// against it yet, so Compile stays orange. complete/playable
-/// are false in the manifest, always, for v1.
+/// Honest scope: integer core incl. carry forms and rld,
+/// scalar FPU (loads/stores, single+double A-form, X-form
+/// converts/compares/FPSCR moves except mtfsf/mcrfs), and
+/// VMX/VMX128 (op4 AltiVec subset + load/store incl. partial
+/// lvlx/lvrx, op5/op6 forms) mirroring lift.py/Translator
+/// semantics: FPSCR arithmetic bits are not modelled (Rc copies
+/// FPSCR top nibble to CR1), VMX FP flushes denormals via FPCR
+/// FZ, saturating vector add/sub sets VSCR SAT via FPSR QC.
+/// Estimates vexptefp/vlogefp, vcmpbfp, vupkd3d128, vslo128/
+/// vsro128, traps, privileged, reservation and everything else
+/// are counted unsupported (named where known) and emit BRK —
+/// loud if ever executed, never a silent miscompile. Even at
+/// 0 unsupported the object is NOT a playable build:
+/// runtime/HLE are not native-linked against it yet, so Compile
+/// stays orange. complete/playable are false in the manifest,
+/// always, for v2.
 ///
 /// ABI (matches Translator.swift's PPCContext layout):
 ///   sub_XXXXXXXX(ctx x0, base x1)
 ///   x19 = ctx, x20 = base (callee-saved, saved in prologue)
-///   x8-x17 scratch; guest registers are memory-resident:
-///   r[i] at ctx+i*8, f at 256, vr at 512, lr 2560, ctr 2568,
-///   cr 2576, xer 2580 (CR0 LT/GT/EQ = field bits 8/4/2 + SO;
-///   XER CA = bit 29).
+///   x8-x17 scratch, v0-v7 FP/NEON scratch; guest registers are
+///   memory-resident: r[i] at ctx+i*8, f[i] doubles at 256,
+///   vr[i] 16 bytes at 512 (lane 0 = guest leftmost = lowest
+///   NEON lane), lr 2560, ctr 2568, cr 2576, xer 2580,
+///   fpscr 2584, vscr 2588 (CR0 LT/GT/EQ = field bits 8/4/2 +
+///   SO; XER CA = bit 29).
 /// External calls set guest LR = pc+4, x0=ctx, x1=base and BL
 /// through an ARM64_RELOC_BRANCH26 relocation to _sub_<target>;
 /// tail branches restore the frame and B through the same
@@ -54,6 +66,8 @@ enum Arm64Backend {
     private static let ctrOffset = 2568
     private static let crOffset = 2576
     private static let xerOffset = 2580
+    private static let fpscrOffset = 2584
+    private static let vscrOffset = 2588
 
     private enum RelocTarget {
         case helper
@@ -219,6 +233,71 @@ enum Arm64Backend {
             rr(0x9AC0_2000, 10, 10, 16)
             rr(0xAA00_0000, 11, 11, 10)
             storeCtxW(11, Arm64Backend.xerOffset)
+        }
+
+        /// ldr d<rd>, [x19, #(256 + reg*8)] (guest f[reg]).
+        func loadF(_ rd: Int, _ reg: Int) {
+            e(0xFD40_0000 | UInt32(32 + reg) << 10 | 19 << 5
+                | UInt32(rd))
+        }
+        /// str d<rs>, [x19, #(256 + reg*8)].
+        func storeF(_ rs: Int, _ reg: Int) {
+            e(0xFD00_0000 | UInt32(32 + reg) << 10 | 19 << 5
+                | UInt32(rs))
+        }
+        /// ldr q<rd>, [x19, #(512 + reg*16)] (guest vr[reg]).
+        func loadV(_ rd: Int, _ reg: Int) {
+            e(0x3DC0_0000 | UInt32(32 + reg) << 10 | 19 << 5
+                | UInt32(rd))
+        }
+        /// str q<rs>, [x19, #(512 + reg*16)].
+        func storeV(_ rs: Int, _ reg: Int) {
+            e(0x3D80_0000 | UInt32(32 + reg) << 10 | 19 << 5
+                | UInt32(rs))
+        }
+
+        /// Write CR field from x8=LT, x9=GT, x10=EQ, x11=UNORD
+        /// (each 0/1), no SO copy (fcmp / dotted VMX compares).
+        /// Field bits LT8 GT4 EQ2 UNORD1.
+        func setCRNoSO(field: Int) {
+            movImm(16, 3); rr(0x9AC0_2000, 8, 8, 16)   // lslv
+            movImm(16, 2); rr(0x9AC0_2000, 9, 9, 16)
+            movImm(16, 1); rr(0x9AC0_2000, 10, 10, 16)
+            rr(0xAA00_0000, 12, 8, 9)                  // orr
+            rr(0xAA00_0000, 12, 12, 10)
+            rr(0xAA00_0000, 12, 12, 11)
+            let shift = 28 - field * 4
+            if shift > 0 {
+                movImm(16, UInt64(shift))
+                rr(0x9AC0_2000, 12, 12, 16)
+            }
+            loadCtxW(13, Arm64Backend.crOffset)
+            movImm(16, UInt64(~(UInt32(0xF) << UInt32(shift))))
+            rr(0x8A00_0000, 13, 13, 16)                // and
+            rr(0xAA00_0000, 13, 13, 12)
+            storeCtxW(13, Arm64Backend.crOffset)
+        }
+
+        /// CR1 = FPSCR top nibble (FP Rc record, as lift.py).
+        func setCR1FromFPSCR() {
+            loadCtxW(8, Arm64Backend.fpscrOffset)
+            ubfx(8, 8, 28, 4)
+            movImm(16, 24)
+            rr(0x9AC0_2000, 8, 8, 16)                  // lslv
+            loadCtxW(9, Arm64Backend.crOffset)
+            movImm(16, UInt64(~(UInt32(0xF) << 24)))
+            rr(0x8A00_0000, 9, 9, 16)
+            rr(0xAA00_0000, 9, 9, 8)
+            storeCtxW(9, Arm64Backend.crOffset)
+        }
+
+        /// CR0 from (int64)rs vs 0 (rld Rc record).
+        func setCR0_64(_ rs: Int) {
+            cmpImmX(rs, 0)
+            cset(8, 11)  // lt
+            cset(9, 12)  // gt
+            cset(10, 0)  // eq
+            setCR(field: 0)
         }
 
         func epilogue() {
@@ -658,6 +737,18 @@ enum Arm64Backend {
             case 31:
                 return decodeOp31(em, word: word, rt: rt, ra: ra,
                                   rb: rb)
+            case 48...55: // FP loads/stores (D-form)
+                return decodeFpLoadStore(em, op: op, rt: rt, ra: ra,
+                                         si: si)
+            case 59, 63: // FP A-form (single/double) + X-form
+                return decodeFp(em, word: word, op: op, rt: rt,
+                                ra: ra, rb: rb)
+            case 4, 5, 6: // VMX AltiVec + VMX128
+                return decodeVmx(em, word: word, op: op, rt: rt,
+                                 ra: ra, rb: rb)
+            case 30: // rldicl/rldicr/rldic/rldimi + rldcl/rldcr
+                return decodeRld(em, word: word, rt: rt, ra: ra,
+                                 rb: rb)
             default:
                 return unsupported(em, Self.opName(op))
             }
@@ -913,11 +1004,16 @@ enum Arm64Backend {
                 em.storeG(8, rt)
                 record(8)
                 return .ok
-            case 233, 489, 457: // mulld / divd / divdu
+            case 233, 489, 457, 73, 9:
+                // mulld / divd / divdu / mulhd / mulhdu (non-OE)
                 em.loadG(8, ra)
                 em.loadG(9, rb)
                 if xo == 233 {
                     em.rr(0x9B00_7C00, 8, 8, 9) // mul
+                } else if xo == 73 {
+                    em.rr(0x9B40_7C00, 8, 8, 9) // smulh
+                } else if xo == 9 {
+                    em.rr(0x9BC0_7C00, 8, 8, 9) // umulh
                 } else {
                     em.cmpImmX(9, 0)
                     let zero = em.newLabel()
@@ -934,28 +1030,65 @@ enum Arm64Backend {
                 record(8)
                 return .ok
             case 23, 151, 87, 215, 279, 407, 343,
-                 534, 790, 662, 918:
-                // indexed lwzx/stwx/lbzx/stbx/lhzx/sthx/lhax +
-                // byte-reversed lwbrx/lhbrx/stwbrx/sthbrx
-                let size = (xo == 23 || xo == 151
-                            || xo == 534 || xo == 662) ? 4
-                    : (xo == 87 || xo == 215) ? 1 : 2
-                let isLoad = [23, 87, 279, 343, 534, 790].contains(xo)
-                let reverse = xo >= 534
+                 534, 790, 662, 918,
+                 55, 119, 183, 247, 311, 439, 375,
+                 21, 53, 149, 181, 341, 532, 660:
+                // indexed lwzx/stwx/lbzx/stbx/lhzx/sthx/lhax,
+                // update lwzux/lbzux/stwux/stbux/lhzux/sthux/
+                // lhaux, 64-bit ldx/ldux/stdx/stdux/lwax,
+                // byte-reversed lwbrx/lhbrx/stwbrx/sthbrx/
+                // ldbrx/stdbrx
+                let update = [55, 119, 183, 247, 311, 439, 375,
+                              53, 181].contains(xo)
+                if update && ra == 0 {
+                    return unsupported(em, Self.op31Name(xo))
+                }
+                let size = [21, 53, 149, 181, 532, 660].contains(xo)
+                    ? 8
+                    : [23, 151, 534, 662, 55, 183, 341].contains(xo)
+                        ? 4
+                        : [87, 215, 119, 247].contains(xo) ? 1 : 2
+                let isLoad = [23, 87, 279, 343, 534, 790, 55, 119,
+                              311, 375, 21, 53, 341, 532].contains(xo)
+                let reverse = [534, 790, 662, 918, 532, 660]
+                    .contains(xo)
                 eaIndexed(em, ra: ra, rb: rb)
                 if isLoad {
-                    memLoad(em, size: size, sext: xo == 343,
+                    memLoad(em, size: size,
+                            sext: xo == 343 || xo == 375
+                                || xo == 341,
                             reverse: reverse, rt: rt)
                 } else {
                     memStore(em, size: size, reverse: reverse,
                              rt: rt)
                 }
+                if update { em.storeG(14, ra) } // EA wins over load
                 return .ok
-            case 339, 467: // mflr/mtlr/mfctr/mtctr only
+            case 339, 467: // mfspr/mtspr: xer/lr/ctr/vrsave only
                 let spr = (rb << 5) | ra
-                guard spr == 8 || spr == 9 else {
+                guard spr == 1 || spr == 8 || spr == 9
+                    || spr == 256 else {
                     return unsupported(
                         em, xo == 339 ? "mfspr" : "mtspr")
+                }
+                if spr == 256 { // VRSAVE: no hardware effect
+                    if xo == 339 {
+                        em.movImm(8, 0)
+                        em.storeG(8, rt)
+                    } else {
+                        em.e(0xD503_201F) // nop
+                    }
+                    return .ok
+                }
+                if spr == 1 { // XER (32-bit)
+                    if xo == 339 {
+                        em.loadCtxW(8, Arm64Backend.xerOffset)
+                        em.storeG(8, rt)
+                    } else {
+                        em.loadG(8, rt)
+                        em.storeCtxW(8, Arm64Backend.xerOffset)
+                    }
+                    return .ok
                 }
                 let offset = spr == 8
                     ? Arm64Backend.lrOffset : Arm64Backend.ctrOffset
@@ -999,8 +1132,1522 @@ enum Arm64Backend {
                 em.loadCtxW(8, Arm64Backend.crOffset)
                 em.storeG(8, rt)
                 return .ok
+            case 10, 138, 8, 136, 202, 200, 234, 232:
+                // addc/adde/subfc/subfe/addze/subfze/addme/
+                // subfme (non-OE only; OE forms named in
+                // op31Name). CA preset into the carry flag, then
+                // adcs/sbcs; CA out via storeCA, Rc CR0 low32.
+                em.loadG(8, ra)
+                if xo == 10 || xo == 138 || xo == 8 || xo == 136 {
+                    em.loadG(9, rb)
+                } else if xo == 234 || xo == 232 {
+                    em.movImm(9, UInt64.max) // -1
+                }
+                if xo == 10 {
+                    em.cmpImmX(31, 1) // C = 0
+                } else if xo == 8 {
+                    em.cmpImmX(31, 0) // C = 1
+                } else {
+                    em.loadCtxW(11, Arm64Backend.xerOffset)
+                    em.ubfx(11, 11, 29, 1) // CA
+                    em.cmpImmX(11, 1) // C = CA
+                }
+                switch xo {
+                case 10, 138: // adcs ra, rb
+                    em.rr(0xBA00_0000, 8, 8, 9)
+                case 8, 136: // sbcs rb, ra
+                    em.rr(0xFA00_0000, 8, 9, 8)
+                case 202: // adcs ra, xzr
+                    em.rr(0xBA00_0000, 8, 8, 31)
+                case 200: // sbcs xzr, ra
+                    em.rr(0xFA00_0000, 8, 31, 8)
+                case 234: // adcs ra, -1
+                    em.rr(0xBA00_0000, 8, 8, 9)
+                default: // subfme: sbcs -1, ra
+                    em.rr(0xFA00_0000, 8, 9, 8)
+                }
+                em.cset(10, 2) // cs = carry out
+                em.storeG(8, rt)
+                em.storeCA()
+                record(8)
+                return .ok
+            case 27, 539, 794: // sld / srd / srad
+                em.loadG(8, rt)
+                em.loadG(9, rb)
+                em.ubfx(9, 9, 0, 7) // count & 127
+                em.cmpImmX(9, 64)
+                let fallback = em.newLabel()
+                let done = em.newLabel()
+                em.branchCondToId(2, fallback) // b.cs count >= 64
+                em.ubfx(9, 9, 0, 6)
+                let base: UInt32 = xo == 27 ? 0x9AC0_2000 // lslv
+                    : xo == 539 ? 0x9AC0_2400 // lsrv
+                    : 0x9AC0_2800 // asrv
+                em.rr(base, 8, 8, 9)
+                em.branchToId(done)
+                em.place(fallback)
+                if xo == 794 { // sign fill: asr by 63
+                    em.movImm(16, 63)
+                    em.rr(0x9AC0_2800, 8, 8, 16)
+                } else {
+                    em.movImm(8, 0)
+                }
+                em.place(done)
+                em.storeG(8, ra)
+                record(8)
+                return .ok
+            case 826: // sradi (sh bit5 is instruction bit1)
+                let sh = rb | (Int(word & 2) << 4)
+                em.loadG(8, rt)
+                em.movImm(9, UInt64(sh))
+                em.rr(0x9AC0_2800, 8, 8, 9) // asrv
+                em.storeG(8, ra)
+                record(8)
+                return .ok
+            case 58: // cntlzd
+                em.loadG(8, rt)
+                em.e(0xDAC0_1000 | 8 << 5 | 8) // clz x8, x8
+                em.storeG(8, ra)
+                record(8)
+                return .ok
+            case 598, 854, 86, 54, 278, 246, 982, 470:
+                // sync/eieio/dcbf/dcbst/dcbt/dcbtst/icbi/dcbi:
+                // host-coherent nops
+                em.e(0xD503_201F) // nop
+                return .ok
+            case 1014: // dcbz: zero 32-byte block at EA & ~31
+                eaIndexed(em, ra: ra, rb: rb)
+                em.movImm(16, UInt64(bitPattern: Int64(-32)))
+                em.rr(0x8A00_0000, 14, 14, 16) // and
+                em.rr(0x8B00_0000, 8, 20, 14) // add x8, x20, x14
+                for off in [0, 8, 16, 24] {
+                    em.e(0xF900_0000 | UInt32(off / 8) << 10
+                        | 8 << 5 | 31) // str xzr, [x8, #off]
+                }
+                return .ok
+            case 144: // mtcrf: CR fields selected by FXM mask
+                let fxm = Int((word >> 12) & 0xFF)
+                var mask: UInt32 = 0
+                for i in 0..<8 where fxm & (1 << (7 - i)) != 0 {
+                    mask |= UInt32(0xF) << UInt32(28 - i * 4)
+                }
+                em.loadG(8, rt)
+                em.movImm(9, UInt64(mask))
+                em.rr(0x8A00_0000, 8, 8, 9) // and
+                em.loadCtxW(10, Arm64Backend.crOffset)
+                em.movImm(9, UInt64(~mask))
+                em.rr(0x8A00_0000, 10, 10, 9)
+                em.rr(0xAA00_0000, 10, 10, 8) // orr
+                em.storeCtxW(10, Arm64Backend.crOffset)
+                return .ok
+            case 535, 567, 599, 631, 663, 695, 727, 759, 983:
+                // lfsx/lfsux/lfdx/lfdux/stfsx/stfsux/stfdx/
+                // stfdux/stfiwx
+                let update = [567, 631, 695, 759].contains(xo)
+                if update && ra == 0 {
+                    return unsupported(em, Self.op31Name(xo))
+                }
+                eaIndexed(em, ra: ra, rb: rb)
+                let kind = xo == 535 || xo == 567 ? "lfs"
+                    : xo == 599 || xo == 631 ? "lfd"
+                    : xo == 663 || xo == 695 ? "stfs"
+                    : xo == 983 ? "stfiwx" : "stfd"
+                fpMem(em, kind: kind, frt: rt)
+                if update { em.storeG(14, ra) }
+                return .ok
+            case 103, 231, 359, 487, 6, 38, 71, 199,
+                 519, 551, 647, 679:
+                // Standard VMX lvx/stvx/lvxl/stvxl/lvsl/lvsr/
+                // lvewx/stvewx/lvlx/lvrx/stvlx/stvrx: same
+                // semantics as the 128 forms, 5-bit dest.
+                let name128 = [103: "lvx128", 231: "stvx128",
+                               359: "lvxl128", 487: "stvxl128",
+                               6: "lvsl128", 38: "lvsr128",
+                               71: "lvewx128", 199: "stvewx128",
+                               519: "lvlx128", 551: "lvrx128",
+                               647: "stvlx128", 679: "stvrx128"][xo]!
+                return vecLoadStore128(em, name: name128,
+                                       vd: rt, ra: ra, rb: rb)
+            case 7, 39, 135, 167:
+                // lvebx/lvehx/stvebx/stvehx: element lane from
+                // EA bits, addr EA & ~(size-1), big-endian.
+                let size = xo == 7 || xo == 135 ? 1 : 2
+                let isLoad = xo == 7 || xo == 39
+                eaIndexed(em, ra: ra, rb: rb) // x14 = EA
+                em.movImm(16, UInt64(bitPattern:
+                                        Int64(-size)))
+                em.rr(0x8A00_0000, 13, 14, 16) // EA & ~(size-1)
+                em.loadV(0, rt)
+                if isLoad {
+                    let base: UInt32 = size == 1
+                        ? 0x3860_6800 : 0x7860_6800
+                    em.e(base | 13 << 16 | 20 << 5 | 8)
+                    if size == 2 {
+                        em.e(0x5AC0_0400 | 8 << 5 | 8)
+                        // rev16 w8
+                    }
+                }
+                if size == 1 {
+                    em.ubfx(9, 14, 0, 4) // lane 0-15
+                } else {
+                    em.ubfx(9, 14, 1, 3) // lane 0-7
+                }
+                let lanes = 16 / size
+                let done = em.newLabel()
+                var cases: [Int] = []
+                for lane in 0..<lanes {
+                    let label = em.newLabel()
+                    cases.append(label)
+                    em.cmpImmX(9, lane)
+                    em.branchCondToId(0, label) // b.eq
+                }
+                em.branchToId(done)
+                for lane in 0..<lanes {
+                    em.place(cases[lane])
+                    let imm5 = size == 1 ? lane * 2 + 1
+                        : lane * 4 + 2
+                    if isLoad {
+                        em.e(0x4E00_1C00 | UInt32(imm5) << 16
+                            | 8 << 5 | 0) // ins v0.lane, w8
+                    } else {
+                        em.e(0x0E00_3C00 | UInt32(imm5) << 16
+                            | 0 << 5 | 8) // umov w8, v0.lane
+                    }
+                    em.branchToId(done)
+                }
+                em.place(done)
+                if isLoad {
+                    em.storeV(0, rt)
+                } else {
+                    if size == 2 {
+                        em.e(0x5AC0_0400 | 8 << 5 | 8)
+                    }
+                    let base: UInt32 = size == 1
+                        ? 0x3820_6800 : 0x7820_6800
+                    em.e(base | 13 << 16 | 20 << 5 | 8)
+                }
+                return .ok
             default:
                 return unsupported(em, Self.op31Name(xo))
+            }
+        }
+
+        // MARK: scalar FPU
+
+        /// FP memory access at guest EA in x14 ([x20 + x14]),
+        /// big-endian. kind: lfs/lfd/stfs/stfd/stfiwx.
+        func fpMem(_ em: Emitter, kind: String, frt: Int) {
+            switch kind {
+            case "lfs":
+                em.e(0xB860_6800 | 14 << 16 | 20 << 5 | 15)
+                em.e(0x5AC0_0800 | 15 << 5 | 15) // rev w15
+                em.e(0x1E27_0000 | 15 << 5 | 0) // fmov s0, w15
+                em.e(0x1E22_C000 | 0 << 5 | 0) // fcvt d0, s0
+                em.storeF(0, frt)
+            case "lfd":
+                em.e(0xF860_6800 | 14 << 16 | 20 << 5 | 15)
+                em.e(0xDAC0_0C00 | 15 << 5 | 15) // rev x15
+                em.e(0x9E67_0000 | 15 << 5 | 0) // fmov d0, x15
+                em.storeF(0, frt)
+            case "stfs":
+                em.loadF(0, frt)
+                em.e(0x1E62_4000 | 0 << 5 | 0) // fcvt s0, d0
+                em.e(0x1E26_0000 | 0 << 5 | 15) // fmov w15, s0
+                em.e(0x5AC0_0800 | 15 << 5 | 15) // rev w15
+                em.e(0xB820_6800 | 14 << 16 | 20 << 5 | 15)
+            case "stfiwx":
+                em.loadF(0, frt)
+                em.e(0x9E66_0000 | 0 << 5 | 15) // fmov x15, d0
+                em.ubfx(15, 15, 0, 32) // low 32 bits
+                em.e(0x5AC0_0800 | 15 << 5 | 15) // rev w15
+                em.e(0xB820_6800 | 14 << 16 | 20 << 5 | 15)
+            default: // stfd
+                em.loadF(0, frt)
+                em.e(0x9E66_0000 | 0 << 5 | 15) // fmov x15, d0
+                em.e(0xDAC0_0C00 | 15 << 5 | 15) // rev x15
+                em.e(0xF820_6800 | 14 << 16 | 20 << 5 | 15)
+            }
+        }
+
+        func decodeFpLoadStore(_ em: Emitter, op: Int, rt: Int,
+                               ra: Int, si: Int32) -> Outcome {
+            let names = [48: "lfs", 49: "lfsu", 50: "lfd",
+                         51: "lfdu", 52: "stfs", 53: "stfsu",
+                         54: "stfd", 55: "stfdu"]
+            guard let name = names[op] else {
+                return unsupported(em, "fpu")
+            }
+            let update = op == 49 || op == 51 || op == 53
+                || op == 55
+            if update && ra == 0 {
+                return unsupported(em, name)
+            }
+            eaDisp(em, ra: ra, disp: si)
+            let kind = op == 48 || op == 49 ? "lfs"
+                : op == 50 || op == 51 ? "lfd"
+                : op == 52 || op == 53 ? "stfs" : "stfd"
+            fpMem(em, kind: kind, frt: rt)
+            if update { em.storeG(14, ra) }
+            return .ok
+        }
+
+        /// Scalar FPU A-form (op59 single / op63 double) and
+        /// op63 X-form, mirroring lift.py _decode_fp: single
+        /// operands/results round through S registers, Rc copies
+        /// FPSCR top nibble to CR1 only (FPSCR arithmetic bits
+        /// not modelled), fre/frsqrte are exact 1/b, 1/sqrt(b).
+        func decodeFp(_ em: Emitter, word: UInt32, op: Int,
+                      rt: Int, ra: Int, rb: Int) -> Outcome {
+            let rc = word & 1 != 0
+            let frc = Int((word >> 6) & 31)
+            let xoA = Int((word >> 1) & 31)
+            let xoX = Int((word >> 1) & 0x3FF)
+            func record() {
+                if rc { em.setCR1FromFPSCR() }
+            }
+            // X-form first for op63: fneg xo40 has xoA 20, which
+            // collides with fsub A-form.
+            if op == 63 {
+                switch xoX {
+                case 0, 32: // fcmpu / fcmpo (no Rc, no SO)
+                    let bf = Int((word >> 23) & 7)
+                    em.loadF(1, ra)
+                    em.loadF(2, rb)
+                    em.e(0x1E60_2000 | 2 << 16 | 1 << 5)
+                    em.cset(8, 4) // mi = LT (lt is true on NaN)
+                    em.cset(9, 12) // gt
+                    em.cset(10, 0) // eq
+                    em.cset(11, 6) // vs = unordered
+                    em.setCRNoSO(field: bf)
+                    return .ok
+                case 12: // frsp
+                    em.loadF(1, rb)
+                    em.e(0x1E62_4000 | 1 << 5 | 1) // fcvt s1, d1
+                    em.e(0x1E22_C000 | 1 << 5 | 0) // fcvt d0, s1
+                    em.storeF(0, rt)
+                    record()
+                    return .ok
+                case 14, 15, 814, 815:
+                    // fctiw/fctiwz/fctid/fctidz: result is the
+                    // integer bit pattern in the F register.
+                    em.loadF(1, rb)
+                    if xoX == 14 || xoX == 814 {
+                        em.e(0x1E64_4000 | 1 << 5 | 1) // frintn
+                    }
+                    if xoX == 14 || xoX == 15 {
+                        em.e(0x1E78_0000 | 1 << 5 | 8)
+                        em.e(0x9340_7C00 | 8 << 5 | 8) // sxtw
+                    } else {
+                        em.e(0x9E78_0000 | 1 << 5 | 8)
+                    }
+                    em.e(0x9E67_0000 | 8 << 5 | 0) // fmov d0, x8
+                    em.storeF(0, rt)
+                    record()
+                    return .ok
+                case 846: // fcfid
+                    em.loadF(1, rb)
+                    em.e(0x9E66_0000 | 1 << 5 | 8) // fmov x8, d1
+                    em.e(0x9E62_0000 | 8 << 5 | 0) // scvtf d0, x8
+                    em.storeF(0, rt)
+                    record()
+                    return .ok
+                case 72, 40, 264, 136:
+                    // fmr / fneg / fabs / fnabs
+                    em.loadF(1, rb)
+                    let base: UInt32 = xoX == 72 ? 0x1E60_4000
+                        : xoX == 40 ? 0x1E61_4000 : 0x1E60_C000
+                    em.e(base | 1 << 5 | 0)
+                    if xoX == 136 { // fnabs = -fabs
+                        em.e(0x1E61_4000 | 0 << 5 | 0)
+                    }
+                    em.storeF(0, rt)
+                    record()
+                    return .ok
+                case 583: // mffs
+                    em.loadCtxW(8, Arm64Backend.fpscrOffset)
+                    em.e(0x9E67_0000 | 8 << 5 | 0)
+                    em.storeF(0, rt)
+                    record()
+                    return .ok
+                case 38, 70: // mtfsb1 / mtfsb0
+                    let bit = UInt32(1) << UInt32(31 - rt)
+                    em.loadCtxW(8, Arm64Backend.fpscrOffset)
+                    em.movImm(9, UInt64(bit))
+                    if xoX == 38 {
+                        em.rr(0xAA00_0000, 8, 8, 9) // orr
+                    } else {
+                        em.rr(0x8A20_0000, 8, 8, 9) // bic
+                    }
+                    em.storeCtxW(8, Arm64Backend.fpscrOffset)
+                    record()
+                    return .ok
+                case 134: // mtfsfi
+                    let bf = Int((word >> 23) & 7)
+                    let imm = Int((word >> 12) & 15)
+                    let shift = 28 - bf * 4
+                    em.loadCtxW(8, Arm64Backend.fpscrOffset)
+                    em.movImm(9, UInt64(~(UInt32(0xF)
+                                          << UInt32(shift))))
+                    em.rr(0x8A00_0000, 8, 8, 9)
+                    em.movImm(9, UInt64(UInt32(imm)
+                                        << UInt32(shift)))
+                    em.rr(0xAA00_0000, 8, 8, 9)
+                    em.storeCtxW(8, Arm64Backend.fpscrOffset)
+                    record()
+                    return .ok
+                case 711:
+                    return unsupported(em, "mtfsf")
+                case 64:
+                    return unsupported(em, "mcrfs")
+                default:
+                    break // fall through to A-form
+                }
+            }
+            let aForm = [18: "fdiv", 20: "fsub", 21: "fadd",
+                         22: "fsqrt", 23: "fsel", 24: "fre",
+                         25: "fmul", 26: "frsqrte", 28: "fmsub",
+                         29: "fmadd", 30: "fnmsub", 31: "fnmadd"]
+            guard let base = aForm[xoA] else {
+                return unsupported(em, "fpu")
+            }
+            let single = op == 59
+            // v1 = fra, v2 = frb, v3 = frc (converted to S for
+            // single, except fsel's fra which compares as
+            // double exactly as lift.py does).
+            func loadOperand(_ dest: Int, _ guest: Int,
+                             convert: Bool) {
+                em.loadF(dest, guest)
+                if single && convert {
+                    em.e(0x1E62_4000 | UInt32(dest) << 5
+                        | UInt32(dest)) // fcvt s, d
+                }
+            }
+            switch base {
+            case "fadd", "fsub", "fdiv":
+                loadOperand(1, ra, convert: true)
+                loadOperand(2, rb, convert: true)
+                let b: UInt32 = single
+                    ? (base == "fadd" ? 0x1E20_2800
+                       : base == "fsub" ? 0x1E20_3800
+                       : 0x1E20_1800)
+                    : (base == "fadd" ? 0x1E60_2800
+                       : base == "fsub" ? 0x1E60_3800
+                       : 0x1E60_1800)
+                em.rr(b, 0, 1, 2)
+            case "fmul":
+                loadOperand(1, ra, convert: true)
+                loadOperand(3, frc, convert: true)
+                em.rr(single ? 0x1E20_0800 : 0x1E60_0800, 0, 1, 3)
+            case "fmadd", "fmsub", "fnmadd", "fnmsub":
+                // PPC fmadd a*c+b, fmsub a*c-b, fnmadd
+                // -(a*c+b), fnmsub b-a*c. ARM fused forms:
+                // fmadd/fnmadd match by name; PPC fmsub is ARM
+                // fnmsub and PPC fnmsub is ARM fmsub (clang
+                // verified). rn=a, rm=c, ra=b.
+                loadOperand(1, ra, convert: true)
+                loadOperand(2, rb, convert: true)
+                loadOperand(3, frc, convert: true)
+                let b: UInt32
+                if single {
+                    b = base == "fmadd" ? 0x1F00_0000
+                        : base == "fmsub" ? 0x1F20_8000
+                        : base == "fnmadd" ? 0x1F20_0000
+                        : 0x1F00_8000
+                } else {
+                    b = base == "fmadd" ? 0x1F40_0000
+                        : base == "fmsub" ? 0x1F60_8000
+                        : base == "fnmadd" ? 0x1F60_0000
+                        : 0x1F40_8000
+                }
+                em.e(b | 3 << 16 | 2 << 10 | 1 << 5 | 0)
+            case "fsel": // fra >= 0 ? frc : frb, NaN -> frb
+                loadOperand(1, ra, convert: false)
+                loadOperand(2, rb, convert: true)
+                loadOperand(3, frc, convert: true)
+                em.e(0x1E60_2008 | 1 << 5) // fcmp d1, #0.0
+                em.e((single ? 0x1E20_0C00 : 0x1E60_0C00)
+                    | 10 << 12 | 2 << 16 | 3 << 5 | 0)
+                // fcsel 0, frc, frb, ge
+            case "fsqrt":
+                loadOperand(2, rb, convert: true)
+                em.e((single ? 0x1E21_C000 : 0x1E61_C000)
+                    | 2 << 5 | 0)
+            case "fre": // exact 1/b
+                loadOperand(2, rb, convert: true)
+                em.e((single ? 0x1E2E_1000 : 0x1E6E_1000) | 4)
+                em.rr(single ? 0x1E20_1800 : 0x1E60_1800, 0, 4, 2)
+            default: // frsqrte: exact 1/sqrt(b)
+                loadOperand(2, rb, convert: true)
+                em.e((single ? 0x1E21_C000 : 0x1E61_C000)
+                    | 2 << 5 | 2) // fsqrt b, b
+                em.e((single ? 0x1E2E_1000 : 0x1E6E_1000) | 4)
+                em.rr(single ? 0x1E20_1800 : 0x1E60_1800, 0, 4, 2)
+            }
+            if single {
+                em.e(0x1E22_C000 | 0 << 5 | 0) // fcvt d0, s0
+            }
+            em.storeF(0, rt)
+            record()
+            return .ok
+        }
+
+        // MARK: rld (op30)
+
+        func decodeRld(_ em: Emitter, word: UInt32, rt: Int,
+                       ra: Int, rb: Int) -> Outcome {
+            let rc = word & 1 != 0
+            let xoMd = Int((word >> 3) & 7)
+            let xoMds = Int((word >> 2) & 0xF)
+            var mask: UInt64 = 0
+            var merge = false
+            var shiftImm: Int? = nil
+            if xoMd <= 3 && xoMds != 8 && xoMds != 9 {
+                let sh = rb | (Int((word >> 1) & 1) << 5)
+                let mb = Int((word >> 6) & 31)
+                    | (Int((word >> 2) & 1) << 5)
+                shiftImm = sh
+                switch xoMd {
+                case 0: // rldicl
+                    mask = mb == 0 ? ~0
+                        : (UInt64(1) << UInt64(64 - mb)) - 1
+                case 1: // rldicr
+                    mask = mb >= 63 ? ~0
+                        : ((UInt64(1) << UInt64(mb + 1)) - 1)
+                            << UInt64(63 - mb)
+                default: // rldic / rldimi
+                    let me = 63 - sh
+                    mask = me < mb ? 0
+                        : me - mb + 1 >= 64 ? ~0
+                        : ((UInt64(1) << UInt64(me - mb + 1)) - 1)
+                            << UInt64(63 - me)
+                    merge = xoMd == 3
+                }
+            } else if xoMds == 8 || xoMds == 9 {
+                let mb = Int((word >> 6) & 31)
+                    | (Int((word >> 1) & 1) << 5)
+                mask = xoMds == 8
+                    ? (mb == 0 ? ~0
+                       : (UInt64(1) << UInt64(64 - mb)) - 1)
+                    : (mb >= 63 ? ~0
+                       : ((UInt64(1) << UInt64(mb + 1)) - 1)
+                           << UInt64(63 - mb))
+            } else {
+                return unsupported(em, "rld")
+            }
+            em.loadG(8, rt)
+            if let sh = shiftImm {
+                if sh != 0 {
+                    em.movImm(9, UInt64(64 - sh))
+                    em.rr(0x9AC0_2C00, 8, 8, 9) // rorv = rol sh
+                }
+            } else { // rldcl/rldcr: rotate by r[rb] & 63
+                em.loadG(9, rb)
+                em.ubfx(9, 9, 0, 6)
+                em.rr(0xCB00_0000, 9, 31, 9) // sub x9, xzr, x9
+                em.rr(0x9AC0_2C00, 8, 8, 9) // rorv
+            }
+            em.movImm(9, mask)
+            em.rr(0x8A00_0000, 8, 8, 9) // and mask
+            if merge { // rldimi
+                em.loadG(10, ra)
+                em.movImm(9, ~mask)
+                em.rr(0x8A00_0000, 10, 10, 9)
+                em.rr(0xAA00_0000, 8, 8, 10) // orr
+            }
+            em.storeG(8, ra)
+            if rc { em.setCR0_64(8) } // 64-bit signed, not low32
+            return .ok
+        }
+
+        // MARK: VMX helpers
+        // NEON scratch: v0 result, v1/v2/v3 operands, v4/v5
+        // temporaries. Binary bases are field-zeroed
+        // (base | rm<<16 | rn<<5 | rd), unary bases take
+        // rn<<5 | rd; all clang-verified encodings.
+
+        /// VMX FP flushes denormals: set FPCR FZ (bit24),
+        /// saving the old FPCR in x16 (restore with fzEnd).
+        /// Nothing between begin/end may clobber x16.
+        func fzBegin(_ em: Emitter) {
+            em.e(0xD53B_4400 | 16) // mrs x16, fpcr
+            em.movImm(17, 0x100_0000)
+            em.rr(0xAA00_0000, 17, 16, 17) // orr
+            em.e(0xD51B_4400 | 17) // msr fpcr, x17
+        }
+        func fzEnd(_ em: Emitter) {
+            em.e(0xD51B_4400 | 16) // msr fpcr, x16
+        }
+
+        func vecBin(_ em: Emitter, base: UInt32, vd: Int,
+                    va: Int, vb: Int, fz: Bool) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            if fz { fzBegin(em) }
+            em.rr(base, 0, 1, 2)
+            if fz { fzEnd(em) }
+            em.storeV(0, vd)
+        }
+
+        func vecUnary(_ em: Emitter, base: UInt32, vd: Int,
+                      vb: Int, fz: Bool) {
+            em.loadV(1, vb)
+            if fz { fzBegin(em) }
+            em.e(base | 1 << 5 | 0)
+            if fz { fzEnd(em) }
+            em.storeV(0, vd)
+        }
+
+        /// CR6 all-ones (8) / all-zero (2) from mask in v0,
+        /// no SO (dotted VMX compares).
+        func cr6FromMask(_ em: Emitter) {
+            em.e(0x4E00_3C00 | 8 << 16 | 0 << 5 | 8)
+            // umov x8, v0.d[0]
+            em.e(0x4E00_3C00 | 24 << 16 | 0 << 5 | 9)
+            // umov x9, v0.d[1]
+            em.rr(0xAA00_0000, 10, 8, 9) // orr: none if 0
+            em.rr(0x8A00_0000, 11, 8, 9) // and: all if ~0
+            em.cmpImmX(10, 0)
+            em.cset(10, 0) // eq = none
+            em.movImm(12, UInt64.max)
+            em.rr(0xEB00_0000, 31, 11, 12) // cmp
+            em.cset(8, 0) // eq = all
+            em.movImm(9, 0)
+            em.movImm(11, 0)
+            em.setCRNoSO(field: 6)
+        }
+
+        func vecCmp(_ em: Emitter, base: UInt32, vd: Int,
+                    va: Int, vb: Int, dotted: Bool) {
+            vecBin(em, base: base, vd: vd, va: va, vb: vb,
+                   fz: false) // compares are raw, no FZ
+            if dotted { cr6FromMask(em) }
+        }
+
+        /// dup v<dest>.<size>, w<wreg> (size = lane bits).
+        func dupW(_ em: Emitter, dest: Int, wreg: Int,
+                  bits: Int) {
+            let imm5 = bits == 8 ? 1 : bits == 16 ? 2 : 4
+            em.e(0x4E00_0C00 | UInt32(imm5) << 16
+                | UInt32(wreg) << 5 | UInt32(dest))
+        }
+
+        /// Sized NEON base from the 8-bit-lane base
+        /// (16-bit +0x400000, 32-bit +0xA00000 size field).
+        func sizedBase(_ baseB: UInt32, bits: Int) -> UInt32 {
+            bits == 16 ? baseB | 0x0040_0000
+                : bits == 32 ? baseB | 0x00A0_0000 : baseB
+        }
+
+        /// Saturating/max/min/avg vector op. Saturating
+        /// add/sub sets VSCR SAT (bit31) when FPSR QC (bit27)
+        /// reports saturation.
+        func vecSat(_ em: Emitter, base: UInt32, vd: Int,
+                    va: Int, vb: Int, saturating: Bool) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            if saturating {
+                em.e(0xD53B_4420 | 8) // mrs x8, fpsr
+                em.movImm(9, UInt64(~(UInt32(1) << 27)))
+                em.rr(0x8A00_0000, 8, 8, 9) // clear QC
+                em.e(0xD51B_4420 | 8) // msr fpsr, x8
+            }
+            em.rr(base, 0, 1, 2)
+            em.storeV(0, vd)
+            if saturating {
+                em.e(0xD53B_4420 | 8) // mrs x8, fpsr
+                em.ubfx(8, 8, 27, 1) // QC
+                em.cmpImmX(8, 0)
+                let skip = em.newLabel()
+                em.branchCondToId(0, skip) // b.eq no saturation
+                em.loadCtxW(9, Arm64Backend.vscrOffset)
+                em.movImm(10, UInt64(UInt32(1) << 31))
+                em.rr(0xAA00_0000, 9, 9, 10) // orr SAT
+                em.storeCtxW(9, Arm64Backend.vscrOffset)
+                em.place(skip)
+            }
+        }
+
+        /// Pack va into the low half, vb into the high half
+        /// (narrowing; low/high are xtn-family unary bases).
+        func vecPack(_ em: Emitter, low: UInt32, high: UInt32,
+                     vd: Int, va: Int, vb: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.e(low | 1 << 5 | 0)
+            em.e(high | 2 << 5 | 0)
+            em.storeV(0, vd)
+        }
+
+        /// Pack by PPC name (vpkuhum/vpkshss/... + 128 forms):
+        /// half->byte when the name has sh/uh, else word->half;
+        /// modulo for *um, else saturate signed/unsigned.
+        func vecPackNamed(_ em: Emitter, name: String, vd: Int,
+                          va: Int, vb: Int) {
+            let half = name.contains("sh") || name.contains("uh")
+            let signedSrc = Array(name)[3] == "s"
+            let unsignedDst = Array(name)[5] == "u"
+            let modulo = name.hasSuffix("um")
+                || name.hasSuffix("um128")
+            var low: UInt32 = 0
+            var high: UInt32 = 0
+            if modulo { // xtn
+                low = half ? 0x0E21_2800 : 0x0E61_2800
+                high = half ? 0x4E21_2800 : 0x4E61_2800
+            } else if unsignedDst && signedSrc { // sqxtun
+                low = half ? 0x2E21_2800 : 0x2E61_2800
+                high = half ? 0x6E21_2800 : 0x6E61_2800
+            } else if unsignedDst { // uqxtn
+                low = half ? 0x2E21_4800 : 0x2E61_4800
+                high = half ? 0x6E21_4800 : 0x6E61_4800
+            } else { // sqxtn
+                low = half ? 0x0E21_4800 : 0x0E61_4800
+                high = half ? 0x4E21_4800 : 0x4E61_4800
+            }
+            vecPack(em, low: low, high: high, vd: vd, va: va,
+                    vb: vb)
+        }
+
+        /// Fixed-point convert .4s with scale (fbits); scale 0
+        /// uses the plain convert encoding. FZ wrapped.
+        func vecConvert(_ em: Emitter, plain: UInt32,
+                        fixed: UInt32, vd: Int, vb: Int,
+                        scale: Int) {
+            em.loadV(1, vb)
+            fzBegin(em)
+            if scale == 0 {
+                em.e(plain | 1 << 5 | 0)
+            } else {
+                em.e(fixed | UInt32(64 - scale) << 16
+                    | 1 << 5 | 0)
+            }
+            fzEnd(em)
+            em.storeV(0, vd)
+        }
+
+        /// Element shift by masked per-lane counts; right
+        /// shifts use negated counts (ushl/sshl).
+        func vecElemShift(_ em: Emitter, bits: Int,
+                          arithmetic: Bool, left: Bool,
+                          vd: Int, va: Int, vb: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.movImm(8, UInt64(bits - 1))
+            dupW(em, dest: 3, wreg: 8, bits: bits)
+            em.rr(0x4E00_1C00, 2, 2, 3) // and mask counts
+            if !left {
+                em.rr(0x6E00_1C00, 3, 3, 3) // eor zero
+                em.rr(sizedBase(0x6E00_8400, bits: bits), 2, 3, 2)
+                // sub counts = -counts
+            }
+            let base = sizedBase(arithmetic ? 0x4E00_4400
+                                    : 0x6E00_4400, bits: bits)
+            em.rr(base, 0, 1, 2) // sshl / ushl
+            em.storeV(0, vd)
+        }
+
+        /// Per-lane rotate left by masked counts:
+        /// (x << sh) | (x >> (bits - sh)) via ushl both ways.
+        func vecRotate(_ em: Emitter, bits: Int, vd: Int,
+                       va: Int, vb: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.movImm(8, UInt64(bits - 1))
+            dupW(em, dest: 3, wreg: 8, bits: bits)
+            em.rr(0x4E00_1C00, 2, 2, 3) // and mask counts
+            em.movImm(8, UInt64(bits))
+            dupW(em, dest: 3, wreg: 8, bits: bits)
+            em.rr(sizedBase(0x6E00_8400, bits: bits), 4, 2, 3)
+            // v4 = sh - bits (right shift count, negated)
+            let ushl = sizedBase(0x6E00_4400, bits: bits)
+            em.rr(ushl, 0, 1, 2)
+            em.rr(ushl, 3, 1, 4)
+            em.rr(0x4EA0_1C00, 0, 0, 3) // orr
+            em.storeV(0, vd)
+        }
+
+        /// Index pattern vector 0,1,...,15 into v<dest>.
+        func vecPattern(_ em: Emitter, dest: Int) {
+            em.movImm(8, 0x0706_0504_0302_0100)
+            em.e(0x4E00_1C00 | 8 << 16 | 8 << 5
+                | UInt32(dest)) // ins v.d[0], x8
+            em.movImm(8, 0x0F0E_0D0C_0B0A_0908)
+            em.e(0x4E00_1C00 | 24 << 16 | 8 << 5
+                | UInt32(dest)) // ins v.d[1], x8
+        }
+
+        /// vperm/vperm128: tbl over va/vb with vc indices & 31.
+        /// vc is a guest vr index (0-31 for AltiVec, 0-7 for
+        /// vperm128's split field).
+        func vecPerm(_ em: Emitter, vd: Int, va: Int, vb: Int,
+                     vc: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.loadV(3, vc)
+            em.e(0x4F00_E400 | 31 << 5 | 4) // movi v4.16b, #31
+            em.rr(0x4E00_1C00, 3, 3, 4) // and indices
+            em.rr(0x4E00_2000, 0, 1, 3) // tbl v0, {v1,v2}, v3
+            em.storeV(0, vd)
+        }
+
+        /// vsldoi/vsldoi128: ext va/vb by shb bytes.
+        func vecSldoi(_ em: Emitter, vd: Int, va: Int, vb: Int,
+                      shb: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.e(0x6E00_0000 | 2 << 16 | UInt32(shb) << 11
+                | 1 << 5 | 0) // ext v0, v1, v2, #shb
+            em.storeV(0, vd)
+        }
+
+        // MARK: VMX (op4 AltiVec + VMX128 loads, op5/op6)
+
+        func decodeVmx(_ em: Emitter, word: UInt32, op: Int,
+                       rt: Int, ra: Int, rb: Int) -> Outcome {
+            // VMX128 split 7-bit register fields.
+            let vd128 = rt | (Int((word >> 2) & 3) << 5)
+            let va128 = ra | (Int((word >> 10) & 1) << 6)
+                | (Int((word >> 5) & 1) << 5)
+            let vb128 = rb | (Int(word & 3) << 5)
+
+            if op == 4 && word & 3 == 3 {
+                // VMX128 load/store. Unknown xo falls through
+                // to AltiVec (VA forms vperm/vnmsubfp/... have
+                // low bits 11), as Translator does.
+                let xo = Int((word >> 4) & 0x7F)
+                let names = [0x00: "lvsl128", 0x04: "lvsr128",
+                             0x08: "lvewx128", 0x0C: "lvx128",
+                             0x2C: "lvxl128", 0x40: "lvlx128",
+                             0x44: "lvrx128", 0x60: "lvlxl128",
+                             0x64: "lvrxl128", 0x1C: "stvx128",
+                             0x3C: "stvxl128", 0x18: "stvewx128",
+                             0x50: "stvlx128", 0x54: "stvrx128",
+                             0x70: "stvlxl128", 0x74: "stvrxl128"]
+                if let name = names[xo] {
+                    return vecLoadStore128(em, name: name,
+                                           vd: vd128, ra: ra,
+                                           rb: rb)
+                }
+            }
+            if op == 5 || op == 6 {
+                return decodeVmx128(em, word: word, op: op,
+                                    ra: ra, vd: vd128, va: va128,
+                                    vb: vb128)
+            }
+            if op == 4 && (word >> 4) & 1 != 0 {
+                // vsldoi128 (marker bit4; AltiVec forms below
+                // all have bit4 = 0)
+                vecSldoi(em, vd: vd128, va: va128, vb: vb128,
+                         shb: Int((word >> 6) & 15))
+                return .ok
+            }
+            // Standard AltiVec op4.
+            let xo = Int(word & 0x7FF)
+            let vd = rt
+            let va = ra
+            let vb = rb
+            let vc = Int((word >> 6) & 31)
+            let vaForm = Int(word & 0x3F)
+
+            switch xo {
+            case 10, 74: // vaddfp / vsubfp
+                vecBin(em, base: xo == 10 ? 0x4E00_D400
+                           : 0x4EA0_D400,
+                       vd: vd, va: va, vb: vb, fz: true)
+                return .ok
+            case 1034, 1098: // vmaxfp / vminfp
+                vecBin(em, base: xo == 1034 ? 0x4E00_F400
+                           : 0x4EA0_F400,
+                       vd: vd, va: va, vb: vb, fz: true)
+                return .ok
+            case 1028, 1156, 1220, 1092, 1284:
+                // vand / vor / vxor / vandc / vnor
+                if xo == 1284 { // vnor = ~(va | vb)
+                    em.loadV(1, va)
+                    em.loadV(2, vb)
+                    em.rr(0x4EA0_1C00, 0, 1, 2) // orr
+                    em.e(0x6E20_5800 | 0 << 5 | 0) // mvn
+                    em.storeV(0, vd)
+                } else {
+                    let base: UInt32 = xo == 1028 ? 0x4E00_1C00
+                        : xo == 1156 ? 0x4EA0_1C00
+                        : xo == 1220 ? 0x6E00_1C00 : 0x4E40_1C00
+                    vecBin(em, base: base, vd: vd, va: va,
+                           vb: vb, fz: false)
+                }
+                return .ok
+            case 0, 64, 128, 1024, 1088, 1152:
+                // vaddubm/vadduhm/vadduwm/vsububm/vsubuhm/
+                // vsubuwm (modulo)
+                let bits = xo == 0 || xo == 1024 ? 8
+                    : xo == 64 || xo == 1088 ? 16 : 32
+                let base = sizedBase(xo < 1024 ? 0x4E00_8400
+                                         : 0x6E00_8400,
+                                     bits: bits)
+                vecBin(em, base: base, vd: vd, va: va, vb: vb,
+                       fz: false)
+                return .ok
+            case 12, 76, 268, 332, 140, 396:
+                // vmrghb/vmrghh/vmrglb/vmrglh/vmrghw/vmrglw
+                let base: UInt32
+                switch xo {
+                case 12: base = 0x4E00_3800 // zip1.16b
+                case 268: base = 0x4E00_7800 // zip2.16b
+                case 76: base = 0x4E40_3800 // zip1.8h
+                case 332: base = 0x4E40_7800 // zip2.8h
+                case 140: base = 0x4E80_3800 // zip1.4s
+                default: base = 0x4E80_7800 // zip2.4s
+                }
+                vecBin(em, base: base, vd: vd, va: va, vb: vb,
+                       fz: false)
+                return .ok
+            case 652, 524, 588: // vspltw / vspltb / vsplth
+                em.loadV(1, vb)
+                let imm5: Int
+                if xo == 652 {
+                    imm5 = (va & 3) * 8 + 4
+                } else if xo == 524 {
+                    imm5 = (va & 15) * 2 + 1
+                } else {
+                    imm5 = (va & 7) * 4 + 2
+                }
+                em.e(0x4E00_0400 | UInt32(imm5) << 16
+                    | 1 << 5 | 0) // dup v0, v1.elem[idx]
+                em.storeV(0, vd)
+                return .ok
+            case 780, 844, 908:
+                // vspltisb / vspltish / vspltisw (simm in va)
+                let simm = sign(UInt32(va), 5)
+                em.movImm(8, UInt64(bitPattern: Int64(simm)))
+                dupW(em, dest: 0, wreg: 8,
+                     bits: xo == 780 ? 8 : xo == 844 ? 16 : 32)
+                em.storeV(0, vd)
+                return .ok
+            case 778, 842, 906, 970:
+                // vcfux/vcfsx/vctuxs/vctsxs, scale in va
+                if xo == 778 {
+                    vecConvert(em, plain: 0x6E21_D800,
+                               fixed: 0x6F00_E400, vd: vd,
+                               vb: vb, scale: va) // ucvtf
+                } else if xo == 842 {
+                    vecConvert(em, plain: 0x4E21_D800,
+                               fixed: 0x4F00_E400, vd: vd,
+                               vb: vb, scale: va) // scvtf
+                } else if xo == 906 {
+                    vecConvert(em, plain: 0x6EA1_B800,
+                               fixed: 0x6F00_FC00, vd: vd,
+                               vb: vb, scale: va) // fcvtzu
+                } else {
+                    vecConvert(em, plain: 0x4EA1_B800,
+                               fixed: 0x4F00_FC00, vd: vd,
+                               vb: vb, scale: va) // fcvtzs
+                }
+                return .ok
+            case 522, 586, 650, 714:
+                // vrfin / vrfiz / vrfip / vrfim
+                let base: UInt32 = xo == 522 ? 0x4E21_8800
+                    : xo == 586 ? 0x4EA1_9800
+                    : xo == 650 ? 0x4EA1_8800 : 0x4E21_9800
+                vecUnary(em, base: base, vd: vd, vb: vb,
+                         fz: true)
+                return .ok
+            case 266, 330: // vrefp / vrsqrtefp (exact)
+                em.loadV(1, vb)
+                fzBegin(em)
+                if xo == 330 {
+                    em.e(0x6EA1_F800 | 1 << 5 | 1) // fsqrt.4s
+                }
+                em.e(0x4F03_F600 | 2) // fmov v2.4s, #1.0
+                em.rr(0x6E00_FC00, 0, 2, 1) // fdiv.4s
+                fzEnd(em)
+                em.storeV(0, vd)
+                return .ok
+            case 394:
+                return unsupported(em, "vexptefp")
+            case 458:
+                return unsupported(em, "vlogefp")
+            case 1540: // mfvscr: VSCR into word lane 3
+                em.rr(0x6E00_1C00, 0, 0, 0) // eor zero
+                em.loadCtxW(8, Arm64Backend.vscrOffset)
+                em.e(0x4E00_1C00 | 28 << 16 | 8 << 5 | 0)
+                // ins v0.s[3], w8
+                em.storeV(0, vd)
+                return .ok
+            case 1604: // mtvscr
+                em.loadV(0, vb)
+                em.e(0x0E00_3C00 | 28 << 16 | 0 << 5 | 8)
+                // umov w8, v0.s[3]
+                em.storeCtxW(8, Arm64Backend.vscrOffset)
+                return .ok
+            case 526, 590, 654, 718:
+                // vupkhsb / vupkhsh / vupklsb / vupklsh (sxtl)
+                let base: UInt32 = xo == 526 ? 0x0F08_A400
+                    : xo == 654 ? 0x4F08_A400
+                    : xo == 590 ? 0x0F10_A400 : 0x4F10_A400
+                vecUnary(em, base: base, vd: vd, vb: vb,
+                         fz: false)
+                return .ok
+            case 4, 68, 132: // vrlb / vrlh / vrlw
+                vecRotate(em, bits: xo == 4 ? 8
+                              : xo == 68 ? 16 : 32,
+                          vd: vd, va: va, vb: vb)
+                return .ok
+            case 260, 324, 388, 516, 580, 644, 772, 836, 900:
+                // vslb/vslh/vslw/vsrb/vsrh/vsrw/vsrab/vsrah/
+                // vsraw
+                let bits = xo == 260 || xo == 516 || xo == 772
+                    ? 8
+                    : xo == 324 || xo == 580 || xo == 836
+                        ? 16 : 32
+                vecElemShift(em, bits: bits,
+                             arithmetic: xo >= 772,
+                             left: xo < 516,
+                             vd: vd, va: va, vb: vb)
+                return .ok
+            case 452, 708, 1036, 1100:
+                // vsl / vsr / vslo / vsro (whole vector)
+                vecWholeShift(em, xo: xo, vd: vd, va: va, vb: vb)
+                return .ok
+            default:
+                break
+            }
+            // VC compares (dotted bit10): FP + word, then
+            // byte/half. vcmpbfp stays unsupported, named.
+            let vcXo = xo & ~0x400
+            let dotted = xo & 0x400 != 0
+            if vcXo == 966 {
+                return unsupported(em, "vcmpbfp")
+            }
+            let cmpBases: [Int: UInt32] = [
+                198: 0x4E00_E400, // vcmpeqfp fcmeq.4s
+                454: 0x6E00_E400, // vcmpgefp fcmge.4s
+                710: 0x6EA0_E400, // vcmpgtfp fcmgt.4s
+                134: 0x6EA0_8C00, // vcmpequw cmeq.4s
+                646: 0x6EA0_3400, // vcmpgtuw cmhi.4s
+                902: 0x4EA0_3400, // vcmpgtsw cmgt.4s
+                6: 0x6E00_8C00, // vcmpequb cmeq.16b
+                70: 0x6E40_8C00, // vcmpequh cmeq.8h
+                518: 0x6E00_3400, // vcmpgtub cmhi.16b
+                582: 0x6E40_3400, // vcmpgtuh cmhi.8h
+                774: 0x4E00_3400, // vcmpgtsb cmgt.16b
+                838: 0x4E40_3400, // vcmpgtsh cmgt.8h
+            ]
+            if let base = cmpBases[vcXo] {
+                vecCmp(em, base: base, vd: vd, va: va, vb: vb,
+                       dotted: dotted)
+                return .ok
+            }
+            // VA form.
+            if vaForm == 42 || vaForm == 43 || vaForm == 44
+                || vaForm == 46 || vaForm == 47 {
+                switch vaForm {
+                case 46: // vmaddfp: va*vc + vb (fused)
+                    em.loadV(0, vb)
+                    em.loadV(1, va)
+                    em.loadV(2, vc)
+                    fzBegin(em)
+                    em.rr(0x4E00_CC00, 0, 1, 2) // fmla.4s
+                    fzEnd(em)
+                    em.storeV(0, vd)
+                case 47: // vnmsubfp: vb - va*vc (fused)
+                    em.loadV(0, vb)
+                    em.loadV(1, va)
+                    em.loadV(2, vc)
+                    fzBegin(em)
+                    em.rr(0x4EA0_CC00, 0, 1, 2) // fmls.4s
+                    fzEnd(em)
+                    em.storeV(0, vd)
+                case 42: // vsel: (va & ~vc) | (vb & vc)
+                    em.loadV(1, va)
+                    em.loadV(2, vb)
+                    em.loadV(3, vc)
+                    em.rr(0x4E40_1C00, 0, 1, 3) // bic
+                    em.rr(0x4E00_1C00, 4, 2, 3) // and
+                    em.rr(0x4EA0_1C00, 0, 0, 4) // orr
+                    em.storeV(0, vd)
+                case 43: // vperm
+                    vecPerm(em, vd: vd, va: va, vb: vb, vc: vc)
+                default: // vsldoi
+                    vecSldoi(em, vd: vd, va: va, vb: vb,
+                             shb: vc & 15)
+                }
+                return .ok
+            }
+            // Saturating integer arithmetic + max/min + avg.
+            let satNames: [Int: String] = [
+                512: "vaddubs", 576: "vadduhs", 640: "vadduws",
+                768: "vaddsbs", 832: "vaddshs", 896: "vaddsws",
+                1536: "vsububs", 1600: "vsubuhs",
+                1664: "vsubuws", 1792: "vsubsbs",
+                1856: "vsubshs", 1920: "vsubsws",
+                2: "vmaxub", 66: "vmaxuh", 130: "vmaxuw",
+                514: "vmaxsb", 578: "vmaxsh", 642: "vmaxsw",
+                258: "vminub", 322: "vminuh", 386: "vminuw",
+                770: "vminsb", 834: "vminsh", 898: "vminsw",
+                1026: "vavgub", 1090: "vavguh", 1154: "vavguw",
+                1282: "vavgsb", 1346: "vavgsh", 1410: "vavgsw",
+            ]
+            if let name = satNames[xo] {
+                let bits = name.hasSuffix("b") ? 8
+                    : name.hasSuffix("h") ? 16 : 32
+                let signed = name.contains("sb")
+                    || name.contains("sh") || name.contains("sw")
+                let baseB: UInt32
+                let saturating: Bool
+                if name.hasPrefix("vadd") {
+                    baseB = signed ? 0x4E00_0C00 : 0x6E00_0C00
+                    saturating = true
+                } else if name.hasPrefix("vsub") {
+                    baseB = signed ? 0x4E00_2C00 : 0x6E00_2C00
+                    saturating = true
+                } else if name.hasPrefix("vmax") {
+                    baseB = signed ? 0x4E00_6400 : 0x6E00_6400
+                    saturating = false
+                } else if name.hasPrefix("vmin") {
+                    baseB = signed ? 0x4E00_6C00 : 0x6E00_6C00
+                    saturating = false
+                } else { // vavg: urhadd / srhadd
+                    baseB = signed ? 0x4E00_1400 : 0x6E00_1400
+                    saturating = false
+                }
+                vecSat(em, base: sizedBase(baseB, bits: bits),
+                       vd: vd, va: va, vb: vb,
+                       saturating: saturating)
+                return .ok
+            }
+            let packNames = [14: "vpkuhum", 78: "vpkuwum",
+                             142: "vpkuhus", 206: "vpkuwus",
+                             270: "vpkshus", 334: "vpkswus",
+                             398: "vpkshss", 462: "vpkswss"]
+            if let name = packNames[xo] {
+                vecPackNamed(em, name: name, vd: vd, va: va,
+                             vb: vb)
+                return .ok
+            }
+            return unsupported(em, "vmx-xo\(xo)")
+        }
+
+        /// Whole-vector shifts: vsl/vsr by bits (vb byte15
+        /// & 7), vslo/vsro by octets (vb byte15 & 15),
+        /// Translator semantics.
+        func vecWholeShift(_ em: Emitter, xo: Int, vd: Int,
+                           va: Int, vb: Int) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.e(0x0E00_3C00 | 31 << 16 | 2 << 5 | 8)
+            // umov w8, v2.b[15]
+            if xo == 1036 || xo == 1100 { // vslo / vsro
+                em.movImm(9, 15)
+                em.rr(0x8A00_0000, 8, 8, 9) // and sh
+                dupW(em, dest: 4, wreg: 8, bits: 8)
+                vecPattern(em, dest: 3)
+                if xo == 1036 {
+                    em.rr(0x4E00_8400, 3, 3, 4) // add.16b idx+sh
+                } else {
+                    em.rr(0x6E00_8400, 3, 3, 4) // sub.16b idx-sh
+                }
+                em.rr(0x4E00_0000, 0, 1, 3) // tbl v0, {v1}, v3
+                em.storeV(0, vd)
+                return
+            }
+            em.movImm(9, 7)
+            em.rr(0x8A00_0000, 8, 8, 9) // and sh
+            em.rr(0x6E00_1C00, 5, 5, 5) // eor v5 zero
+            if xo == 452 { // vsl
+                dupW(em, dest: 3, wreg: 8, bits: 8)
+                em.rr(0x6E00_4400, 0, 1, 3) // ushl.16b va << sh
+                em.e(0x6E00_0000 | 5 << 16 | 1 << 11
+                    | 1 << 5 | 4) // ext v4, v1, v5, #1
+                em.addImm(9, 8, -8) // sh - 8
+                dupW(em, dest: 3, wreg: 9, bits: 8)
+                em.rr(0x6E00_4400, 4, 4, 3) // neighbour >> 8-sh
+                em.rr(0x4EA0_1C00, 0, 0, 4) // orr
+            } else { // vsr
+                em.rr(0xCB00_0000, 9, 31, 8) // sub x9, xzr, x8
+                dupW(em, dest: 3, wreg: 9, bits: 8)
+                em.rr(0x6E00_4400, 0, 1, 3) // ushl.16b va >> sh
+                em.e(0x6E00_0000 | 1 << 16 | 15 << 11
+                    | 5 << 5 | 4) // ext v4, v5, v1, #15
+                em.movImm(9, 8)
+                em.rr(0xCB00_0000, 9, 9, 8) // 8 - sh
+                dupW(em, dest: 3, wreg: 9, bits: 8)
+                em.rr(0x6E00_4400, 4, 4, 3) // neighbour << 8-sh
+                em.rr(0x4EA0_1C00, 0, 0, 4) // orr
+            }
+            em.storeV(0, vd)
+        }
+
+        /// VMX128 load/store (op4, vd is the 7-bit dest/source).
+        func vecLoadStore128(_ em: Emitter, name: String,
+                             vd: Int, ra: Int, rb: Int) -> Outcome {
+            eaIndexed(em, ra: ra, rb: rb) // x14 = EA
+            switch name {
+            case "lvx128", "lvxl128":
+                em.movImm(16, UInt64(bitPattern: Int64(-16)))
+                em.rr(0x8A00_0000, 14, 14, 16) // EA &= ~15
+                em.e(0x3CE0_6800 | 14 << 16 | 20 << 5 | 0)
+                // ldr q0, [x20, x14]
+                em.e(0x6E20_0800 | 0 << 5 | 0) // rev32.16b
+                em.storeV(0, vd)
+            case "stvx128", "stvxl128":
+                em.movImm(16, UInt64(bitPattern: Int64(-16)))
+                em.rr(0x8A00_0000, 14, 14, 16)
+                em.loadV(0, vd)
+                em.e(0x6E20_0800 | 0 << 5 | 0) // rev32.16b
+                em.e(0x3CA0_6800 | 14 << 16 | 20 << 5 | 0)
+                // str q0, [x20, x14]
+            case "lvsl128", "lvsr128":
+                em.movImm(9, 15)
+                em.rr(0x8A00_0000, 8, 14, 9) // EA & 15
+                if name == "lvsr128" {
+                    em.movImm(9, 16)
+                    em.rr(0xCB00_0000, 8, 9, 8) // 16 - (EA & 15)
+                }
+                dupW(em, dest: 1, wreg: 8, bits: 8)
+                vecPattern(em, dest: 0)
+                em.rr(0x4E00_8400, 0, 0, 1) // add.16b pattern+sh
+                em.storeV(0, vd)
+            case "lvewx128", "stvewx128":
+                // Word lane (EA>>2)&3 at EA & ~3, big-endian.
+                em.movImm(16, UInt64(bitPattern: Int64(-4)))
+                em.rr(0x8A00_0000, 13, 14, 16) // EA & ~3
+                em.loadV(0, vd)
+                if name == "lvewx128" {
+                    em.e(0xB860_6800 | 13 << 16 | 20 << 5 | 8)
+                    em.e(0x5AC0_0800 | 8 << 5 | 8) // rev w8
+                }
+                em.ubfx(9, 14, 2, 2) // lane
+                let done = em.newLabel()
+                var cases: [Int] = []
+                for lane in 0..<4 {
+                    let label = em.newLabel()
+                    cases.append(label)
+                    em.cmpImmX(9, lane)
+                    em.branchCondToId(0, label) // b.eq
+                }
+                em.branchToId(done)
+                for lane in 0..<4 {
+                    em.place(cases[lane])
+                    let imm5 = lane * 8 + 4
+                    if name == "lvewx128" {
+                        em.e(0x4E00_1C00 | UInt32(imm5) << 16
+                            | 8 << 5 | 0) // ins v0.s[lane], w8
+                    } else {
+                        em.e(0x0E00_3C00 | UInt32(imm5) << 16
+                            | 0 << 5 | 8) // umov w8, v0.s[lane]
+                    }
+                    em.branchToId(done)
+                }
+                em.place(done)
+                if name == "lvewx128" {
+                    em.storeV(0, vd)
+                } else {
+                    em.e(0x5AC0_0800 | 8 << 5 | 8) // rev w8
+                    em.e(0xB820_6800 | 13 << 16 | 20 << 5 | 8)
+                }
+            default:
+                // lvlx/lvrx/stvlx/stvrx (+LRU): partial vector,
+                // Translator semantics, conditional per byte so
+                // no out-of-block access. sh = EA & 15 in x15.
+                let left = name.hasPrefix("lvlx")
+                    || name.hasPrefix("stvlx")
+                let isLoad = name.hasPrefix("lv")
+                em.ubfx(15, 14, 0, 4) // sh
+                em.movImm(16, UInt64(bitPattern: Int64(-16)))
+                em.rr(0x8A00_0000, 13, 14, 16) // block base
+                if isLoad {
+                    em.rr(0x6E00_1C00, 0, 0, 0) // eor zero
+                } else {
+                    em.loadV(0, vd)
+                }
+                for i in 0..<16 {
+                    let skip = em.newLabel()
+                    em.cmpImmX(15, 16 - i)
+                    // left: byte valid when sh < 16-i (skip cs);
+                    // right: valid when sh >= 16-i (skip cc).
+                    em.branchCondToId(left ? 2 : 3, skip)
+                    if left {
+                        em.addImm(9, 14, Int64(i))
+                    } else {
+                        em.rr(0x8B00_0000, 9, 13, 15) // add
+                        em.addImm(9, 9, Int64(i - 16))
+                    }
+                    let imm5 = i * 2 + 1
+                    if isLoad {
+                        em.e(0x3860_6800 | 9 << 16 | 20 << 5 | 8)
+                        // ldrb w8, [x20, x9]
+                        em.e(0x4E00_1C00 | UInt32(imm5) << 16
+                            | 8 << 5 | 0) // ins v0.b[i], w8
+                    } else {
+                        em.e(0x0E00_3C00 | UInt32(imm5) << 16
+                            | 0 << 5 | 8) // umov w8, v0.b[i]
+                        em.e(0x3820_6800 | 9 << 16 | 20 << 5 | 8)
+                        // strb w8, [x20, x9]
+                    }
+                    em.place(skip)
+                }
+                if isLoad { em.storeV(0, vd) }
+            }
+            return .ok
+        }
+
+        /// VMX128 op5/op6 forms, mirroring lift.py
+        /// _decode_vmx128 (vslo128/vsro128/vupkd3d128/
+        /// vexptefp128/vlogefp128/vcmpbfp128 unsupported,
+        /// named; vrlw128 from Translator).
+        func decodeVmx128(_ em: Emitter, word: UInt32, op: Int,
+                          ra: Int, vd: Int, va: Int,
+                          vb: Int) -> Outcome {
+            let code4 = Int((word >> 6) & 0xF)
+            let marker = Int((word >> 4) & 1)
+            if op == 5 && marker == 1 {
+                switch code4 {
+                case 0, 1, 2: // vaddfp128/vsubfp128/vmulfp128
+                    let base: UInt32 = code4 == 0 ? 0x4E00_D400
+                        : code4 == 1 ? 0x4EA0_D400 : 0x6E00_DC00
+                    vecBin(em, base: base, vd: vd, va: va,
+                           vb: vb, fz: true)
+                    return .ok
+                case 3, 4, 5:
+                    // vmaddfp128/vmaddcfp128/vnmsubfp128: dest
+                    // doubles as addend (fmla / fmls).
+                    em.loadV(0, vd)
+                    em.loadV(1, va)
+                    em.loadV(2, vb)
+                    fzBegin(em)
+                    em.rr(code4 == 5 ? 0x4EA0_CC00 : 0x4E00_CC00,
+                          0, 1, 2)
+                    fzEnd(em)
+                    em.storeV(0, vd)
+                    return .ok
+                case 6, 7: // vmsum3fp128 / vmsum4fp128
+                    let n = code4 == 6 ? 3 : 4
+                    em.loadV(1, va)
+                    em.loadV(2, vb)
+                    fzBegin(em)
+                    em.rr(0x6E00_DC00, 0, 1, 2) // fmul.4s
+                    for i in 0..<n {
+                        em.e(0x0E00_3C00
+                            | UInt32(i * 8 + 4) << 16
+                            | 0 << 5 | 8) // umov w8, v0.s[i]
+                        em.e(0x1E27_0000 | 8 << 5
+                            | UInt32(3 + i)) // fmov s, w8
+                    }
+                    em.rr(0x1E20_2800, 3, 3, 4) // fadd s3, s3, s4
+                    if n > 2 {
+                        em.rr(0x1E20_2800, 3, 3, 5)
+                    }
+                    if n > 3 {
+                        em.rr(0x1E20_2800, 3, 3, 6)
+                    }
+                    em.e(0x4E00_0400 | 4 << 16 | 3 << 5 | 0)
+                    // dup v0.4s, v3.s[0] (broadcast sum)
+                    fzEnd(em)
+                    em.storeV(0, vd)
+                    return .ok
+                case 8, 9, 10, 11, 12:
+                    // vand128/vandc128/vnor128/vor128/vxor128
+                    if code4 == 10 { // vnor128
+                        em.loadV(1, va)
+                        em.loadV(2, vb)
+                        em.rr(0x4EA0_1C00, 0, 1, 2) // orr
+                        em.e(0x6E20_5800 | 0 << 5 | 0) // mvn
+                        em.storeV(0, vd)
+                    } else {
+                        let base: UInt32 = code4 == 8
+                            ? 0x4E00_1C00
+                            : code4 == 9 ? 0x4E40_1C00
+                            : code4 == 11 ? 0x4EA0_1C00
+                            : 0x6E00_1C00
+                        vecBin(em, base: base, vd: vd, va: va,
+                               vb: vb, fz: false)
+                    }
+                    return .ok
+                case 13: // vsel128: dest doubles as mask
+                    em.loadV(0, vd)
+                    em.loadV(1, va)
+                    em.loadV(2, vb)
+                    // bit v0, v2, v1: (vb & mask) | (va & ~mask)
+                    em.rr(0x6EA0_1C00, 0, 2, 1)
+                    em.storeV(0, vd)
+                    return .ok
+                case 14:
+                    return unsupported(em, "vslo128")
+                default:
+                    return unsupported(em, "vmx128")
+                }
+            }
+            if op == 5 && marker == 0 {
+                if (word >> 9) & 1 == 0 { // vperm128
+                    vecPerm(em, vd: vd, va: va, vb: vb,
+                            vc: Int((word >> 6) & 7))
+                    return .ok
+                }
+                let pack = [8: "vpkshss128", 9: "vpkshus128",
+                            10: "vpkswss128", 11: "vpkswus128",
+                            12: "vpkuhum128", 13: "vpkuhus128",
+                            14: "vpkuwum128", 15: "vpkuwus128"]
+                guard let name = pack[code4] else {
+                    return unsupported(em, "vmx128")
+                }
+                vecPackNamed(em, name: name, vd: vd, va: va,
+                             vb: vb)
+                return .ok
+            }
+            // op6
+            let code7 = Int((word >> 4) & 0x7F)
+            if ra == 0 {
+                switch code7 {
+                case 0x63, 0x67:
+                    // vrefp128 / vrsqrtefp128 (exact)
+                    em.loadV(1, vb)
+                    fzBegin(em)
+                    if code7 == 0x67 {
+                        em.e(0x6EA1_F800 | 1 << 5 | 1)
+                    }
+                    em.e(0x4F03_F600 | 2) // fmov v2.4s, #1.0
+                    em.rr(0x6E00_FC00, 0, 2, 1) // fdiv.4s
+                    fzEnd(em)
+                    em.storeV(0, vd)
+                    return .ok
+                case 0x33, 0x37, 0x3B, 0x3F:
+                    // vrfim128/vrfin128/vrfip128/vrfiz128
+                    let base: UInt32 = code7 == 0x33
+                        ? 0x4E21_9800
+                        : code7 == 0x37 ? 0x4E21_8800
+                        : code7 == 0x3B ? 0x4EA1_8800
+                        : 0x4EA1_9800
+                    vecUnary(em, base: base, vd: vd, vb: vb,
+                             fz: true)
+                    return .ok
+                case 0x38, 0x3C:
+                    // vupkhsb128 / vupklsb128 (sxtl)
+                    vecUnary(em,
+                             base: code7 == 0x38 ? 0x0F08_A400
+                                 : 0x4F08_A400,
+                             vd: vd, vb: vb, fz: false)
+                    return .ok
+                case 0x6B:
+                    return unsupported(em, "vexptefp128")
+                case 0x6F:
+                    return unsupported(em, "vlogefp128")
+                default:
+                    break
+                }
+            }
+            switch code7 {
+            case 0x23, 0x27, 0x2B, 0x2F:
+                // vcfpsxws128/vcfpuxws128/vcsxwfp128/
+                // vcuxwfp128, scale in ra
+                if code7 == 0x23 {
+                    vecConvert(em, plain: 0x4EA1_B800,
+                               fixed: 0x4F00_FC00, vd: vd,
+                               vb: vb, scale: ra) // fcvtzs
+                } else if code7 == 0x27 {
+                    vecConvert(em, plain: 0x6EA1_B800,
+                               fixed: 0x6F00_FC00, vd: vd,
+                               vb: vb, scale: ra) // fcvtzu
+                } else if code7 == 0x2B {
+                    vecConvert(em, plain: 0x4E21_D800,
+                               fixed: 0x4F00_E400, vd: vd,
+                               vb: vb, scale: ra) // scvtf
+                } else {
+                    vecConvert(em, plain: 0x6E21_D800,
+                               fixed: 0x6F00_E400, vd: vd,
+                               vb: vb, scale: ra) // ucvtf
+                }
+                return .ok
+            case 0x77: // vspltisw128 (simm in ra)
+                let simm = sign(UInt32(ra), 5)
+                em.movImm(8, UInt64(bitPattern: Int64(simm)))
+                dupW(em, dest: 0, wreg: 8, bits: 32)
+                em.storeV(0, vd)
+                return .ok
+            case 0x73: // vspltw128 (index in ra)
+                em.loadV(1, vb)
+                em.e(0x4E00_0400
+                    | UInt32((ra & 3) * 8 + 4) << 16
+                    | 1 << 5 | 0) // dup v0.4s, v1.s[idx]
+                em.storeV(0, vd)
+                return .ok
+            case 0x7F:
+                return unsupported(em, "vupkd3d128")
+            case 114, 118, 122, 126:
+                // vrlimi128: guard before the marker-0 compare
+                // path, which would otherwise misdecode it as
+                // vmrghw128 (Translator note).
+                return unsupported(em, "vrlimi128")
+            default:
+                break
+            }
+            if marker == 0 {
+                let cmpCode = Int((word >> 7) & 7)
+                let dotted = (word >> 6) & 1 != 0
+                switch cmpCode {
+                case 0, 1, 2, 4:
+                    // vcmpeqfp128/vcmpgefp128/vcmpgtfp128/
+                    // vcmpequw128
+                    let base: UInt32 = cmpCode == 0
+                        ? 0x4E00_E400
+                        : cmpCode == 1 ? 0x6E00_E400
+                        : cmpCode == 2 ? 0x6EA0_E400
+                        : 0x6EA0_8C00
+                    vecCmp(em, base: base, vd: vd, va: va,
+                           vb: vb, dotted: dotted)
+                    return .ok
+                case 3:
+                    return unsupported(em, "vcmpbfp128")
+                default:
+                    break
+                }
+                switch code4 {
+                case 10, 11: // vmaxfp128 / vminfp128
+                    vecBin(em, base: code4 == 10 ? 0x4E00_F400
+                               : 0x4EA0_F400,
+                           vd: vd, va: va, vb: vb, fz: true)
+                    return .ok
+                case 12, 13: // vmrghw128 / vmrglw128
+                    vecBin(em, base: code4 == 12 ? 0x4E80_3800
+                               : 0x4E80_7800,
+                           vd: vd, va: va, vb: vb, fz: false)
+                    return .ok
+                default:
+                    return unsupported(em, "vmx128")
+                }
+            }
+            // op6 marker=1: vpermwi128 / shifts / vrlw128
+            if (word >> 10) & 1 == 0 && (word >> 9) & 1 != 0
+                && (word >> 5) & 1 == 0 {
+                let perm = (Int((word >> 6) & 7) << 5) | ra
+                em.loadV(1, vb)
+                for i in 0..<4 {
+                    let lane = (perm >> (2 * (3 - i))) & 3
+                    em.e(0x0E00_3C00
+                        | UInt32(lane * 8 + 4) << 16
+                        | 1 << 5 | 8) // umov w8, v1.s[lane]
+                    em.e(0x4E00_1C00
+                        | UInt32(i * 8 + 4) << 16
+                        | 8 << 5 | 0) // ins v0.s[i], w8
+                }
+                em.storeV(0, vd)
+                return .ok
+            }
+            switch code4 {
+            case 3, 5, 7:
+                // vslw128 / vsraw128 / vsrw128
+                vecElemShift(em, bits: 32,
+                             arithmetic: code4 == 5,
+                             left: code4 == 3,
+                             vd: vd, va: va, vb: vb)
+                return .ok
+            case 14: // vrlw128 (Translator)
+                vecRotate(em, bits: 32, vd: vd, va: va, vb: vb)
+                return .ok
+            case 15:
+                return unsupported(em, "vsro128")
+            case 12, 13:
+                return unsupported(em, "vpkd3d128")
+            default:
+                return unsupported(em, "vmx128")
             }
         }
 
@@ -1019,11 +2666,28 @@ enum Arm64Backend {
                 778: "addo", 552: "subfo", 616: "nego",
                 747: "mullwo", 1003: "divwo", 971: "divwuo",
                 745: "mulldo", 1001: "divdo", 969: "divduo",
+                522: "addco", 650: "addeo", 520: "subfco",
+                648: "subfeo", 714: "addzeo", 712: "subfzeo",
+                746: "addmeo", 744: "subfmeo",
+                585: "mulhdo", 521: "mulhduo",
                 55: "lwzux", 119: "lbzux", 183: "stwux",
                 247: "stbux", 311: "lhzux", 439: "sthux",
                 375: "lhaux",
                 21: "ldx", 53: "ldux", 149: "stdx", 181: "stdux",
                 341: "lwax", 532: "ldbrx", 660: "stdbrx",
+                535: "lfsx", 567: "lfsux", 599: "lfdx",
+                631: "lfdux", 663: "stfsx", 695: "stfsux",
+                727: "stfdx", 759: "stfdux", 983: "stfiwx",
+                20: "lwarx", 150: "stwcx", 84: "ldarx",
+                182: "stdcx", 52: "lbarx", 116: "lharx",
+                228: "stbcx", 364: "sthcx",
+                103: "lvx", 231: "stvx", 359: "lvxl",
+                487: "stvxl", 7: "lvebx", 39: "lvehx",
+                71: "lvewx", 135: "stvebx", 167: "stvehx",
+                199: "stvewx", 6: "lvsl", 38: "lvsr",
+                519: "lvlx", 551: "lvrx", 647: "stvlx",
+                679: "stvrx", 83: "mfmsr", 4: "tw",
+                339: "mfspr", 467: "mtspr",
             ]
             return names[xo] ?? "op31-xo\(xo)"
         }

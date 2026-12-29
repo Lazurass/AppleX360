@@ -230,16 +230,22 @@ class TestCompileFunction(unittest.TestCase):
                          list(arm64.EPILOGUE))
 
     def test_unsupported_vmx_fpu_counted_and_brk(self):
+        # lvx + fadd are supported now; vexptefp + mtfsf stay loud.
         lvx = x_form(31, 3, 4, 5, 103)           # lvx (VMX load)
         fadd = 63 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | 21 << 1
-        words = [d_form(14, 3, 0, 1), lvx, fadd, BLR]
+        ok = compile_function([lvx, fadd, BLR], 0x1000)
+        self.assertEqual(ok.unsupported, [])
+        vexptefp = 4 << 26 | 1 << 21 | 0 << 16 | 2 << 11 | 394
+        mtfsf = 63 << 26 | 711 << 1
+        words = [d_form(14, 3, 0, 1), vexptefp, mtfsf, BLR]
         result = compile_function(words, 0x1000)
         self.assertEqual(result.supported, 2)
         self.assertEqual(len(result.unsupported), 2)
         self.assertFalse(result.complete)
         self.assertEqual([u[0] for u in result.unsupported],
                          [0x1004, 0x1008])
-        self.assertIn("FPU", result.unsupported[1][2])
+        self.assertIn("vexptefp", result.unsupported[0][2])
+        self.assertIn("mtfsf", result.unsupported[1][2])
         code = words_of(result.code)
         self.assertEqual(code.count(arm64.a64_brk()), 2)
 
@@ -326,6 +332,308 @@ class TestCompileFunction(unittest.TestCase):
         self.assertEqual(result.supported, len(words))
 
 
+def a_form(op, frt, fra, frb, frc, xo_a, rc=0):
+    return (op << 26 | frt << 21 | fra << 16 | frb << 11
+            | frc << 6 | xo_a << 1 | rc)
+
+
+def vmx_form(vd, va, vb, xo):
+    return 4 << 26 | vd << 21 | va << 16 | vb << 11 | xo
+
+
+def vmx_va_form(vd, va, vb, vc, form):
+    return 4 << 26 | vd << 21 | va << 16 | vb << 11 | vc << 6 | form
+
+
+def vmx128_form(op, vd, va, vb, low):
+    """op5/op6 with split 7-bit register fields; low = bits 0-10."""
+    return (op << 26 | (vd & 31) << 21 | (va & 31) << 16
+            | (vb & 31) << 11 | ((va >> 6) & 1) << 10
+            | ((va >> 5) & 1) << 5 | ((vd >> 5) & 3) << 2
+            | (vb >> 5) & 3 | low)
+
+
+def ldst128_form(vd, ra, rb, xo):
+    return (4 << 26 | (vd & 31) << 21 | ra << 16 | rb << 11
+            | xo << 4 | ((vd >> 5) & 3) << 2 | 3)
+
+
+class TestFpVmxEncodings(unittest.TestCase):
+    """Vectors verified against clang -target arm64-apple-ios17.0."""
+
+    def test_fp_ldst_and_scalar(self):
+        a = arm64
+        self.assertEqual(a.a64_ldr_fp_imm(0, 19, 256, "d"), 0xFD408260)
+        self.assertEqual(a.a64_str_fp_imm(0, 19, 264, "d"), 0xFD008660)
+        self.assertEqual(a.a64_ldr_fp_imm(0, 19, 256, "s"), 0xBD410260)
+        self.assertEqual(a.a64_ldr_fp_imm(0, 19, 512, "q"), 0x3DC08260)
+        self.assertEqual(a.a64_str_fp_imm(0, 19, 528, "q"), 0x3D808660)
+        # fadd/fsub/fmul/fdiv d0, d1, d2 and single forms
+        self.assertEqual(a.a64_fp3(0x1E602800, 2, 1, 0), 0x1E622820)
+        self.assertEqual(a.a64_fp3(0x1E603800, 2, 1, 0), 0x1E623820)
+        self.assertEqual(a.a64_fp3(0x1E600800, 2, 1, 0), 0x1E620820)
+        self.assertEqual(a.a64_fp3(0x1E601800, 2, 1, 0), 0x1E621820)
+        self.assertEqual(a.a64_fp3(0x1E202800, 2, 1, 0), 0x1E222820)
+        # fmadd/fmsub/fnmadd/fnmsub d0, d1, d2, d3 (+ single fmadd)
+        self.assertEqual(a.a64_fmadd(0x1F400000, 2, 1, 3, 0), 0x1F420C20)
+        self.assertEqual(a.a64_fmadd(0x1F408000, 2, 1, 3, 0), 0x1F428C20)
+        self.assertEqual(a.a64_fmadd(0x1F600000, 2, 1, 3, 0), 0x1F620C20)
+        self.assertEqual(a.a64_fmadd(0x1F608000, 2, 1, 3, 0), 0x1F628C20)
+        self.assertEqual(a.a64_fmadd(0x1F000000, 2, 1, 3, 0), 0x1F020C20)
+        # fcmp / fcsel / converts / moves
+        self.assertEqual(a.a64_fp3(0x1E602000, 1, 0, 0), 0x1E612000)
+        self.assertEqual(0x1E602008 | 1 << 5, 0x1E602028)   # fcmp d1, #0
+        self.assertEqual(a.a64_fp3(0x1E600C00 | 10 << 12, 2, 1, 0),
+                         0x1E62AC20)                        # fcsel ge
+        self.assertEqual(a.a64_fp2(0x1E780000, 1, 8), 0x1E780028)
+        self.assertEqual(a.a64_fp2(0x9E780000, 1, 8), 0x9E780028)
+        self.assertEqual(a.a64_fp2(0x1E644000, 1, 0), 0x1E644020)
+        self.assertEqual(a.a64_fp2(0x9E620000, 8, 0), 0x9E620100)
+        self.assertEqual(a.a64_fp2(0x9E660000, 1, 8), 0x9E660028)
+        self.assertEqual(a.a64_fp2(0x1E604000, 2, 0), 0x1E604040)
+        self.assertEqual(a.a64_cset(11, a.COND_MI), 0x9A9F57EB)
+        self.assertEqual(a.a64_cset(11, a.COND_VS), 0x9A9F77EB)
+
+    def test_neon_encodings(self):
+        a = arm64
+        self.assertEqual(a.a64_fp2(0x6E200800, 1, 0), 0x6E200820)  # rev32
+        self.assertEqual(a.a64_fp3(0x4E20D400, 2, 1, 0), 0x4E22D420)
+        self.assertEqual(a.a64_fp3(0x4EA0D400, 2, 1, 0), 0x4EA2D420)
+        self.assertEqual(a.a64_fp3(0x6E20DC00, 2, 1, 0), 0x6E22DC20)
+        self.assertEqual(a.a64_fp3(0x4E20CC00, 2, 1, 0), 0x4E22CC20)
+        self.assertEqual(a.a64_fp3(0x4EA0CC00, 2, 1, 0), 0x4EA2CC20)
+        self.assertEqual(a.a64_fp3(0x6EA01C00, 2, 1, 0), 0x6EA21C20)  # bit
+        self.assertEqual(a.a64_neon3(0x4E208400, "b", 2, 1, 0), 0x4E228420)
+        self.assertEqual(a.a64_neon3(0x4E208400, "h", 2, 1, 0), 0x4E628420)
+        self.assertEqual(a.a64_neon3(0x6E208400, "w", 2, 1, 0), 0x6EA28420)
+        self.assertEqual(a.a64_neon3(0x4E003800, "b", 2, 1, 0), 0x4E023820)
+        self.assertEqual(a.a64_neon3(0x4E007800, "h", 2, 1, 0), 0x4E427820)
+        self.assertEqual(a.a64_neon3(0x4E003800, "w", 2, 1, 0), 0x4E823820)
+        self.assertEqual(a.a64_dup_elem(0, 1, "s", 2), 0x4E140420)
+        self.assertEqual(a.a64_dup_elem(0, 1, "h", 3), 0x4E0E0420)
+        self.assertEqual(a.a64_dup_elem(0, 1, "b", 15), 0x4E1F0420)
+        self.assertEqual(a.a64_dup_gpr(0, 8, "s"), 0x4E040D00)
+        self.assertEqual(a.a64_dup_gpr(0, 8, "h"), 0x4E020D00)
+        self.assertEqual(a.a64_dup_gpr(0, 8, "b"), 0x4E010D00)
+        self.assertEqual(a.a64_ins_gpr(0, 1, 8, "s"), 0x4E0C1D00)
+        self.assertEqual(a.a64_ins_gpr(0, 1, 8, "d"), 0x4E181D00)
+        self.assertEqual(a.a64_ins_elem(1, 0, 2, 3, "s"), 0x6E046441)
+        self.assertEqual(a.a64_ins_elem(1, 2, 2, 1, "s"), 0x6E142441)
+        self.assertEqual(a.a64_umov(8, 0, "s", 2), 0x0E143C08)
+        self.assertEqual(a.a64_umov(8, 0, "d", 1), 0x4E183C08)
+        self.assertEqual(a.a64_umov(8, 0, "b", 3), 0x0E073C08)
+        self.assertEqual(a.a64_tbl(0, 1, 3, True), 0x4E032020)
+        self.assertEqual(a.a64_tbl(0, 1, 3, False), 0x4E030020)
+        self.assertEqual(a.a64_ext(0, 1, 2, 5), 0x6E022820)
+        self.assertEqual(a.a64_ext(0, 1, 2, 0), 0x6E020020)
+        self.assertEqual(a.a64_movi_zero(3), 0x4F00E403)
+        self.assertEqual(a.a64_fcvt_fixed(0x4F00E400, 5, 1, 0), 0x4F3BE420)
+        self.assertEqual(a.a64_fcvt_fixed(0x6F00E400, 5, 1, 0), 0x6F3BE420)
+        self.assertEqual(a.a64_fcvt_fixed(0x4F00FC00, 5, 1, 0), 0x4F3BFC20)
+        self.assertEqual(a.a64_fcvt_fixed(0x6F00FC00, 31, 1, 0), 0x6F21FC20)
+        self.assertEqual(a.a64_fp2(0x4E21D800, 1, 0), 0x4E21D820)  # scvtf
+        self.assertEqual(a.a64_fp2(0x4EA1B800, 1, 0), 0x4EA1B820)  # fcvtzs
+        self.assertEqual(a.a64_fp2(0x4E218800, 1, 0), 0x4E218820)  # frintn
+        self.assertEqual(a.a64_neon3(0x6E200C00, "b", 2, 1, 0), 0x6E220C20)
+        self.assertEqual(a.a64_neon3(0x4E202C00, "h", 2, 1, 0), 0x4E622C20)
+        self.assertEqual(a.a64_neon3(0x6E206400, "w", 2, 1, 0), 0x6EA26420)
+        self.assertEqual(a.a64_neon3(0x4E201400, "w", 2, 1, 0), 0x4EA21420)
+        self.assertEqual(a.a64_neon3(0x6E204400, "w", 2, 1, 0), 0x6EA24420)
+        self.assertEqual(a.a64_neon3(0x4E204400, "h", 2, 1, 0), 0x4E624420)
+        self.assertEqual(a.a64_fp2(0x0E214800, 1, 0), 0x0E214820)  # sqxtn
+        self.assertEqual(a.a64_fp2(0x6E212800, 1, 0), 0x6E212820)  # sqxtun2
+        self.assertEqual(a.a64_fp2(0x4E612800, 1, 0), 0x4E612820)  # xtn2 .8h
+        self.assertEqual(a.a64_fp2(0x0F08A400, 1, 0), 0x0F08A420)  # sxtl
+        self.assertEqual(a.a64_fp2(0x4F10A400, 1, 0), 0x4F10A420)  # sxtl2
+        self.assertEqual(a.a64_mrs_fpcr(16), 0xD53B4410)
+        self.assertEqual(a.a64_msr_fpcr(16), 0xD51B4410)
+        self.assertEqual(a.a64_mrs_fpsr(16), 0xD53B4430)
+        self.assertEqual(a.a64_orr_fz(17, 16), 0xB2680211)
+        self.assertEqual(a.a64_tst_qc(16), 0xF265021F)
+        self.assertEqual(a.a64_ldrb_imm(8, 14, 5), 0x394015C8)
+        self.assertEqual(a.a64_strb_imm(8, 19, 2559), 0x3927FE68)
+        self.assertEqual(a.a64_reg(0xBA000000, 10, 9, 8), 0xBA0A0128)
+        self.assertEqual(a.a64_reg(0xFA000000, 10, 9, 8), 0xFA0A0128)
+        self.assertEqual(a.a64_reg(0x9B407C00, 10, 9, 8), 0x9B4A7D28)
+        self.assertEqual(a.a64_reg(0x9BC07C00, 10, 9, 8), 0x9BCA7D28)
+
+
+class TestFpVmxCoverage(unittest.TestCase):
+    def assert_supported(self, words):
+        result = compile_function(words + [BLR], 0x1000)
+        self.assertEqual(result.unsupported, [],
+                         [u[2] for u in result.unsupported])
+        self.assertEqual(result.supported, len(words) + 1)
+        return result
+
+    def test_fpu_coverage(self):
+        words = [d_form(op, 1, 4, 8) for op in range(48, 56)]
+        words += [x_form(31, 1, 4, 5, xo) for xo in
+                  (535, 567, 599, 631, 663, 695, 727, 759, 983)]
+        for op in (59, 63):
+            for xo_a in (18, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31):
+                words.append(a_form(op, 1, 2, 3, 4, xo_a, rc=xo_a & 1))
+        for xo_x in (0, 32, 12, 14, 15, 40, 72, 136, 264, 814, 815,
+                     846, 583, 38, 70, 134):
+            words.append(63 << 26 | 1 << 21 | 2 << 16 | 3 << 11
+                         | xo_x << 1 | 1)
+        self.assert_supported(words)
+
+    def test_fcmp_uses_mi_and_fmsub_swap(self):
+        fcmpu = 63 << 26 | 2 << 16 | 3 << 11
+        code = words_of(compile_function([fcmpu, BLR], 0x1000).code)
+        self.assertIn(arm64.a64_cset(11, arm64.COND_MI), code)
+        self.assertIn(arm64.a64_cset(14, arm64.COND_VS), code)
+        # PPC fmsub a*c-b -> ARM fnmsub; PPC fnmsub b-a*c -> ARM fmsub.
+        fmsub = a_form(63, 1, 2, 3, 4, 28)
+        code = words_of(compile_function([fmsub, BLR], 0x1000).code)
+        self.assertIn(arm64.a64_fmadd(0x1F608000, 3, 1, 2, 0), code)
+        fnmsub = a_form(63, 1, 2, 3, 4, 30)
+        code = words_of(compile_function([fnmsub, BLR], 0x1000).code)
+        self.assertIn(arm64.a64_fmadd(0x1F408000, 3, 1, 2, 0), code)
+
+    def test_vmx_ldst_coverage(self):
+        words = [ldst128_form(127, 4, 5, xo) for xo in
+                 (0x00, 0x04, 0x08, 0x0C, 0x2C, 0x40, 0x44, 0x60, 0x64,
+                  0x1C, 0x3C, 0x18, 0x50, 0x54, 0x70, 0x74)]
+        # vsldoi128 vd=100 va=70 vb=33 shb=5
+        words.append(vmx128_form(4, 100, 70, 33, 5 << 6 | 1 << 4))
+        words += [x_form(31, 1, 4, 5, xo) for xo in
+                  (103, 231, 359, 487, 7, 39, 71, 135, 167, 199, 6, 38,
+                   519, 551, 647, 679, 775, 807, 903, 935)]
+        self.assert_supported(words)
+
+    def test_altivec_coverage(self):
+        xos = [10, 74, 1034, 1098, 1028, 1156, 1220, 1092, 1284,
+               0, 64, 128, 1024, 1088, 1152,
+               12, 76, 268, 332, 140, 396,
+               652, 780, 844, 908, 524, 588,
+               778, 842, 906, 970, 522, 586, 650, 714, 266, 330,
+               512, 576, 640, 768, 832, 896, 1536, 1600, 1664,
+               1792, 1856, 1920, 2, 66, 130, 514, 578, 642,
+               258, 322, 386, 770, 834, 898,
+               1026, 1090, 1154, 1282, 1346, 1410,
+               14, 78, 142, 206, 270, 334, 398, 462,
+               1540, 1604, 4, 68, 132,
+               260, 324, 388, 516, 580, 644, 772, 836, 900,
+               452, 708, 1036, 1100, 526, 590, 654, 718]
+        words = [vmx_form(1, 2, 3, xo) for xo in xos]
+        for vc_xo in (198, 454, 710, 134, 646, 902,
+                      6, 70, 518, 582, 774, 838):
+            words.append(vmx_form(1, 2, 3, vc_xo))
+            words.append(vmx_form(1, 2, 3, vc_xo | 0x400))   # dotted
+        words += [vmx_va_form(1, 2, 3, 5, form)
+                  for form in (42, 43, 44, 46, 47)]
+        self.assert_supported(words)
+
+    def test_vmx128_coverage(self):
+        words = [vmx128_form(5, 100, 70, 33, code << 6 | 1 << 4)
+                 for code in range(14)]                       # op5 marker1
+        words.append(vmx128_form(5, 1, 2, 3, 3 << 6))         # vperm128
+        words += [vmx128_form(5, 1, 2, 3, code << 6)
+                  for code in range(8, 16)]                   # packs128
+        words += [vmx128_form(6, 1, 0, 3, code7 << 4)
+                  for code7 in (0x63, 0x67, 0x33, 0x37, 0x3B, 0x3F,
+                                0x38, 0x3C)]                  # unary128
+        words += [vmx128_form(6, 1, 5, 3, code7 << 4)
+                  for code7 in (0x23, 0x27, 0x2B, 0x2F)]      # conv128
+        words.append(vmx128_form(6, 1, 31, 3, 0x77 << 4))     # vspltisw128
+        words.append(vmx128_form(6, 1, 2, 3, 0x73 << 4))      # vspltw128
+        for cmp_code in (0, 1, 2, 4):
+            words.append(vmx128_form(6, 1, 2, 3, cmp_code << 7))
+            words.append(vmx128_form(6, 1, 2, 3,
+                                     cmp_code << 7 | 1 << 6))  # dotted
+        words += [vmx128_form(6, 1, 2, 3, code << 6)
+                  for code in (10, 11, 12, 13)]               # max/min/mrg
+        words.append(vmx128_form(6, 1, 21, 3,
+                                 1 << 9 | 2 << 6 | 1 << 4))   # vpermwi128
+        words += [vmx128_form(6, 1, 2, 3, code << 6 | 1 << 4)
+                  for code in (3, 5, 7)]                      # shifts128
+        # vrlw128: bit5 set + ra!=0 so it is not vpermwi/vrfip128.
+        words.append(vmx128_form(6, 1, 1, 3, 14 << 6 | 1 << 5 | 1 << 4))
+        self.assert_supported(words)
+
+    def test_extras_coverage(self):
+        words = []
+        for xo in (10, 138, 8, 136, 202, 200, 234, 232):
+            words.append(x_form(31, 3, 4, 5, xo))
+            words.append(x_form(31, 3, 4, 5, xo, rc=1))
+        words += [x_form(31, 0, 4, 5, xo) for xo in
+                  (598, 854, 86, 54, 278, 246, 982, 470, 1014)]
+        words += [x_form(31, 3, 4, 5, xo) for xo in
+                  (55, 119, 183, 247, 311, 439, 375,
+                   21, 53, 149, 181, 341, 532, 660)]
+        words.append(31 << 26 | 3 << 21 | 0xA5 << 12 | 144 << 1)  # mtcrf
+        words += [x_form(31, 3, 4, 5, xo, rc=1)
+                  for xo in (73, 9, 27, 539, 794, 58)]
+        words.append(x_form(31, 3, 4, 5, 826, rc=1) | 2)      # sradi sh=37
+        words += [x_form(31, 3, 1, 0, 339), x_form(31, 3, 1, 0, 467),
+                  x_form(31, 3, 0, 8, 339), x_form(31, 3, 0, 8, 467)]
+        # rld MD forms (rldicl/rldicr/rldic/rldimi) + MDS (rldcl/rldcr)
+        for xo_md in range(4):
+            words.append(30 << 26 | 3 << 21 | 4 << 16 | 5 << 11
+                         | 10 << 6 | xo_md << 3 | 1)
+        for xo_mds in (8, 9):
+            words.append(30 << 26 | 3 << 21 | 4 << 16 | 5 << 11
+                         | 10 << 6 | xo_mds << 2 | 1)
+        self.assert_supported(words)
+
+    def test_cr6_fz_qc_presence(self):
+        dotted = vmx_form(1, 2, 3, 198 | 0x400)               # vcmpeqfp.
+        code = words_of(compile_function([dotted, BLR], 0x1000).code)
+        self.assertIn(arm64.a64_umov(8, 0, "d", 0), code)
+        self.assertIn(arm64.a64_add_imm(31, 8, 1, setflags=True), code)
+        # FZ wrap around VMX FP arithmetic, in order.
+        vaddfp = vmx_form(1, 2, 3, 10)
+        code = words_of(compile_function([vaddfp, BLR], 0x1000).code)
+        seq = [arm64.a64_mrs_fpcr(16), arm64.a64_orr_fz(17, 16),
+               arm64.a64_msr_fpcr(17), arm64.a64_msr_fpcr(16)]
+        idx = [code.index(w) for w in seq]
+        self.assertEqual(idx, sorted(idx))
+        # Compares and scalar FPU are not flushed.
+        for word in (vmx_form(1, 2, 3, 198), a_form(63, 1, 2, 3, 4, 21)):
+            code = words_of(compile_function([word, BLR], 0x1000).code)
+            self.assertNotIn(arm64.a64_msr_fpcr(17), code)
+        # QC check only for saturating add/sub, not max/min/avg.
+        vaddubs = vmx_form(1, 2, 3, 512)
+        code = words_of(compile_function([vaddubs, BLR], 0x1000).code)
+        self.assertIn(arm64.a64_mrs_fpsr(16), code)
+        self.assertIn(arm64.a64_tst_qc(16), code)
+        self.assertIn(arm64.a64_str_imm(8, 19, arm64.CTX_VSCR, size=4),
+                      code)
+        vmaxub = vmx_form(1, 2, 3, 2)
+        code = words_of(compile_function([vmaxub, BLR], 0x1000).code)
+        self.assertNotIn(arm64.a64_mrs_fpsr(16), code)
+
+    def test_named_unsupported_remaining(self):
+        cases = {
+            "vexptefp": vmx_form(1, 0, 3, 394),
+            "vlogefp": vmx_form(1, 0, 3, 458),
+            "vcmpbfp": vmx_form(1, 2, 3, 966),
+            "mtfsf": 63 << 26 | 711 << 1,
+            "mcrfs": 63 << 26 | 64 << 1,
+            "vexptefp128": vmx128_form(6, 1, 0, 3, 0x6B << 4),
+            "vlogefp128": vmx128_form(6, 1, 0, 3, 0x6F << 4),
+            "vcmpbfp128": vmx128_form(6, 1, 2, 3, 3 << 7),
+            "vupkd3d128": vmx128_form(6, 1, 3, 3, 0x7F << 4),
+            "vpkd3d128": vmx128_form(6, 1, 2, 3,
+                                     1 << 10 | 12 << 6 | 1 << 4),
+            "vrlimi128": vmx128_form(6, 1, 2, 3, 114 << 4),
+            "vslo128": vmx128_form(5, 1, 2, 3, 14 << 6 | 1 << 4),
+            "vsro128": vmx128_form(6, 1, 1, 3, 15 << 6 | 1 << 5 | 1 << 4),
+            "add with OE": x_form(31, 3, 4, 5, 266 + 512),
+            "addc with OE": x_form(31, 3, 4, 5, 10 + 512),
+            "rld-invalid": 30 << 26 | 3 << 21 | 4 << 16 | 5 << 3,
+        }
+        for name, word in cases.items():
+            with self.subTest(name=name):
+                result = compile_function([word, BLR], 0x1000)
+                self.assertEqual(len(result.unsupported), 1)
+                self.assertIn(name, result.unsupported[0][2])
+                self.assertEqual(
+                    words_of(result.code).count(arm64.a64_brk()), 1)
+
+
 def parse_macho(data):
     magic, cputype, _sub, filetype, ncmds, sizeofcmds, _flags, _res = \
         struct.unpack_from("<IiiIIIII", data, 0)
@@ -342,7 +650,13 @@ class TestMachO(unittest.TestCase):
     def setUp(self):
         self.functions = {
             0x1000: [d_form(14, 3, 0, 42), b_form(0xFC, lk=1), BLR],
-            0x1100: [d_form(32, 3, 4, 0), BLR],
+            0x1100: [d_form(32, 3, 4, 0),              # lwz
+                     d_form(48, 1, 4, 0),              # lfs f1
+                     a_form(63, 1, 2, 3, 4, 29),       # fmadd
+                     ldst128_form(100, 4, 5, 0x0C),    # lvx128
+                     vmx128_form(5, 100, 70, 33, 1 << 4),  # vaddfp128
+                     vmx_form(1, 2, 3, 512),           # vaddubs (sat)
+                     BLR],
         }
         self.obj, self.stats = write_macho_object(self.functions)
 

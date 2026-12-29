@@ -154,8 +154,8 @@ the real thing — no fake stages, no "games run" claims before they do.
    gains `tools/headless_main.c` so link+headless-boot can
    actually run (synthetic-tested; Deadpool compile still
    pending export to Mac/CI). Direct ARM64
-   backend v1 🚧 (docs/ARM64-BACKEND.md): on-device PPC ->
-   AArch64 machine code (integer core) -> Mach-O arm64.o +
+   backend v2 🚧 (docs/ARM64-BACKEND.md): on-device PPC ->
+   AArch64 machine code (integer+FPU+VMX128) -> Mach-O arm64.o +
    arm64-manifest.json, unsupported counted + BRK; Python
    mirror link-tested for arm64-apple-ios. Compile stays
    orange until unsupported=0 for a title AND runtime/HLE

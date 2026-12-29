@@ -8,7 +8,7 @@ This backend skips C entirely: guest PPC words are translated directly
 to AArch64 machine code and wrapped in a Mach-O relocatable object
 (`MH_OBJECT`, arm64) that can be linked with the guest runtime.
 
-It is **integer-core v1 only**. It does not make any title playable by
+It is **v2: integer core + scalar FPU + VMX128/AltiVec** (Swift mirror in `Arm64Backend.swift`, same scope). It does not make any title playable by
 itself, and it must never be reported as a complete compile. The
 Compile stage stays orange until a title reports **zero unsupported
 instructions** *and* the runtime/HLE is linked into the guest.
@@ -79,41 +79,46 @@ Deliberately mirrors `x360/lift.py`, including its conventions:
   unconditional when BO&4 is clear.
 - Divide by zero yields 0 (AArch64 behaviour, matching lift.py's guard).
 
-## Supported (v1)
+## Supported (v2)
 
-- `nop`, zero-word padding (counted separately)
-- `addi/addis`, `addic/addic./subfic`, `mulli`
-- `ori/oris/xori/xoris/andi./andis.` (andi forms record CR0)
-- `cmpi/cmpli` (L bit), `cmp/cmpl`
-- `b/bl` (+AA), `bc/bcl` (+AA), `bclr/blr/blrl`, `bcctr/bctr/bctrl`
-  - intra-function branches are patched directly
-  - external `bl`/conditional call: guest LR = pc+4, `BL` relocation
-  - external `b`/conditional branch: tail call (args, epilogue, `B`
-    relocation)
-  - indirect (`bctr/bctrl/blrl`): target in `x2`, `BL` relocation
-    against `_ppc_call_indirect`
-- op31: `add/subf/and/or/xor/nand/nor/eqv/andc/orc/neg`, `mr`/`not`
-  aliases, `slw/srw/sraw/srawi`, `extsb/extsh/extsw`, `cntlzw`,
-  `mullw/mulhw/mulhwu/divw/divwu/mulld/divd/divdu`, `mfcr`,
-  `mflr/mtlr/mfctr/mtctr` — Rc recording where the form has it
-- D-form `lwz/lwzu/lbz/lbzu/lhz/lhzu/lha/lhau/stw/stwu/stb/stbu/sth/sthu`
-- DS-form `ld/ldu/lwa/std/stdu`
-- Indexed `lwzx/lbzx/lhzx/lhax/stwx/stbx/sthx` and byte-reversed
-  `lwbrx/lhbrx/stwbrx/sthbrx`
-- `rlwinm/rlwimi/rlwnm`
+- Integer core v1 (immediate/logic/compare, D/DS/indexed loads-stores,
+  rlw*, branches incl. CTR/CR, op31 integer, mfcr, mflr/mtlr/mfctr/mtctr)
+- Scalar FPU: `lfs/lfd/stfs/stfd` (+update/indexed, `stfiwx`), op59/op63
+  A-form (add/sub/mul/div/sqrt/sel/recip-estimate-as-exact/madd family,
+  single via S regs, fused madd), X-form `fcmpu/fcmpo` (CR field
+  LT/GT/EQ/FU, no SO), `frsp`, `fctiw(z)/fctid(z)/fcfid` (saturating
+  `fcvtz`), `fneg/fmr/fnabs/fabs`, `mffs/mtfsb0/mtfsb1/mtfsfi`.
+  Rc copies FPSCR top nibble to CR1 only; FPSCR arithmetic/exception
+  bits are not modelled (same as `lift.py`). Scalar denormals kept.
+- VMX128/AltiVec: op4 ld/st128 + standard op31 `lvx/stvx/lve*/lvsl/lvsr/
+  lvlx/lvrx/stvlx/stvrx` (partial forms conditional per-byte),
+  `vsldoi128`, FP add/sub/mul/max/min/madd/msum3/4, logic, int modulo
+  add/sub, saturating add/sub (VSCR SAT via FPSR QC), max/min/avg,
+  merge (zip), splat, converts (fbits scale), rounding, recip/rsqrt
+  (exact), compares (dotted = CR6 all/none), `vsel/vperm/vsldoi`,
+  packs/unpacks, `mfvscr/mtvscr`, rotates, element + whole-vector
+  shifts, op5/op6 128 forms incl. `vperm128/vpermwi128`.
+  VMX FP denormals flush via FPCR FZ set/restore around the op
+  (inputs + result, `PPC_FLUSHF`); compares unflushed.
+- Carry arithmetic (`addc/adde/subfc/subfe/addze/subfze/addme/subfme`,
+  non-OE), `rld*`, cache ops (host-coherent nops, `dcbz` zeroes),
+  indexed-update loads/stores, `ldx/stdx/lwax/ldbrx/stdbrx`, `mtcrf`,
+  `mulhd/mulhdu`, `sld/srd/srad/sradi`, `cntlzd`, XER/VRSAVE SPRs.
+
+Deadpool beta-76 (v1) was 3,474,186/3,925,394 native (88%),
+451,208 unsupported (FPU/lfs/stfs/VMX128/lfd/stfd/rld/subfe/dcbt/
+bl-intra/lfsx/addze). v2 implements every one of those categories
+except intra-function `bl` to a non-entry target; the exact v2
+percentage is whatever the next on-device log reports — not claimed
+here.
 
 ## Unsupported — counted + `BRK #0x360` trap, never faked
 
-- **FPU** (op 48–55, 59, 63) — no scalar FP, no FPSCR/CR1 recording
-- **VMX128/AltiVec** (op 4, 5, 6) — the bulk of real Xenon code
-- OE overflow-recording forms (`addo`, `mullwo`, …) — XER OV/SO not
-  modelled
-- Carry arithmetic (`addc/adde/subfc/subfe/addze/…`), 64-bit rotates
-  (`rld*`), `sld/srd/srad/sradi`, `cntlzd`, `mulhd/mulhdu`
-- Indexed update forms (`lwzux`, …), `ldx/stdx/lwax`, reservations
-  (`lwarx/stwcx.` …), cache ops (`dcbz`, `sync`, …), CR logical ops,
-  `mtcrf`, `isync`, `tw/twi`, `sc`
-- SPRs other than LR/CTR (including XER, VRSAVE)
+- `vexptefp/vlogefp` (+128), `vcmpbfp` (+128), `vupkd3d128`,
+  `vpkd3d128`, `vrlimi128`, `vslo128/vsro128`, `mtfsf`, `mcrfs`
+- OE overflow-recording forms — XER OV/SO not modelled
+- Reservations (`lwarx/stwcx.` …), CR logical ops, `tw/twi`, `sc`,
+  privileged/SPRs other than LR/CTR/XER/VRSAVE
 - Intra-function calls to non-entry targets (see `known_entries`)
 - **HLE / runtime**: `_ppc_call_indirect`, import thunks, XAM/kernel
   services, GPU/D3D, audio — none of that is in this backend. The
@@ -143,13 +148,9 @@ the code only runs on Apple silicon.
 
 ## Next steps
 
-1. Swift mirror of this backend in the app (separate work), so Compile
-   can run on-device with no clang.
-2. Coverage report per title (supported / unsupported by reason) so the
-   orange Compile stage shows exactly what blocks it.
-3. FPU (scalar double/single via AArch64 FP regs, FPSCR/CR1), then
-   VMX128 (NEON) — in that order; VMX128 is the long pole.
-4. Carry arithmetic + OE, reservations, `rld*`, indexed update forms.
-5. Link the object into the guest shell with the HLE/runtime and an
+1. On-device v2 log: exact native % + top unsupported for Deadpool.
+2. Remaining named gaps (exp/log estimates, `vcmpbfp`, D3D pack/unpack,
+   `vrlimi128`, OE, reservations) as counts demand.
+3. Link the object into the guest shell with the HLE/runtime and an
    entry wrapper; only then can Compile go green, and only for titles
    with zero unsupported instructions.

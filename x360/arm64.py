@@ -1,17 +1,31 @@
-"""Direct PPC -> AArch64 machine-code backend (integer-core v1).
+"""Direct PPC -> AArch64 machine-code backend.
 
 This is the no-clang path for AppleX360: instead of lifting PPC to C and
 hoping a compiler exists on iOS, guest functions are translated straight
 to AArch64 instruction words and wrapped in a Mach-O relocatable object
 (``MH_OBJECT``, arm64) that a linker can combine with the guest runtime.
 
-Honesty contract (same as the rest of AppleX360): only the integer core
-listed in ``docs/ARM64-BACKEND.md`` is implemented.  Anything else --
-FPU, VMX128, most SPRs, OE overflow recording, reservations, ... -- is
-counted in ``unsupported`` and emitted as a ``BRK`` trap.  Nothing is
-silently approximated into a fake "complete" build; the Compile stage
-stays orange until a title reports zero unsupported instructions *and*
-the runtime/HLE is linked into the guest.
+Coverage: the integer core plus scalar FPU (op48-55/59/63, FP indexed
+loads/stores), VMX128/AltiVec (op4/5/6, vector loads/stores incl.
+partial lvlx/lvrx forms), carry arithmetic, ``rld*`` rotates, cache
+ops as host-coherent nops (``dcbz`` zeroes), indexed update forms and
+a few more op31 extras.  Semantics mirror ``x360/lift.py`` and the
+Swift ``Translator.swift`` where it has corrections/extras (VMX128
+store XOs, saturating/pack/merge/shift families, CR6 dotted compares,
+VSCR saturation bit).  VMX FP arithmetic runs under FPCR.FZ so
+denormal inputs/results flush like ``PPC_FLUSHF``; scalar FPU does
+not flush.  FPSCR arithmetic exception bits are not modelled (Rc
+copies FPSCR[28:31] into CR1, exactly like lift.py).
+
+Honesty contract (same as the rest of AppleX360): anything outside the
+implemented subset -- OE overflow recording, reservations,
+``vexptefp``/``vlogefp``, ``vcmpbfp``, ``vupkd3d128``/``vpkd3d128``,
+``vslo128``/``vsro128``, ``mtfsf``/``mcrfs``, most SPRs, ... -- is
+counted in ``unsupported`` (named where known) and emitted as a
+``BRK`` trap.  Nothing is silently approximated into a fake
+"complete" build; the Compile stage stays orange until a title
+reports zero unsupported instructions *and* the runtime/HLE is linked
+into the guest.
 
 ABI (identical to the C translator in ``x360/lift.py``)::
 
@@ -62,6 +76,7 @@ XZR = 31
 
 # AArch64 condition codes.
 COND_EQ, COND_NE, COND_CS, COND_CC = 0, 1, 2, 3
+COND_MI, COND_VS, COND_GE = 4, 6, 10
 COND_HI, COND_LS, COND_LT, COND_GT = 8, 9, 11, 12
 
 
@@ -189,6 +204,145 @@ def a64_b(offset_bytes, link=False):
 
 def a64_brk(imm16=BRK_IMM):
     return 0xD4200000 | (imm16 & 0xFFFF) << 5
+
+
+# --- FP / NEON encoders -------------------------------------------------------
+# Bases verified against clang -target arm64-apple-ios17.0 (see tests).
+# Scalar FP and NEON three-register forms share the rm/rn/rd fields.
+# Guest f[] lives in ctx as doubles; vr[] as 16-byte PPCVec unions, so
+# NEON word/float lane 0 is the guest leftmost element and NEON byte
+# lane i is lift.py's vr[].b[i] (little-endian union byte order).
+
+_FP_LDST_IMM = {  # kind: (ldr base, str base, scale)
+    "d": (0xFD400000, 0xFD000000, 3),
+    "s": (0xBD400000, 0xBD000000, 2),
+    "q": (0x3DC00000, 0x3D800000, 4),
+}
+
+
+def a64_ldr_fp_imm(rt, rn, offset, kind="d"):
+    base, _str, scale = _FP_LDST_IMM[kind]
+    assert offset % (1 << scale) == 0 and 0 <= offset >> scale <= 0xFFF
+    return base | (offset >> scale) << 10 | rn << 5 | rt
+
+
+def a64_str_fp_imm(rt, rn, offset, kind="d"):
+    _ldr, base, scale = _FP_LDST_IMM[kind]
+    assert offset % (1 << scale) == 0 and 0 <= offset >> scale <= 0xFFF
+    return base | (offset >> scale) << 10 | rn << 5 | rt
+
+
+def a64_fp3(base, rm, rn, rd):
+    """Scalar FP / NEON three-register form."""
+    return base | rm << 16 | rn << 5 | rd
+
+
+def a64_fp2(base, rn, rd):
+    """Scalar FP / NEON two-register form."""
+    return base | rn << 5 | rd
+
+
+def a64_fmadd(base, rm, rn, ra, rd):
+    return base | rm << 16 | ra << 10 | rn << 5 | rd
+
+
+# Lane-size field (bits 23-22) for NEON integer three-register forms.
+NEON_SIZE = {"b": 0, "h": 1, "w": 2, "s": 2}
+
+
+def a64_neon3(base, size, rm, rn, rd):
+    return base | NEON_SIZE[size] << 22 | rm << 16 | rn << 5 | rd
+
+
+def _imm5(size, idx):
+    """NEON element-index imm5 encoding for dup/ins/umov."""
+    if size == "b":
+        return (idx << 1) | 1
+    if size == "h":
+        return (idx << 2) | 2
+    if size in ("s", "w"):
+        return (idx << 3) | 4
+    return (idx << 4) | 8          # "d"
+
+
+def a64_dup_elem(rd, rn, size, idx):
+    return 0x4E000400 | _imm5(size, idx) << 16 | rn << 5 | rd
+
+
+def a64_dup_gpr(rd, rn, size):
+    base = {"b": 0x4E010C00, "h": 0x4E020C00,
+            "s": 0x4E040C00, "w": 0x4E040C00}[size]
+    return base | rn << 5 | rd
+
+
+def a64_ins_gpr(rd, idx, rn, size):
+    return 0x4E001C00 | _imm5(size, idx) << 16 | rn << 5 | rd
+
+
+def a64_ins_elem(rd, dst_idx, rn, src_idx, size="s"):
+    imm4 = src_idx << (2 if size == "s" else 1 if size == "h" else 0)
+    return (0x6E000400 | _imm5(size, dst_idx) << 16 | imm4 << 11
+            | rn << 5 | rd)
+
+
+def a64_umov(rd, rn, size, idx):
+    base = 0x4E003C00 if size == "d" else 0x0E003C00
+    return base | _imm5(size, idx) << 16 | rn << 5 | rd
+
+
+def a64_ext(rd, rn, rm, imm4):
+    return 0x6E000000 | rm << 16 | (imm4 & 15) << 11 | rn << 5 | rd
+
+
+def a64_tbl(rd, rn, rm, two_regs):
+    return (0x4E030000 | (1 << 13 if two_regs else 0)
+            | rm << 16 | rn << 5 | rd)
+
+
+def a64_movi_zero(rd):
+    return 0x4F00E400 | rd          # movi rd.16b, #0
+
+
+def a64_fcvt_fixed(base, scale, rn, rd):
+    """Vector fixed-point convert; scale 1..31 (0 uses the plain form)."""
+    assert 1 <= scale <= 31
+    return base | (64 - scale) << 16 | rn << 5 | rd
+
+
+def a64_ldrb_imm(rt, rn, offset):
+    assert 0 <= offset <= 0xFFF
+    return 0x39400000 | offset << 10 | rn << 5 | rt
+
+
+def a64_strb_imm(rt, rn, offset):
+    assert 0 <= offset <= 0xFFF
+    return 0x39000000 | offset << 10 | rn << 5 | rt
+
+
+def a64_mrs_fpcr(rt):
+    return 0xD53B4400 | rt
+
+
+def a64_msr_fpcr(rt):
+    return 0xD51B4400 | rt
+
+
+def a64_mrs_fpsr(rt):
+    return 0xD53B4420 | rt
+
+
+def a64_msr_fpsr(rt):
+    return 0xD51B4420 | rt
+
+
+def a64_orr_fz(rd, rn):
+    """orr rd, rn, #(1 << 24) -- set FPCR.FZ (logical-immediate form)."""
+    return 0xB2680000 | rn << 5 | rd
+
+
+def a64_tst_qc(rn):
+    """tst rn, #(1 << 27) -- FPSR.QC saturation flag."""
+    return 0xF2650000 | rn << 5 | 31
 
 
 A64_NOP = 0xD503201F
@@ -336,6 +490,82 @@ class _Emitter:
         self.emit(a64_reg(0xAA000000, 11, 12, 12, sf=0))
         self.store_ctx32(12, CTX_XER)
 
+    # -- guest FP / vector register access (host v0-v7 are scratch) --
+    def load_f(self, rd, guest):
+        self.emit(a64_ldr_fp_imm(rd, CTX_REG, CTX_F + guest * 8, "d"))
+
+    def store_f(self, rs, guest):
+        self.emit(a64_str_fp_imm(rs, CTX_REG, CTX_F + guest * 8, "d"))
+
+    def load_vr(self, rd, guest):
+        self.emit(a64_ldr_fp_imm(rd, CTX_REG, CTX_VR + guest * 16, "q"))
+
+    def store_vr(self, rs, guest):
+        self.emit(a64_str_fp_imm(rs, CTX_REG, CTX_VR + guest * 16, "q"))
+
+    def insert_cr_field(self, field_idx, bits_reg=11):
+        """CR[field] = low 4 bits of bits_reg. Clobbers x16, x17."""
+        shift = 28 - 4 * field_idx
+        self.load_ctx32(16, CTX_CR)
+        self.materialize(17, (~(0xF << shift)) & 0xFFFFFFFF)
+        self.emit(a64_reg(0x8A000000, 17, 16, 16, sf=0))  # and w16
+        if shift:
+            self.emit(a64_lsl_imm(bits_reg, bits_reg, shift))
+        self.emit(a64_reg(0xAA000000, bits_reg, 16, 16, sf=0))
+        self.store_ctx32(16, CTX_CR)
+
+    def cr1_from_fpscr(self):
+        """Rc recording for FP ops: CR1 = FPSCR[28:31] (lift.py)."""
+        self.load_ctx32(11, CTX_FPSCR)
+        self.emit(a64_ubfx(11, 11, 28, 4))
+        self.insert_cr_field(1)
+
+    def cr6_from_v0(self):
+        """Dotted vector compare: CR6 = all-ones ? 8 : none ? 2 : 0
+        (no SO copy, matching Translator.swift).  Mask is in v0."""
+        self.emit(a64_umov(8, 0, "d", 0))
+        self.emit(a64_umov(9, 0, "d", 1))
+        self.emit(a64_reg(0xAA000000, 9, 8, 10))         # orr x10 (any)
+        self.emit(a64_reg(0x8A000000, 9, 8, 8))          # and x8 (all)
+        self.emit(a64_cmp_imm(10, 0))
+        self.emit(a64_cset(11, COND_EQ))                 # none
+        self.emit(a64_lsl_imm(11, 11, 1))
+        self.emit(a64_add_imm(31, 8, 1, setflags=True))  # cmn x8, #1
+        self.emit(a64_cset(12, COND_EQ))                 # all == -1
+        self.emit(a64_lsl_imm(12, 12, 3))
+        self.emit(a64_reg(0xAA000000, 12, 11, 11))
+        self.insert_cr_field(6)
+
+    def fz_on(self):
+        """Set FPCR.FZ (saved FPCR in x16): VMX denormal flush.
+        Nothing between fz_on/fz_off may clobber x16."""
+        self.emit(a64_mrs_fpcr(16))
+        self.emit(a64_orr_fz(17, 16))
+        self.emit(a64_msr_fpcr(17))
+
+    def fz_off(self):
+        self.emit(a64_msr_fpcr(16))
+
+    def qc_clear(self):
+        """Clear FPSR.QC before a saturating integer vector op."""
+        self.emit(a64_mrs_fpsr(16))
+        self.materialize(17, (~(1 << 27)) & 0xFFFFFFFFFFFFFFFF)
+        self.emit(a64_reg(0x8A000000, 17, 16, 16))       # and x16
+        self.emit(a64_msr_fpsr(16))
+
+    def qc_to_vscr(self):
+        """If FPSR.QC set, set guest VSCR bit31 (Translator sat ops)."""
+        self.emit(a64_mrs_fpsr(16))
+        self.emit(a64_tst_qc(16))
+        self.emit(a64_cset(17, COND_NE))
+        self.load_ctx32(8, CTX_VSCR)
+        self.emit(a64_lsl_imm(17, 17, 31))
+        self.emit(a64_reg(0xAA000000, 17, 8, 8, sf=0))   # orr w8
+        self.store_ctx32(8, CTX_VSCR)
+
+    def patch_cond(self, idx, cond):
+        self.words[idx] = a64_b_cond(cond, self.offset - 4 * idx)
+
     # -- control flow helpers --
     def set_lr(self, pc):
         self.materialize(8, (pc + 4) & 0xFFFFFFFF)
@@ -477,7 +707,7 @@ _D_LOAD_STORE = {
     44: (2, False, False, False), 45: (2, False, True, False),  # sth/sthu
 }
 
-# op31 XO (10-bit, as in lift.py) -> mnemonic for the supported integer core.
+# op31 XO (10-bit, as in lift.py) -> mnemonic for the supported forms.
 _OP31 = {
     266: "add", 40: "subf", 28: "and", 444: "or", 316: "xor",
     476: "nand", 124: "nor", 284: "eqv", 412: "orc", 60: "andc",
@@ -485,20 +715,52 @@ _OP31 = {
     954: "extsb", 922: "extsh", 986: "extsw", 26: "cntlzw",
     235: "mullw", 75: "mulhw", 11: "mulhwu", 491: "divw", 459: "divwu",
     233: "mulld", 489: "divd", 457: "divdu",
+    73: "mulhd", 9: "mulhdu",
+    # carry arithmetic (non-OE only)
+    10: "addc", 138: "adde", 8: "subfc", 136: "subfe",
+    202: "addze", 200: "subfze", 234: "addme", 232: "subfme",
+    # 64-bit shifts / count
+    27: "sld", 539: "srd", 794: "srad", 826: "sradi", 827: "sradi",
+    58: "cntlzd",   # 827 = sradi with sh bit5 (instruction bit1) set
     0: "cmp", 32: "cmpl",
     23: "lwzx", 87: "lbzx", 279: "lhzx", 343: "lhax",
     151: "stwx", 215: "stbx", 407: "sthx",
     534: "lwbrx", 790: "lhbrx", 662: "stwbrx", 918: "sthbrx",
-    19: "mfcr", 339: "mfspr", 467: "mtspr",
+    # indexed update + 64-bit + byte-reversed 64-bit
+    55: "lwzux", 119: "lbzux", 183: "stwux", 247: "stbux",
+    311: "lhzux", 439: "sthux", 375: "lhaux",
+    21: "ldx", 53: "ldux", 149: "stdx", 181: "stdux", 341: "lwax",
+    532: "ldbrx", 660: "stdbrx",
+    # FP indexed loads/stores
+    535: "lfsx", 567: "lfsux", 599: "lfdx", 631: "lfdux",
+    663: "stfsx", 695: "stfsux", 727: "stfdx", 759: "stfdux",
+    983: "stfiwx",
+    # AltiVec loads/stores (vr = rt, 32 regs)
+    103: "lvx", 231: "stvx", 359: "lvxl", 487: "stvxl",
+    7: "lvebx", 39: "lvehx", 71: "lvewx",
+    135: "stvebx", 167: "stvehx", 199: "stvewx",
+    6: "lvsl", 38: "lvsr",
+    519: "lvlx", 551: "lvrx", 647: "stvlx", 679: "stvrx",
+    775: "lvlxl", 807: "lvrxl", 903: "stvlxl", 935: "stvrxl",
+    # cache ops (host-coherent nops; dcbz zeroes)
+    598: "sync", 854: "eieio", 86: "dcbf", 54: "dcbst",
+    278: "dcbt", 246: "dcbtst", 982: "icbi", 470: "dcbi",
+    1014: "dcbz",
+    19: "mfcr", 144: "mtcrf", 339: "mfspr", 467: "mtspr",
 }
-# XO forms whose OE variant (xo + 512) records overflow: unsupported in v1.
+# XO forms whose OE variant (xo + 512) records overflow: unsupported.
 _OE_FORMS = {"add", "subf", "neg", "mullw", "mulld",
-             "divw", "divwu", "divd", "divdu"}
+             "divw", "divwu", "divd", "divdu",
+             "addc", "adde", "subfc", "subfe",
+             "addze", "subfze", "addme", "subfme"}
 _RC_FORMS = {"add", "subf", "and", "or", "xor", "nand", "nor", "eqv",
              "orc", "andc", "neg", "slw", "srw", "sraw", "srawi",
              "extsb", "extsh", "extsw", "cntlzw",
              "mullw", "mulhw", "mulhwu", "divw", "divwu",
-             "mulld", "divd", "divdu"}
+             "mulld", "divd", "divdu", "mulhd", "mulhdu",
+             "addc", "adde", "subfc", "subfe",
+             "addze", "subfze", "addme", "subfme",
+             "sld", "srd", "srad", "sradi", "cntlzd"}
 
 
 def _compile_op31(e, word, pc, rt, ra, rb):
@@ -509,9 +771,14 @@ def _compile_op31(e, word, pc, rt, ra, rb):
         base = _OP31.get(xo - 512)
         if base in _OE_FORMS:
             return f"{base} with OE (overflow recording) not implemented"
-        return f"op31 xo={xo} not in integer-core v1"
+        return f"op31 xo={xo} not implemented"
     if rc and name not in _RC_FORMS:
         return f"{name} with Rc/reserved bit set not implemented"
+    # Validate update forms before emitting anything (BRK invariant).
+    if name in ("lwzux", "lbzux", "stwux", "stbux", "lhzux", "sthux",
+                "lhaux", "ldux", "stdux",
+                "lfsux", "lfdux", "stfsux", "stfdux") and ra == 0:
+        return f"{name} with RA=0 is invalid"
 
     def record(dest_guest):
         e.store_gpr(8, dest_guest)
@@ -620,20 +887,1094 @@ def _compile_op31(e, word, pc, rt, ra, rb):
         else:
             _do_store(e, rt, size, byte_reversed=byte_reversed,
                       update=False, ra=ra)
+    elif name in ("addc", "adde", "subfc", "subfe",
+                  "addze", "subfze", "addme", "subfme"):
+        # PPC_ADD_CA forms (lift.py).  CA-in is preset into NZCV.C by
+        # cmp CAreg,#1 (C = CA), then adcs/sbcs; CA-out is NZCV.C.
+        e.load_gpr(9, ra)
+        if name in ("addc", "adde", "subfc", "subfe"):
+            e.load_gpr(10, rb)
+        if name in ("addme", "subfme"):
+            e.emit(a64_movn(10, 0))                      # x10 = -1
+        if name not in ("addc", "subfc"):
+            e.load_ctx32(11, CTX_XER)
+            e.emit(a64_ubfx(11, 11, XER_CA_BIT, 1))
+            e.emit(a64_cmp_imm(11, 1))                   # C = CA
+        if name == "addc":
+            e.emit(a64_reg(0xAB000000, 10, 9, 8))        # adds
+        elif name == "subfc":
+            e.emit(a64_reg(0xEB000000, 9, 10, 8))        # subs rb-ra
+        elif name == "adde":
+            e.emit(a64_reg(0xBA000000, 10, 9, 8))        # adcs
+        elif name == "subfe":
+            e.emit(a64_reg(0xFA000000, 9, 10, 8))        # sbcs rb-ra-1+CA
+        elif name == "addze":
+            e.emit(a64_reg(0xBA000000, XZR, 9, 8))       # adcs ra+CA
+        elif name == "subfze":
+            e.emit(a64_reg(0xFA000000, 9, XZR, 8))       # sbcs -ra-1+CA
+        elif name == "addme":
+            e.emit(a64_reg(0xBA000000, 10, 9, 8))        # adcs ra-1+CA
+        else:                                            # subfme
+            e.emit(a64_reg(0xFA000000, 9, 10, 8))        # sbcs -1-ra-1+CA
+        e.ca_from_flags()
+        record(rt)
+    elif name in ("mulhd", "mulhdu"):
+        e.load_gpr(9, ra)
+        e.load_gpr(10, rb)
+        base = 0x9B407C00 if name == "mulhd" else 0x9BC07C00
+        e.emit(a64_reg(base, 10, 9, 8))                  # smulh/umulh
+        record(rt)
+    elif name in ("sld", "srd", "srad"):
+        # Count is rb & 127; >= 64 yields 0 (sign fill for srad).
+        e.load_gpr(9, rt)
+        e.load_gpr(10, rb)
+        e.emit(a64_ubfx(10, 10, 0, 7))
+        e.emit(a64_cmp_imm(10, 64))
+        skip = e.emit(A64_NOP)
+        e.words[skip] = a64_b_cond(COND_CC, 12)          # b.lo normal
+        if name == "srad":
+            e.emit(a64_asr_imm(8, 9, 63))
+        else:
+            e.emit(a64_movz(8, 0))
+        done = e.emit(A64_NOP)
+        e.words[done] = a64_b(8)
+        base = {"sld": 0x9AC02000, "srd": 0x9AC02400,
+                "srad": 0x9AC02800}[name]                # lslv/lsrv/asrv
+        e.emit(a64_reg(base, 10, 9, 8))
+        record(ra)
+    elif name == "sradi":
+        sh = rb | ((word & 2) << 4)                      # sh bit5 = bit1
+        e.load_gpr(9, rt)
+        e.emit(a64_asr_imm(8, 9, sh))
+        record(ra)
+    elif name == "cntlzd":
+        e.load_gpr(9, rt)
+        e.emit(0xDAC01000 | 9 << 5 | 8)                  # clz x8, x9
+        record(ra)
+    elif name in ("lwzux", "lbzux", "stwux", "stbux", "lhzux", "sthux",
+                  "lhaux", "ldx", "ldux", "stdx", "stdux", "lwax",
+                  "ldbrx", "stdbrx"):
+        table = {"lwzux": (4, True, False, True), "lbzux": (1, True, False, True),
+                 "stwux": (4, False, False, True), "stbux": (1, False, False, True),
+                 "lhzux": (2, True, False, True), "sthux": (2, False, False, True),
+                 "lhaux": (2, True, True, True),
+                 "ldx": (8, True, False, False), "ldux": (8, True, False, True),
+                 "stdx": (8, False, False, False), "stdux": (8, False, False, True),
+                 "lwax": (4, True, True, False)}
+        _ea_indexed(e, ra, rb)
+        if name in ("ldbrx", "stdbrx"):                  # little-endian
+            if name == "ldbrx":
+                _do_load(e, rt, 8, False, True, False, ra)
+            else:
+                _do_store(e, rt, 8, True, False, ra)
+        else:
+            size, is_load, sext, update = table[name]
+            if is_load:
+                _do_load(e, rt, size, sext, False, update, ra)
+            else:
+                _do_store(e, rt, size, False, update, ra)
+    elif name in ("lfsx", "lfsux", "lfdx", "lfdux",
+                  "stfsx", "stfsux", "stfdx", "stfdux", "stfiwx"):
+        _ea_indexed(e, ra, rb)
+        _fp_load_store(e, name, rt, update=name.endswith("ux"), ra=ra)
+    elif name in ("lvx", "stvx", "lvxl", "stvxl", "lvebx", "lvehx",
+                  "lvewx", "stvebx", "stvehx", "stvewx", "lvsl", "lvsr",
+                  "lvlx", "lvrx", "stvlx", "stvrx",
+                  "lvlxl", "lvrxl", "stvlxl", "stvrxl"):
+        _vec_load_store(e, name, rt, ra, rb)
+    elif name == "dcbz":
+        _ea_indexed(e, ra, rb)
+        e.emit(a64_mov_reg(13, 15))                      # EA32
+        e.emit(a64_lsr_imm(13, 13, 5))
+        e.emit(a64_lsl_imm(13, 13, 5))                   # ea & ~31
+        e.emit(a64_reg(0x8B000000, 13, BASE_REG, 13))
+        for off in (0, 8, 16, 24):
+            e.emit(a64_str_imm(XZR, 13, off))
+    elif name in ("sync", "eieio", "dcbf", "dcbst", "dcbt", "dcbtst",
+                  "icbi", "dcbi"):
+        e.emit(A64_NOP)                                  # host-coherent
     elif name == "mfcr":
         e.load_ctx32(8, CTX_CR)
         e.store_gpr(8, rt)
+    elif name == "mtcrf":
+        fxm = (word >> 12) & 0xFF
+        mask = 0
+        for i in range(8):
+            if fxm & (1 << (7 - i)):
+                mask |= 0xF << (28 - i * 4)
+        e.load_gpr(8, rt)
+        e.load_ctx32(9, CTX_CR)
+        e.materialize(10, mask)
+        e.emit(a64_reg(0x8A000000, 10, 8, 8, sf=0))      # and w8, w8, w10
+        e.emit(a64_reg(0x8A200000, 10, 9, 9, sf=0))      # bic w9, w9, w10
+        e.emit(a64_reg(0xAA000000, 8, 9, 9, sf=0))       # orr w9, w9, w8
+        e.store_ctx32(9, CTX_CR)
     elif name in ("mfspr", "mtspr"):
         spr = (((word >> 11) & 31) << 5) | ((word >> 16) & 31)
+        if spr == 256:                                   # VRSAVE: no effect
+            if name == "mfspr":
+                e.emit(a64_movz(8, 0))
+                e.store_gpr(8, rt)
+            else:
+                e.emit(A64_NOP)
+            return None
         offset = {8: CTX_LR, 9: CTX_CTR}.get(spr)
-        if offset is None:
-            return f"{name} spr={spr} not in integer-core v1 (only lr/ctr)"
+        if offset is None and spr != 1:                  # 1 = XER
+            return f"{name} spr={spr} not implemented (only lr/ctr/xer/vrsave)"
         if name == "mfspr":
-            e.load_ctx64(8, offset)
+            if spr == 1:
+                e.load_ctx32(8, CTX_XER)
+            else:
+                e.load_ctx64(8, offset)
             e.store_gpr(8, rt)
         else:
             e.load_gpr(8, rt)
-            e.store_ctx64(8, offset)
+            if spr == 1:
+                e.store_ctx32(8, CTX_XER)
+            else:
+                e.store_ctx64(8, offset)
+    return None
+
+
+# --- scalar FPU ---------------------------------------------------------------
+# Host FP scratch: d0/s0 result, d1 fra, d2 frb, d3 frc.  Guest f[] are
+# doubles in ctx; single-precision A-form computes in S regs (operands
+# rounded to float first, result widened back), mirroring lift.py's
+# (double)(float)(expr) for the normal case where operands are exact
+# singles.  Scalar FPU does not flush denormals.
+
+def _fp_load_store(e, name, frt, update, ra):
+    """FP load/store with host address in x14, EA32 in x15."""
+    if name.startswith("lfs"):
+        e.emit(a64_ldr_reg(8, 14, XZR, 4))
+        e.emit(0x5AC00800 | 8 << 5 | 8)                  # rev w8, w8
+        e.emit(a64_fp2(0x1E270000, 8, 0))                # fmov s0, w8
+        e.emit(a64_fp2(0x1E22C000, 0, 0))                # fcvt d0, s0
+        e.store_f(0, frt)
+    elif name.startswith("lfd"):
+        e.emit(a64_ldr_reg(8, 14, XZR, 8))
+        e.emit(0xDAC00C00 | 8 << 5 | 8)                  # rev x8, x8
+        e.emit(a64_fp2(0x9E670000, 8, 0))                # fmov d0, x8
+        e.store_f(0, frt)
+    elif name.startswith("stfs"):
+        e.load_f(0, frt)
+        e.emit(a64_fp2(0x1E624000, 0, 0))                # fcvt s0, d0
+        e.emit(a64_fp2(0x1E260000, 0, 8))                # fmov w8, s0
+        e.emit(0x5AC00800 | 8 << 5 | 8)                  # rev w8, w8
+        e.emit(a64_str_reg(8, 14, XZR, 4))
+    elif name == "stfiwx":
+        e.load_f(0, frt)
+        e.emit(a64_fp2(0x9E660000, 0, 8))                # fmov x8, d0
+        e.emit(0x5AC00800 | 8 << 5 | 8)                  # rev w8, w8 (low32)
+        e.emit(a64_str_reg(8, 14, XZR, 4))
+    else:                                                # stfd*
+        e.load_f(0, frt)
+        e.emit(a64_fp2(0x9E660000, 0, 8))                # fmov x8, d0
+        e.emit(0xDAC00C00 | 8 << 5 | 8)                  # rev x8, x8
+        e.emit(a64_str_reg(8, 14, XZR, 8))
+    if update:
+        e.store_gpr(15, ra)
+
+
+_FP_D_FORM = {48: "lfs", 49: "lfsu", 50: "lfd", 51: "lfdu",
+              52: "stfs", 53: "stfsu", 54: "stfd", 55: "stfdu"}
+
+_FP_A = {18: "fdiv", 20: "fsub", 21: "fadd", 22: "fsqrt", 23: "fsel",
+         24: "fre", 25: "fmul", 26: "frsqrte", 28: "fmsub",
+         29: "fmadd", 30: "fnmsub", 31: "fnmadd"}
+
+_FP_X = {0: "fcmpu", 32: "fcmpo", 12: "frsp", 14: "fctiw",
+         15: "fctiwz", 40: "fneg", 72: "fmr", 136: "fnabs",
+         264: "fabs", 814: "fctid", 815: "fctidz", 846: "fcfid",
+         583: "mffs", 38: "mtfsb1", 70: "mtfsb0", 134: "mtfsfi",
+         711: "mtfsf", 64: "mcrfs"}
+
+
+def _compile_fp(e, word, op, frt, fra, frb):
+    """op59 single / op63 double A-form + op63 X-form (lift _decode_fp)."""
+    rc = word & 1
+    frc = (word >> 6) & 31
+    xo_a = (word >> 1) & 31
+    xo_x = (word >> 1) & 0x3FF
+    # X-form first: fneg xo_x=40 has xo_a=20, colliding with fsub.
+    if op == 63 and xo_x in _FP_X:
+        name = _FP_X[xo_x]
+        if name in ("mtfsf", "mcrfs"):
+            return f"{name} not implemented (FPSCR field move)"
+        if name in ("fcmpu", "fcmpo"):
+            bf = (word >> 23) & 7
+            e.load_f(1, fra)
+            e.load_f(2, frb)
+            e.emit(a64_fp3(0x1E602000, 2, 1, 0))         # fcmp d1, d2
+            # LT is MI (N=1 only): cond LT would also fire unordered.
+            e.emit(a64_cset(11, COND_MI))
+            e.emit(a64_cset(12, COND_GT))
+            e.emit(a64_cset(13, COND_EQ))
+            e.emit(a64_cset(14, COND_VS))                # unordered
+            e.emit(a64_lsl_imm(11, 11, 3))
+            e.emit(a64_lsl_imm(12, 12, 2))
+            e.emit(a64_lsl_imm(13, 13, 1))
+            e.emit(a64_reg(0xAA000000, 12, 11, 11))
+            e.emit(a64_reg(0xAA000000, 13, 11, 11))
+            e.emit(a64_reg(0xAA000000, 14, 11, 11))
+            e.insert_cr_field(bf)                        # no SO (PPC_FCMP)
+            return None
+        if name == "mffs":
+            e.load_ctx32(8, CTX_FPSCR)
+            e.emit(a64_fp2(0x9E670000, 8, 0))            # fmov d0, x8
+            e.store_f(0, frt)
+        elif name in ("mtfsb0", "mtfsb1"):
+            bt = (word >> 21) & 31
+            bit = 1 << (31 - bt)
+            e.load_ctx32(8, CTX_FPSCR)
+            e.materialize(9, bit if name == "mtfsb1" else (~bit) & 0xFFFFFFFF)
+            base = 0xAA000000 if name == "mtfsb1" else 0x8A000000
+            e.emit(a64_reg(base, 9, 8, 8, sf=0))         # orr/and w8
+            e.store_ctx32(8, CTX_FPSCR)
+        elif name == "mtfsfi":
+            bf = (word >> 23) & 7
+            imm = (word >> 12) & 15
+            shift = 28 - bf * 4
+            e.load_ctx32(8, CTX_FPSCR)
+            e.materialize(9, (~(0xF << shift)) & 0xFFFFFFFF)
+            e.emit(a64_reg(0x8A000000, 9, 8, 8, sf=0))
+            e.materialize(9, imm << shift)
+            e.emit(a64_reg(0xAA000000, 9, 8, 8, sf=0))
+            e.store_ctx32(8, CTX_FPSCR)
+        else:
+            e.load_f(2, frb)
+            if name == "frsp":
+                e.emit(a64_fp2(0x1E624000, 2, 0))        # fcvt s0, d2
+                e.emit(a64_fp2(0x1E22C000, 0, 0))        # fcvt d0, s0
+            elif name in ("fctiw", "fctiwz"):
+                # lift: (int64)(int32)llrint/trunc.  ARM fcvtzs w
+                # saturates on overflow where the C cast wraps/UB;
+                # saturating is the documented divergence.
+                if name == "fctiw":
+                    e.emit(a64_fp2(0x1E644000, 2, 2))    # frintn d2, d2
+                e.emit(a64_fp2(0x1E780000, 2, 8))        # fcvtzs w8, d2
+                e.emit(0x93407C00 | 8 << 5 | 8)          # sxtw x8, w8
+                e.emit(a64_fp2(0x9E670000, 8, 0))        # fmov d0, x8
+            elif name in ("fctid", "fctidz"):
+                if name == "fctid":
+                    e.emit(a64_fp2(0x1E644000, 2, 2))    # frintn d2, d2
+                e.emit(a64_fp2(0x9E780000, 2, 8))        # fcvtzs x8, d2
+                e.emit(a64_fp2(0x9E670000, 8, 0))        # fmov d0, x8
+            elif name == "fcfid":
+                e.emit(a64_fp2(0x9E660000, 2, 8))        # fmov x8, d2
+                e.emit(a64_fp2(0x9E620000, 8, 0))        # scvtf d0, x8
+            elif name == "fmr":
+                e.emit(a64_fp2(0x1E604000, 2, 0))        # fmov d0, d2
+            elif name == "fneg":
+                e.emit(a64_fp2(0x1E614000, 2, 0))
+            elif name == "fabs":
+                e.emit(a64_fp2(0x1E60C000, 2, 0))
+            else:                                        # fnabs
+                e.emit(a64_fp2(0x1E60C000, 2, 0))        # fabs d0, d2
+                e.emit(a64_fp2(0x1E614000, 0, 0))        # fneg d0, d0
+            e.store_f(0, frt)
+        if rc:
+            e.cr1_from_fpscr()
+        return None
+
+    if xo_a not in _FP_A:
+        return f"fp op{op} xo_a={xo_a} not implemented"
+    name = _FP_A[xo_a]
+    single = op == 59
+    # Operand regs: 1=fra, 2=frb, 3=frc (only those the form uses).
+    need = {"fadd": (1, 2), "fsub": (1, 2), "fdiv": (1, 2),
+            "fmul": (1, 3), "fmadd": (1, 2, 3), "fmsub": (1, 2, 3),
+            "fnmadd": (1, 2, 3), "fnmsub": (1, 2, 3),
+            "fsel": (1, 2, 3), "fsqrt": (2,), "fre": (2,),
+            "frsqrte": (2,)}[name]
+    guest = {1: fra, 2: frb, 3: frc}
+    for reg in need:
+        e.load_f(reg, guest[reg])
+        if single:
+            e.emit(a64_fp2(0x1E624000, reg, reg))        # fcvt s, d
+    # Single forms clear bit22 (2-reg) / bit21 (fmadd family).
+    if name in ("fadd", "fsub", "fdiv", "fmul"):
+        base = {"fadd": 0x1E602800, "fsub": 0x1E603800,
+                "fdiv": 0x1E601800, "fmul": 0x1E600800}[name]
+        if single:
+            base &= ~0x400000
+        rm = 3 if name == "fmul" else 2
+        e.emit(a64_fp3(base, rm, 1, 0))
+    elif name in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
+        # PPC fmsub (a*c-b) is ARM fnmsub; PPC fnmsub (b-a*c) is ARM
+        # fmsub (clang-verified fma operand order).
+        base = {"fmadd": 0x1F400000, "fmsub": 0x1F608000,
+                "fnmadd": 0x1F600000, "fnmsub": 0x1F408000}[name]
+        if single:
+            base &= ~0x200000
+        e.emit(a64_fmadd(base, 3, 1, 2, 0))              # a*c +/- b
+    elif name == "fsel":
+        # fra >= 0 ? frc : frb; NaN compares unordered -> frb.
+        e.emit((0x1E202008 if single else 0x1E602008) | 1 << 5)  # fcmp #0
+        base = 0x1E200C00 if single else 0x1E600C00
+        e.emit(a64_fp3(base | COND_GE << 12, 2, 3, 0))   # fcsel ge
+    elif name == "fsqrt":
+        base = 0x1E21C000 if single else 0x1E61C000
+        e.emit(a64_fp2(base, 2, 0))
+    else:                                                # fre / frsqrte
+        # Exact reciprocal like lift.py (not the hardware estimate).
+        if name == "frsqrte":
+            base = 0x1E21C000 if single else 0x1E61C000
+            e.emit(a64_fp2(base, 2, 2))                  # fsqrt frb
+        e.emit((0x1E2E1000 if single else 0x1E6E1000) | 1)  # fmov 1.0
+        base = 0x1E201800 if single else 0x1E601800
+        e.emit(a64_fp3(base, 2, 1, 0))                   # fdiv 1/frb
+    if single:
+        e.emit(a64_fp2(0x1E22C000, 0, 0))                # fcvt d0, s0
+    e.store_f(0, frt)
+    if rc:
+        e.cr1_from_fpscr()
+    return None
+
+
+# --- vector loads/stores --------------------------------------------------------
+# Host NEON scratch v0-v5; GPR scratch x8-x17 (x14 host addr, x15 EA32
+# from _ea_indexed).  Alignment is applied to EA32, never to the host
+# address, so no assumption about guest base alignment.
+
+def _ea_aligned_host(e, bits):
+    """x13 = base + (EA32 & ~((1<<bits)-1))."""
+    e.emit(a64_mov_reg(13, 15))
+    e.emit(a64_lsr_imm(13, 13, bits))
+    e.emit(a64_lsl_imm(13, 13, bits))
+    e.emit(a64_reg(0x8B000000, 13, BASE_REG, 13))
+
+
+def _vec_pattern(e, rd=0):
+    """rd = byte pattern 0,1,...,15 (lvsl base / shift index base)."""
+    e.materialize(8, 0x0706050403020100)
+    e.emit(a64_ins_gpr(rd, 0, 8, "d"))
+    e.materialize(8, 0x0F0E0D0C0B0A0908)
+    e.emit(a64_ins_gpr(rd, 1, 8, "d"))
+
+
+def _vec_load_store(e, name, vd, ra, rb):
+    _ea_indexed(e, ra, rb)
+    ctx_off = CTX_VR + vd * 16
+    if name in ("lvx", "lvxl", "lvx128", "lvxl128"):
+        _ea_aligned_host(e, 4)
+        e.emit(a64_ldr_fp_imm(0, 13, 0, "q"))
+        e.emit(a64_fp2(0x6E200800, 0, 0))                # rev32.16b
+        e.store_vr(0, vd)
+    elif name in ("stvx", "stvxl", "stvx128", "stvxl128"):
+        e.load_vr(0, vd)
+        e.emit(a64_fp2(0x6E200800, 0, 0))                # rev32.16b
+        _ea_aligned_host(e, 4)
+        e.emit(a64_str_fp_imm(0, 13, 0, "q"))
+    elif name in ("lvsl", "lvsr", "lvsl128", "lvsr128"):
+        _vec_pattern(e, 0)                               # clobbers x8
+        e.emit(a64_ubfx(8, 15, 0, 4))                    # sh = ea & 15
+        if name.startswith("lvsr"):
+            e.emit(a64_add_imm(9, XZR, 16))
+            e.emit(a64_reg(0xCB000000, 8, 9, 8))         # 16 - sh
+        e.emit(a64_dup_gpr(1, 8, "b"))
+        e.emit(a64_neon3(0x4E208400, "b", 1, 0, 0))      # add.16b
+        e.store_vr(0, vd)
+    elif name in ("lvebx", "stvebx", "lvehx", "stvehx",
+                  "lvewx", "stvewx", "lvewx128", "stvewx128"):
+        size = 1 if "eb" in name else 2 if "eh" in name else 4
+        shift = {1: 0, 2: 1, 4: 2}[size]
+        # Lane index in ctx: byte ea&15, half (ea>>1)&7, word (ea>>2)&3.
+        e.emit(a64_ubfx(8, 15, shift, 4 - shift))
+        if shift:
+            e.emit(a64_lsl_imm(8, 8, shift))
+        e.emit(a64_add_imm(8, 8, ctx_off))               # ctx byte offset
+        if size == 1:
+            host = 14
+        else:
+            _ea_aligned_host(e, shift)
+            host = 13
+        if name.startswith("lv"):
+            e.emit(a64_ldr_reg(9, host, XZR, size))
+            if size == 4:
+                e.emit(0x5AC00800 | 9 << 5 | 9)          # rev w9
+            elif size == 2:
+                e.emit(0x5AC00400 | 9 << 5 | 9)          # rev16 w9
+            e.emit(a64_str_reg(9, CTX_REG, 8, size))
+        else:
+            e.emit(a64_ldr_reg(9, CTX_REG, 8, size))
+            if size == 4:
+                e.emit(0x5AC00800 | 9 << 5 | 9)
+            elif size == 2:
+                e.emit(0x5AC00400 | 9 << 5 | 9)
+            e.emit(a64_str_reg(9, host, XZR, size))
+    else:
+        # Partial lvlx/lvrx/stvlx/stvrx (+128/LRU spellings), per
+        # Translator.swift: sh = ea & 15.  Left forms touch guest
+        # bytes ea..block-end <-> register bytes 0..15-sh; right
+        # forms touch block-start..ea-1 <-> register bytes
+        # 16-sh..15.  Loads zero the rest.  Every byte is
+        # conditional: nothing outside the range is read or written.
+        left = "lvlx" in name or "stvlx" in name
+        is_load = name.startswith("lv")
+        e.emit(a64_ubfx(16, 15, 0, 4))                   # sh
+        e.emit(a64_add_imm(17, XZR, 16))
+        e.emit(a64_reg(0xCB000000, 16, 17, 17))          # x17 = 16 - sh
+        if not left:
+            e.emit(a64_add_imm(13, 14, 16, sub=True))    # host ea - 16
+        for i in range(16):
+            # Skip condition on x17 (=16-sh) vs i.
+            e.emit(a64_cmp_imm(17, i))
+            skip = e.emit(A64_NOP)
+            if is_load:
+                src = 14 if left else 13
+                e.emit(a64_ldrb_imm(8, src, i))
+                done = e.emit(A64_NOP)
+                e.words[done] = a64_b(8)
+                e.patch_cond(skip, COND_LS if left else COND_HI)
+                e.emit(a64_movz(8, 0))
+                e.emit(a64_strb_imm(8, CTX_REG, ctx_off + i))
+            else:
+                e.emit(a64_ldrb_imm(8, CTX_REG, ctx_off + i))
+                dst = 14 if left else 13
+                e.emit(a64_strb_imm(8, dst, i))
+                e.patch_cond(skip, COND_LS if left else COND_HI)
+    return None
+
+
+# --- VMX128 / AltiVec -----------------------------------------------------------
+# Host NEON scratch: v0 result, v1 va, v2 vb, v3 vc/index/count,
+# v4/v5 temps.  FP arithmetic/converts/rounding/recip/max-min/madd/
+# msum run under FPCR.FZ (denormal flush, PPC_FLUSHF inputs+result);
+# compares and integer ops do not.
+
+_VEC_FP3 = {"vaddfp": 0x4E20D400, "vsubfp": 0x4EA0D400,
+            "vmulfp": 0x6E20DC00, "vmaxfp": 0x4E20F400,
+            "vminfp": 0x4EA0F400}
+_VEC_LOGIC = {"vand": 0x4E201C00, "vor": 0x4EA01C00, "vxor": 0x6E201C00,
+              "vandc": 0x4E601C00, "vnor": 0x4EE01C00}
+_VEC_SAT = {  # name: (base, size, saturating add/sub -> VSCR)
+    "vaddubs": (0x6E200C00, "b", True), "vadduhs": (0x6E200C00, "h", True),
+    "vadduws": (0x6E200C00, "w", True), "vaddsbs": (0x4E200C00, "b", True),
+    "vaddshs": (0x4E200C00, "h", True), "vaddsws": (0x4E200C00, "w", True),
+    "vsububs": (0x6E202C00, "b", True), "vsubuhs": (0x6E202C00, "h", True),
+    "vsubuws": (0x6E202C00, "w", True), "vsubsbs": (0x4E202C00, "b", True),
+    "vsubshs": (0x4E202C00, "h", True), "vsubsws": (0x4E202C00, "w", True),
+    "vmaxub": (0x6E206400, "b", False), "vmaxuh": (0x6E206400, "h", False),
+    "vmaxuw": (0x6E206400, "w", False), "vmaxsb": (0x4E206400, "b", False),
+    "vmaxsh": (0x4E206400, "h", False), "vmaxsw": (0x4E206400, "w", False),
+    "vminub": (0x6E206C00, "b", False), "vminuh": (0x6E206C00, "h", False),
+    "vminuw": (0x6E206C00, "w", False), "vminsb": (0x4E206C00, "b", False),
+    "vminsh": (0x4E206C00, "h", False), "vminsw": (0x4E206C00, "w", False),
+    "vavgub": (0x6E201400, "b", False), "vavguh": (0x6E201400, "h", False),
+    "vavguw": (0x6E201400, "w", False), "vavgsb": (0x4E201400, "b", False),
+    "vavgsh": (0x4E201400, "h", False), "vavgsw": (0x4E201400, "w", False),
+}
+_VEC_PACKS = {"vpkuhum", "vpkuwum", "vpkuhus", "vpkuwus",
+              "vpkshus", "vpkswus", "vpkshss", "vpkswss"}
+
+
+def _vec_bin(e, base, vd, va, vb, flush=False):
+    e.load_vr(1, va)
+    e.load_vr(2, vb)
+    if flush:
+        e.fz_on()
+    e.emit(a64_fp3(base, 2, 1, 0))
+    if flush:
+        e.fz_off()
+    e.store_vr(0, vd)
+
+
+def _vec_pack(e, name, vd, va, vb):
+    """Pack va -> low half, vb -> high half (lift _pack_c order)."""
+    half = name[4] in "h"          # vpku h um / vpk s h us: src halfwords
+    size_bit = 0 if half else 1 << 22   # xtn dest .8b vs .4h
+    modulo = name.endswith("um") or name.endswith("um128")
+    signed_src = name[3] == "s"
+    unsigned_dst = name[5] == "u"
+    if modulo:
+        lo, hi = 0x0E212800, 0x4E212800          # xtn / xtn2
+    elif unsigned_dst and signed_src:
+        lo, hi = 0x2E212800, 0x6E212800          # sqxtun / sqxtun2
+    elif unsigned_dst:
+        lo, hi = 0x2E214800, 0x6E214800          # uqxtn / uqxtn2
+    else:
+        lo, hi = 0x0E214800, 0x4E214800          # sqxtn / sqxtn2
+    e.load_vr(1, va)
+    e.load_vr(2, vb)
+    e.emit(a64_fp2(lo | size_bit, 1, 0))
+    e.emit(a64_fp2(hi | size_bit, 2, 0))
+    e.store_vr(0, vd)
+
+
+def _vec_convert(e, name, vd, vb, scale):
+    """vcfux/vcfsx/vctuxs/vctsxs + 128 spellings, under FZ."""
+    e.load_vr(2, vb)
+    e.fz_on()
+    if name in ("vcfux", "vcuxwfp128"):
+        base, fixed = 0x6E21D800, 0x6F00E400     # ucvtf
+    elif name in ("vcfsx", "vcsxwfp128"):
+        base, fixed = 0x4E21D800, 0x4F00E400     # scvtf
+    elif name in ("vctuxs", "vcfpuxws128"):
+        base, fixed = 0x6EA1B800, 0x6F00FC00     # fcvtzu
+    else:
+        base, fixed = 0x4EA1B800, 0x4F00FC00     # fcvtzs
+    if scale:
+        e.emit(a64_fcvt_fixed(fixed, scale, 2, 0))
+    else:
+        e.emit(a64_fp2(base, 2, 0))
+    e.fz_off()
+    e.store_vr(0, vd)
+
+
+def _vec_unary_fp(e, name, vd, vb):
+    """Rounding / reciprocal family, under FZ."""
+    e.load_vr(2, vb)
+    e.fz_on()
+    if name in ("vrfin", "vrfin128"):
+        e.emit(a64_fp2(0x4E218800, 2, 0))        # frintn.4s
+    elif name in ("vrfiz", "vrfiz128"):
+        e.emit(a64_fp2(0x4EA19800, 2, 0))        # frintz.4s
+    elif name in ("vrfip", "vrfip128"):
+        e.emit(a64_fp2(0x4EA18800, 2, 0))        # frintp.4s
+    elif name in ("vrfim", "vrfim128"):
+        e.emit(a64_fp2(0x4E219800, 2, 0))        # frintm.4s
+    else:                                        # vrefp / vrsqrtefp
+        if "rsqrte" in name:
+            e.emit(a64_fp2(0x6EA1F800, 2, 2))    # fsqrt.4s
+        e.emit(0x4F03F600 | 4)                   # fmov v4.4s, #1.0
+        e.emit(a64_fp3(0x6E20FC00, 2, 4, 0))     # fdiv.4s
+    e.fz_off()
+    e.store_vr(0, vd)
+
+
+def _vec_compare(e, base, size, vd, va, vb, dotted):
+    e.load_vr(1, va)
+    e.load_vr(2, vb)
+    if size == "s":
+        e.emit(a64_fp3(base, 2, 1, 0))
+    else:
+        e.emit(a64_neon3(base, size, 2, 1, 0))
+    e.store_vr(0, vd)
+    if dotted:
+        e.cr6_from_v0()
+
+
+def _vec_shift_count(e, vb, size):
+    """v3 = vb lanes masked to the element shift count; v1 = va loaded
+    by caller.  Returns element bit width."""
+    bits = {"b": 8, "h": 16, "w": 32}[size]
+    e.load_vr(2, vb)
+    e.emit(a64_movz(8, bits - 1))
+    e.emit(a64_dup_gpr(4, 8, size))
+    e.emit(a64_fp3(0x4E201C00, 4, 2, 3))         # and (count mask)
+    return bits
+
+
+def _vec_elem_shift(e, name, vd, va, vb):
+    size = name[-1]                              # b/h/w
+    e.load_vr(1, va)
+    _vec_shift_count(e, vb, size)
+    if name.startswith("vsl"):
+        e.emit(a64_neon3(0x6E204400, size, 3, 1, 0))   # ushl
+    else:
+        e.emit(a64_neon3(0x6E20B800, size, 0, 3, 3))   # neg count
+        base = 0x4E204400 if "sra" in name else 0x6E204400
+        e.emit(a64_neon3(base, size, 3, 1, 0))         # sshl/ushl
+    e.store_vr(0, vd)
+
+
+def _vec_rotate(e, vd, va, vb, size):
+    bits = {"b": 8, "h": 16, "w": 32}[size]
+    e.load_vr(1, va)
+    _vec_shift_count(e, vb, size)
+    e.emit(a64_neon3(0x6E204400, size, 3, 1, 0))       # ushl left
+    e.emit(a64_movz(8, bits))
+    e.emit(a64_dup_gpr(4, 8, size))
+    e.emit(a64_neon3(0x6E208400, size, 4, 3, 3))       # sub count-bits
+    e.emit(a64_neon3(0x6E204400, size, 3, 1, 4))       # ushl right part
+    e.emit(a64_fp3(0x4EA01C00, 4, 0, 0))               # orr.16b
+    e.store_vr(0, vd)
+
+
+def _vec_whole_shift(e, name, vd, va, vb):
+    """vsl/vsr (bit shift by vb.b[15]&7) and vslo/vsro (octet shift
+    by vb.b[15]&15), Translator.swift b[] formulas."""
+    e.load_vr(1, va)
+    e.load_vr(2, vb)
+    if name in ("vslo", "vsro"):
+        _vec_pattern(e, 4)                               # clobbers x8
+        e.emit(a64_umov(8, 2, "b", 15))
+        e.emit(a64_ubfx(8, 8, 0, 4))                    # sh & 15
+        e.emit(a64_dup_gpr(3, 8, "b"))
+        base = 0x4E208400 if name == "vslo" else 0x6E208400
+        e.emit(a64_neon3(base, "b", 3, 4, 3))         # idx = pat +/- sh
+        # tbl gives 0 for index >= 16: exactly the zero fill.
+        e.emit(a64_tbl(0, 1, 3, two_regs=False))
+    elif name == "vsl":
+        e.emit(a64_umov(8, 2, "b", 15))
+        e.emit(a64_ubfx(8, 8, 0, 3))                    # sh & 7
+        e.emit(a64_dup_gpr(3, 8, "b"))
+        e.emit(a64_add_imm(9, 8, 8, sub=True))          # sh - 8
+        e.emit(a64_dup_gpr(4, 9, "b"))
+        e.emit(a64_movi_zero(5))
+        e.emit(a64_ext(5, 1, 5, 1))                     # neighbour bytes
+        e.emit(a64_neon3(0x6E204400, "b", 4, 5, 5))     # ushl neighbour
+        e.emit(a64_neon3(0x6E204400, "b", 3, 1, 0))     # ushl va
+        e.emit(a64_fp3(0x4EA01C00, 5, 0, 0))            # orr
+    else:                                                # vsr
+        e.emit(a64_umov(8, 2, "b", 15))
+        e.emit(a64_ubfx(8, 8, 0, 3))
+        e.emit(a64_reg(0xCB000000, 8, XZR, 9))          # -sh
+        e.emit(a64_dup_gpr(3, 9, "b"))
+        e.emit(a64_add_imm(9, XZR, 8))
+        e.emit(a64_reg(0xCB000000, 8, 9, 9))            # 8 - sh
+        e.emit(a64_dup_gpr(4, 9, "b"))
+        e.emit(a64_movi_zero(5))
+        e.emit(a64_ext(5, 5, 1, 15))                    # neighbour bytes
+        e.emit(a64_neon3(0x6E204400, "b", 4, 5, 5))
+        e.emit(a64_neon3(0x6E204400, "b", 3, 1, 0))
+        e.emit(a64_fp3(0x4EA01C00, 5, 0, 0))
+    e.store_vr(0, vd)
+
+
+def _compile_vmx(e, word, op, rt, ra, rb):
+    vd128 = rt | (((word >> 2) & 3) << 5)
+    va128 = ra | (((word >> 10) & 1) << 6) | (((word >> 5) & 1) << 5)
+    vb128 = rb | ((word & 3) << 5)
+
+    if op == 4 and (word & 3) == 3:
+        # VMX128 load/store.  Store XOs are the Translator.swift
+        # corrected mapping (stvx128=0x1C, stvxl128=0x3C,
+        # stvewx128=0x18); lift.py's old keys were wrong.  Unknown
+        # XO falls through to the AltiVec decoder (VA forms such as
+        # vperm have low bits 11).
+        xo = (word >> 4) & 0x7F
+        names = {0x00: "lvsl128", 0x04: "lvsr128", 0x08: "lvewx128",
+                 0x0C: "lvx128", 0x2C: "lvxl128", 0x40: "lvlx128",
+                 0x44: "lvrx128", 0x60: "lvlxl128", 0x64: "lvrxl128",
+                 0x1C: "stvx128", 0x3C: "stvxl128", 0x18: "stvewx128",
+                 0x50: "stvlx128", 0x54: "stvrx128",
+                 0x70: "stvlxl128", 0x74: "stvrxl128"}
+        if xo in names:
+            return _vec_load_store(e, names[xo], vd128, ra, rb)
+    if op in (5, 6):
+        return _compile_vmx128(e, word, op, ra, vd128, va128, vb128)
+    if op == 4 and (word >> 4) & 1:
+        # vsldoi128 (marker bit4; AltiVec forms below have bit4=0)
+        shb = (word >> 6) & 15
+        e.load_vr(1, va128)
+        e.load_vr(2, vb128)
+        e.emit(a64_ext(0, 1, 2, shb))
+        e.store_vr(0, vd128)
+        return None
+
+    # --- standard AltiVec op4 ---
+    xo = word & 0x7FF
+    vd, va, vb = rt, ra, rb
+    vc = (word >> 6) & 31
+    va_form = word & 0x3F
+
+    if xo in (10, 74, 1034, 1098):               # vaddfp/vsubfp/vmaxfp/vminfp
+        name = {10: "vaddfp", 74: "vsubfp",
+                1034: "vmaxfp", 1098: "vminfp"}[xo]
+        _vec_bin(e, _VEC_FP3[name], vd, va, vb, flush=True)
+        return None
+    logic = {1028: "vand", 1156: "vor", 1220: "vxor",
+             1092: "vandc", 1284: "vnor"}
+    if xo in logic:
+        if xo == 1284:                           # vnor = ~(va|vb)
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.emit(a64_fp3(0x4EA01C00, 2, 1, 0))       # orr
+            e.emit(a64_fp2(0x6E205800, 0, 0))          # mvn
+            e.store_vr(0, vd)
+        else:
+            _vec_bin(e, _VEC_LOGIC[logic[xo]], vd, va, vb)
+        return None
+    int_bin = {0: ("b", 0x4E208400), 64: ("h", 0x4E208400),
+               128: ("w", 0x4E208400), 1024: ("b", 0x6E208400),
+               1088: ("h", 0x6E208400), 1152: ("w", 0x6E208400)}
+    if xo in int_bin:                            # vaddubm..vsubuwm (modulo)
+        size, base = int_bin[xo]
+        e.load_vr(1, va)
+        e.load_vr(2, vb)
+        e.emit(a64_neon3(base, size, 2, 1, 0))
+        e.store_vr(0, vd)
+        return None
+    merge = {12: ("b", False), 268: ("b", True), 76: ("h", False),
+             332: ("h", True), 140: ("w", False), 396: ("w", True)}
+    if xo in merge:                              # vmrgh*/vmrgl* = zip1/zip2
+        size, high = merge[xo]
+        e.load_vr(1, va)
+        e.load_vr(2, vb)
+        base = 0x4E007800 if high else 0x4E003800
+        e.emit(a64_neon3(base, size, 2, 1, 0))
+        e.store_vr(0, vd)
+        return None
+    if xo in (652, 780, 844, 908, 524, 588):     # vsplt* element/immediate
+        if xo in (652, 524, 588):
+            size = {652: "w", 524: "b", 588: "h"}[xo]
+            idx = va & {"w": 3, "b": 15, "h": 7}[size]
+            e.load_vr(2, vb)
+            e.emit(a64_dup_elem(0, 2, size, idx))
+        else:
+            size = {780: "b", 844: "h", 908: "w"}[xo]
+            e.materialize(8, _sign(va, 5))
+            e.emit(a64_dup_gpr(0, 8, size))
+        e.store_vr(0, vd)
+        return None
+    conv = {778: "vcfux", 842: "vcfsx", 906: "vctuxs", 970: "vctsxs"}
+    if xo in conv:
+        _vec_convert(e, conv[xo], vd, vb, scale=va)
+        return None
+    unary = {522: "vrfin", 586: "vrfiz", 650: "vrfip", 714: "vrfim",
+             266: "vrefp", 330: "vrsqrtefp",
+             394: "vexptefp", 458: "vlogefp"}
+    if xo in unary:
+        if xo in (394, 458):
+            return f"{unary[xo]} not implemented"
+        _vec_unary_fp(e, unary[xo], vd, vb)
+        return None
+    vc_xo = xo & ~0x400
+    if vc_xo == 966:
+        return "vcmpbfp not implemented"
+    cmp_word = {198: 0x4E20E400, 454: 0x6E20E400, 710: 0x6EA0E400,
+                134: 0x6E208C00, 646: 0x6E203400, 902: 0x4E203400}
+    if vc_xo in cmp_word:                        # FP + word compares
+        size = "s" if vc_xo in (198, 454, 710) else "w"
+        _vec_compare(e, cmp_word[vc_xo], size, vd, va, vb,
+                     dotted=bool(xo & 0x400))
+        return None
+    cmp_bh = {6: ("b", 0x6E208C00), 70: ("h", 0x6E208C00),
+              518: ("b", 0x6E203400), 582: ("h", 0x6E203400),
+              774: ("b", 0x4E203400), 838: ("h", 0x4E203400)}
+    if vc_xo in cmp_bh:                          # byte/half compares
+        size, base = cmp_bh[vc_xo]
+        _vec_compare(e, base, size, vd, va, vb, dotted=bool(xo & 0x400))
+        return None
+    if va_form in (42, 43, 44, 46, 47):          # VA form
+        if va_form == 46:                        # vmaddfp va*vc+vb
+            e.load_vr(0, vb)
+            e.load_vr(1, va)
+            e.load_vr(2, vc)
+            e.fz_on()
+            e.emit(a64_fp3(0x4E20CC00, 2, 1, 0))       # fmla
+            e.fz_off()
+        elif va_form == 47:                      # vnmsubfp vb-va*vc
+            e.load_vr(0, vb)
+            e.load_vr(1, va)
+            e.load_vr(2, vc)
+            e.fz_on()
+            e.emit(a64_fp3(0x4EA0CC00, 2, 1, 0))       # fmls
+            e.fz_off()
+        elif va_form == 42:                      # vsel (mask vc)
+            e.load_vr(0, vb)
+            e.load_vr(1, va)
+            e.load_vr(3, vc)
+            e.emit(a64_fp3(0x6EA01C00, 3, 1, 0))       # bit
+        elif va_form == 43:                      # vperm (index vc & 31)
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.load_vr(3, vc)
+            e.emit(a64_movz(8, 31))
+            e.emit(a64_dup_gpr(4, 8, "b"))
+            e.emit(a64_fp3(0x4E201C00, 4, 3, 3))       # and index
+            e.emit(a64_tbl(0, 1, 3, two_regs=True))
+        else:                                    # vsldoi
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.emit(a64_ext(0, 1, 2, vc & 15))
+        e.store_vr(0, vd)
+        return None
+    sat_names = {512: "vaddubs", 576: "vadduhs", 640: "vadduws",
+                 768: "vaddsbs", 832: "vaddshs", 896: "vaddsws",
+                 1536: "vsububs", 1600: "vsubuhs", 1664: "vsubuws",
+                 1792: "vsubsbs", 1856: "vsubshs", 1920: "vsubsws",
+                 2: "vmaxub", 66: "vmaxuh", 130: "vmaxuw",
+                 514: "vmaxsb", 578: "vmaxsh", 642: "vmaxsw",
+                 258: "vminub", 322: "vminuh", 386: "vminuw",
+                 770: "vminsb", 834: "vminsh", 898: "vminsw",
+                 1026: "vavgub", 1090: "vavguh", 1154: "vavguw",
+                 1282: "vavgsb", 1346: "vavgsh", 1410: "vavgsw"}
+    if xo in sat_names:
+        base, size, is_sat = _VEC_SAT[sat_names[xo]]
+        e.load_vr(1, va)
+        e.load_vr(2, vb)
+        if is_sat:
+            e.qc_clear()
+        e.emit(a64_neon3(base, size, 2, 1, 0))
+        e.store_vr(0, vd)
+        if is_sat:
+            e.qc_to_vscr()
+        return None
+    pack_names = {14: "vpkuhum", 78: "vpkuwum", 142: "vpkuhus",
+                  206: "vpkuwus", 270: "vpkshus", 334: "vpkswus",
+                  398: "vpkshss", 462: "vpkswss"}
+    if xo in pack_names:
+        _vec_pack(e, pack_names[xo], vd, va, vb)
+        return None
+    if xo == 1540:                               # mfvscr: w[3] = vscr
+        e.emit(a64_movi_zero(0))
+        e.load_ctx32(8, CTX_VSCR)
+        e.emit(a64_ins_gpr(0, 3, 8, "s"))
+        e.store_vr(0, vd)
+        return None
+    if xo == 1604:                               # mtvscr
+        e.load_vr(0, vb)
+        e.emit(a64_umov(8, 0, "s", 3))
+        e.store_ctx32(8, CTX_VSCR)
+        return None
+    if xo in (4, 68, 132):                       # vrlb/vrlh/vrlw
+        _vec_rotate(e, vd, va, vb, {4: "b", 68: "h", 132: "w"}[xo])
+        return None
+    shift_names = {260: "vslb", 324: "vslh", 388: "vslw",
+                   516: "vsrb", 580: "vsrh", 644: "vsrw",
+                   772: "vsrab", 836: "vsrah", 900: "vsraw"}
+    if xo in shift_names:
+        _vec_elem_shift(e, shift_names[xo], vd, va, vb)
+        return None
+    if xo in (452, 708, 1036, 1100):             # vsl/vsr/vslo/vsro
+        _vec_whole_shift(e, {452: "vsl", 708: "vsr",
+                             1036: "vslo", 1100: "vsro"}[xo], vd, va, vb)
+        return None
+    unpack = {526: (0x0F08A400,), 654: (0x4F08A400,),
+              590: (0x0F10A400,), 718: (0x4F10A400,)}
+    if xo in unpack:                             # vupkh*/vupkl* (sxtl)
+        e.load_vr(2, vb)
+        e.emit(a64_fp2(unpack[xo][0], 2, 0))
+        e.store_vr(0, vd)
+        return None
+    return f"vmx-xo{xo} not implemented"
+
+
+def _compile_vmx128(e, word, op, ra, vd, va, vb):
+    code4 = (word >> 6) & 0xF
+    marker = (word >> 4) & 1
+    if op == 5 and marker == 1:
+        names = {0: "vaddfp128", 1: "vsubfp128", 2: "vmulfp128",
+                 3: "vmaddfp128", 4: "vmaddcfp128", 5: "vnmsubfp128",
+                 6: "vmsum3fp128", 7: "vmsum4fp128", 8: "vand128",
+                 9: "vandc128", 10: "vnor128", 11: "vor128",
+                 12: "vxor128", 13: "vsel128", 14: "vslo128"}
+        name = names.get(code4)
+        if name is None:
+            return f"vmx128-op5-code{code4} not implemented"
+        if name == "vslo128":
+            return "vslo128 not implemented"
+        if name in ("vaddfp128", "vsubfp128", "vmulfp128"):
+            base = {"vaddfp128": 0x4E20D400, "vsubfp128": 0x4EA0D400,
+                    "vmulfp128": 0x6E20DC00}[name]
+            _vec_bin(e, base, vd, va, vb, flush=True)
+        elif name in ("vmaddfp128", "vmaddcfp128", "vnmsubfp128"):
+            # Dest doubles as addend: fmla/fmls vd, va, vb.
+            e.load_vr(0, vd)
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.fz_on()
+            base = 0x4EA0CC00 if name == "vnmsubfp128" else 0x4E20CC00
+            e.emit(a64_fp3(base, 2, 1, 0))
+            e.fz_off()
+            e.store_vr(0, vd)
+        elif name in ("vmsum3fp128", "vmsum4fp128"):
+            n = 3 if name == "vmsum3fp128" else 4
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.fz_on()
+            e.emit(a64_fp3(0x6E20DC00, 2, 1, 0))       # fmul products
+            e.emit(a64_fp3(0x4EA01C00, 0, 0, 3))       # mov v3, v0
+            for i in range(1, n):
+                e.emit(a64_dup_elem(4, 3, "s", i))
+                e.emit(a64_fp3(0x4E20D400, 4, 0, 0))   # fadd lane0 += p[i]
+            e.emit(a64_dup_elem(0, 0, "s", 0))         # broadcast sum
+            e.fz_off()
+            e.store_vr(0, vd)
+        elif name == "vsel128":
+            # Dest doubles as select mask.
+            e.load_vr(0, vb)
+            e.load_vr(1, va)
+            e.load_vr(3, vd)
+            e.emit(a64_fp3(0x6EA01C00, 3, 1, 0))       # bit
+            e.store_vr(0, vd)
+        else:                                          # logic128
+            logic = {"vand128": "vand", "vandc128": "vandc",
+                     "vnor128": "vnor", "vor128": "vor",
+                     "vxor128": "vxor"}[name]
+            if name == "vnor128":
+                e.load_vr(1, va)
+                e.load_vr(2, vb)
+                e.emit(a64_fp3(0x4EA01C00, 2, 1, 0))
+                e.emit(a64_fp2(0x6E205800, 0, 0))      # mvn
+                e.store_vr(0, vd)
+            else:
+                _vec_bin(e, _VEC_LOGIC[logic], vd, va, vb)
+        return None
+    if op == 5 and marker == 0:
+        if not (word >> 9) & 1:                        # vperm128
+            vc = (word >> 6) & 7
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            e.load_vr(3, vc)
+            e.emit(a64_movz(8, 31))
+            e.emit(a64_dup_gpr(4, 8, "b"))
+            e.emit(a64_fp3(0x4E201C00, 4, 3, 3))
+            e.emit(a64_tbl(0, 1, 3, two_regs=True))
+            e.store_vr(0, vd)
+            return None
+        pack = {8: "vpkshss128", 9: "vpkshus128", 10: "vpkswss128",
+                11: "vpkswus128", 12: "vpkuhum128", 13: "vpkuhus128",
+                14: "vpkuwum128", 15: "vpkuwus128"}
+        name = pack.get(code4)
+        if name is None:
+            return f"vmx128-op5-pack{code4} not implemented"
+        _vec_pack(e, name, vd, va, vb)
+        return None
+
+    # --- op6 ---
+    code7 = (word >> 4) & 0x7F
+    unary = {0x6B: "vexptefp128", 0x6F: "vlogefp128", 0x63: "vrefp128",
+             0x67: "vrsqrtefp128", 0x33: "vrfim128", 0x37: "vrfin128",
+             0x3B: "vrfip128", 0x3F: "vrfiz128",
+             0x38: "vupkhsb128", 0x3C: "vupklsb128"}
+    if code7 in unary and ra == 0:
+        name = unary[code7]
+        if name in ("vexptefp128", "vlogefp128"):
+            return f"{name} not implemented"
+        if name in ("vupkhsb128", "vupklsb128"):
+            e.load_vr(2, vb)
+            base = 0x0F08A400 if name == "vupkhsb128" else 0x4F08A400
+            e.emit(a64_fp2(base, 2, 0))                # sxtl/sxtl2 .8h
+            e.store_vr(0, vd)
+        else:
+            _vec_unary_fp(e, name, vd, vb)
+        return None
+    conv = {0x23: "vcfpsxws128", 0x27: "vcfpuxws128",
+            0x2B: "vcsxwfp128", 0x2F: "vcuxwfp128",
+            0x77: "vspltisw128", 0x73: "vspltw128", 0x7F: "vupkd3d128"}
+    if code7 in conv:
+        name = conv[code7]
+        if name == "vupkd3d128":
+            return "vupkd3d128 not implemented"
+        if name == "vspltisw128":
+            e.materialize(8, _sign(ra, 5))
+            e.emit(a64_dup_gpr(0, 8, "s"))
+            e.store_vr(0, vd)
+        elif name == "vspltw128":
+            e.load_vr(2, vb)
+            e.emit(a64_dup_elem(0, 2, "s", ra & 3))
+            e.store_vr(0, vd)
+        else:
+            _vec_convert(e, name, vd, vb, scale=ra)
+        return None
+    if code7 in (114, 122, 118, 126):
+        # vrlimi128: guard before the marker0 compare/merge decode,
+        # which would otherwise misdecode it as vmrghw128 etc.
+        return "vrlimi128 not implemented"
+    if marker == 0:
+        cmp_code = (word >> 7) & 7
+        cmp_names = {0: "vcmpeqfp128", 1: "vcmpgefp128",
+                     2: "vcmpgtfp128", 3: "vcmpbfp128",
+                     4: "vcmpequw128"}
+        if cmp_code in cmp_names:
+            name = cmp_names[cmp_code]
+            if name == "vcmpbfp128":
+                return "vcmpbfp128 not implemented"
+            base = {"vcmpeqfp128": 0x4E20E400, "vcmpgefp128": 0x6E20E400,
+                    "vcmpgtfp128": 0x6EA0E400,
+                    "vcmpequw128": 0x6E208C00}[name]
+            size = "w" if name == "vcmpequw128" else "s"
+            _vec_compare(e, base, size, vd, va, vb,
+                         dotted=bool((word >> 6) & 1))
+            return None
+        names0 = {10: "vmaxfp128", 11: "vminfp128",
+                  12: "vmrghw128", 13: "vmrglw128"}
+        name = names0.get(code4)
+        if name in ("vmaxfp128", "vminfp128"):
+            base = 0x4E20F400 if name == "vmaxfp128" else 0x4EA0F400
+            _vec_bin(e, base, vd, va, vb, flush=True)
+            return None
+        if name in ("vmrghw128", "vmrglw128"):
+            e.load_vr(1, va)
+            e.load_vr(2, vb)
+            base = 0x4E007800 if name == "vmrglw128" else 0x4E003800
+            e.emit(a64_neon3(base, "w", 2, 1, 0))      # zip1/zip2 .4s
+            e.store_vr(0, vd)
+            return None
+        return f"vmx128-op6-code{code7} not implemented"
+    # op6 marker=1: vpermwi128 / vpkd3d128 / shifts
+    if ((word >> 10) & 1) == 0 and (word >> 9) & 1 \
+            and ((word >> 5) & 1) == 0:
+        perm = (((word >> 6) & 7) << 5) | ra
+        lanes = [(perm >> (2 * (3 - i))) & 3 for i in range(4)]
+        e.load_vr(2, vb)
+        e.emit(a64_movi_zero(0))
+        for i in range(4):
+            e.emit(a64_ins_elem(0, i, 2, lanes[i], "s"))
+        e.store_vr(0, vd)
+        return None
+    if code4 in (12, 13) and ((word >> 5) & 1) == 0:
+        return "vpkd3d128 not implemented"
+    shift_names = {3: "vslw128", 5: "vsraw128", 7: "vsrw128",
+                   15: "vsro128", 14: "vrlw128"}
+    name = shift_names.get(code4)
+    if name == "vsro128":
+        return "vsro128 not implemented"
+    if name == "vrlw128":
+        _vec_rotate(e, vd, va, vb, "w")
+        return None
+    if name in ("vslw128", "vsrw128", "vsraw128"):
+        _vec_elem_shift(e, name[:-3], vd, va, vb)      # vslw/vsrw/vsraw
+        return None
+    return f"vmx128-op6-shift{code4} not implemented"
+
+
+# --- rld* (op30) ----------------------------------------------------------------
+
+def _compile_rld(e, word, rt, ra, rb):
+    """64-bit rotate-and-mask, Translator decodeRld mask formulas.
+    Rc records CR0 from the full 64-bit result (not low32)."""
+    rc = word & 1
+    xo_md = (word >> 3) & 7
+    xo_mds = (word >> 2) & 0xF
+    if xo_md <= 3 and xo_mds not in (8, 9):
+        sh = rb | (((word >> 1) & 1) << 5)
+        mb = ((word >> 6) & 31) | (((word >> 2) & 1) << 5)
+        if xo_md == 0:                                   # rldicl
+            mask = (1 << (64 - mb)) - 1 if mb else (1 << 64) - 1
+            name = "rldicl"
+        elif xo_md == 1:                                 # rldicr (mb = me)
+            mask = ((1 << (mb + 1)) - 1) << (63 - mb) if mb < 63 \
+                else (1 << 64) - 1
+            name = "rldicr"
+        else:                                            # rldic / rldimi
+            me = 63 - sh
+            mask = ((1 << (me - mb + 1)) - 1) << (63 - me) \
+                if me >= mb else 0
+            name = "rldic" if xo_md == 2 else "rldimi"
+        e.load_gpr(9, rt)
+        e.emit(a64_ror_imm(8, 9, (64 - sh) % 64))
+    elif xo_mds in (8, 9):
+        mb = ((word >> 6) & 31) | (((word >> 1) & 1) << 5)
+        name = "rldcl" if xo_mds == 8 else "rldcr"
+        if xo_mds == 8:
+            mask = (1 << (64 - mb)) - 1 if mb else (1 << 64) - 1
+        else:
+            mask = ((1 << (mb + 1)) - 1) << (63 - mb) if mb < 63 \
+                else (1 << 64) - 1
+        e.load_gpr(9, rt)
+        e.load_gpr(10, rb)
+        e.emit(a64_ubfx(10, 10, 0, 6))                   # count & 63
+        e.emit(a64_reg(0xCB000000, 10, XZR, 10))         # neg: rotl via rorv
+        e.emit(a64_reg(0x9AC02C00, 10, 9, 8))            # rorv x8, x9, x10
+    else:
+        # Invalid form (data in .pdata ranges): counted unsupported
+        # here, decided before emitting anything.
+        return "rld-invalid form not implemented"
+    e.materialize(10, mask)
+    e.emit(a64_reg(0x8A000000, 10, 8, 8))                # and x8, x8, x10
+    if name == "rldimi":
+        e.load_gpr(11, ra)
+        e.emit(a64_reg(0x8A200000, 10, 11, 11))          # bic x11, x11, x10
+        e.emit(a64_reg(0xAA000000, 8, 11, 8))            # orr x8, x11, x8
+    e.store_gpr(8, ra)
+    if rc:
+        e.emit(a64_cmp_imm(8, 0))                        # 64-bit vs 0
+        e.cr_from_flags(0, signed=True)
     return None
 
 
@@ -858,19 +2199,35 @@ def _compile_word(e: _Emitter, word: int, pc: int):
             return None
         return f"op19 xo={xo} not in integer-core v1"
 
+    # --- FP loads/stores (D-form) ---
+    if op in _FP_D_FORM:
+        name = _FP_D_FORM[op]
+        update = op in (49, 51, 53, 55)
+        if update and ra == 0:
+            return f"{name} with RA=0 is invalid"
+        _ea_dform(e, ra, si)
+        _fp_load_store(e, name, rt, update, ra)
+        return None
+
+    # --- scalar FPU arithmetic ---
+    if op in (59, 63):
+        return _compile_fp(e, word, op, rt, ra, rb)
+
+    # --- VMX128 / AltiVec ---
+    if op in (4, 5, 6):
+        return _compile_vmx(e, word, op, rt, ra, rb)
+
+    # --- 64-bit rotate-and-mask ---
+    if op == 30:
+        return _compile_rld(e, word, rt, ra, rb)
+
     if op == 31:
         return _compile_op31(e, word, pc, rt, ra, rb)
 
-    # --- everything else is honestly unsupported in v1 ---
-    if op in (48, 49, 50, 51, 52, 53, 54, 55, 59, 63):
-        return "FPU instruction not implemented in integer-core v1"
-    if op in (4, 5, 6):
-        return "VMX128/AltiVec instruction not implemented in integer-core v1"
+    # --- everything else is honestly unsupported ---
     if op == 17:
         return "sc (syscall) not implemented; HLE dispatch is runtime work"
-    if op == 30:
-        return "rld* (64-bit rotate) not in integer-core v1"
-    return f"primary opcode {op} not in integer-core v1"
+    return f"primary opcode {op} not implemented"
 
 
 def compile_function(words, pc: int, known_entries=None) -> CompileResult:

@@ -763,7 +763,7 @@ struct ContentView: View {
                             // Direct ARM64 backend (no clang on
                             // iOS): PPC -> AArch64 machine code ->
                             // arm64.o + arm64-manifest.json.
-                            // Integer core only; unsupported
+                            // Integer+FPU+VMX128; unsupported
                             // instructions emit BRK. Compile
                             // stays orange either way — runtime/
                             // HLE are not native-linked yet, so
@@ -776,9 +776,9 @@ struct ContentView: View {
                                     await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                                 }
                                 if arm64.unsupported > 0 {
-                                    await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet (FPU/VMX128 + rest) and runtime/HLE are not native-linked — arm64.o is not a playable build. No fake green.")
+                                    await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet and runtime/HLE are not native-linked — arm64.o is not a playable build. No fake green.")
                                 } else {
-                                    await uiLog("[compile] Compile stays orange: integer core fully native, but runtime/HLE are not native-linked yet — arm64.o alone is not a playable build. No fake green.")
+                                    await uiLog("[compile] Compile stays orange: all instructions native, but runtime/HLE are not native-linked yet — arm64.o alone is not a playable build. No fake green.")
                                 }
                             } else {
                                 await uiLog("[compile] ARM64 backend failed: no functions discovered or write failed")
