@@ -920,5 +920,109 @@ __attribute__((constructor)) static void patch_dispatch(void) {
             assert "NtAllocateVirtualMemory" in text, text[-3000:]
 
 
+
+class PcrThreadBlock(unittest.TestCase):
+    """Beta-93 device crash: SIGBUS guestVA=0x14c in
+    sub_82d72360. That is inlined GetCurrentThreadId:
+    lwz r11,0x100(r13) / lwz r3,0x14C(r11). r13 pointed at a
+    zeroed PCR, so current_thread was NULL. Boot must hand the
+    guest a real KPCR/KTHREAD/TLS: [r13]=tls, [r13+0x100]=
+    kthread, [kthread+0x14C]=tid, [kthread+0x160]=last error,
+    and HLE GetCurrentThreadId/SetLastError must agree with the
+    fields guest code reads directly."""
+
+    GUEST = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+static AppleX360RuntimeHooks hooks;
+static int fails;
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "[test] FAIL %s line %d\n", #cond, __LINE__); \
+    fails++; } } while (0)
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
+    uint32_t pcr = (uint32_t)ctx->r[13];
+    uint32_t kthread, tls;
+    (void)target;
+    CHECK(pcr != 0);
+    tls = PPC_LOAD32(base, pcr + 0x000);
+    kthread = PPC_LOAD32(base, pcr + 0x100);
+    CHECK(tls != 0);
+    CHECK(kthread != 0);
+    CHECK(PPC_LOAD32(base, tls + 0x10) == 0xFFFFFFFFu);
+    CHECK(base[pcr + 0x10C] == 0);              /* current_cpu */
+    CHECK(PPC_LOAD32(base, pcr + 0x2A8) == pcr + 0x100);
+    /* The exact beta-93 fault shape, now through a real block. */
+    CHECK(PPC_LOAD32(base, kthread + 0x14C) == 1);   /* main tid */
+    CHECK(PPC_LOAD32(base, kthread + 0x160) == 0);   /* last err */
+    CHECK(PPC_LOAD32(base, kthread + 0x05C) > (uint32_t)ctx->r[1]);
+    CHECK(PPC_LOAD32(base, kthread + 0x060) < (uint32_t)ctx->r[1]);
+    CHECK(PPC_LOAD32(base, kthread + 0x068) == tls);
+    /* HLE identity must match the guest-visible fields. */
+    hooks.external(ctx, base, 0x82f00000u); /* GetCurrentThreadId */
+    CHECK(ctx->r[3] == 1);
+    ctx->r[3] = 0x1234;
+    hooks.external(ctx, base, 0x82f00010u); /* SetLastError */
+    CHECK(PPC_LOAD32(base, kthread + 0x160) == 0x1234);
+    hooks.external(ctx, base, 0x82f00020u); /* GetLastError */
+    CHECK(ctx->r[3] == 0x1234);
+    /* Guest writes the field directly; HLE must see it. */
+    PPC_STORE32(base, kthread + 0x160, 0x5678);
+    hooks.external(ctx, base, 0x82f00020u);
+    CHECK(ctx->r[3] == 0x5678);
+    fprintf(stderr, "[test] RESULT=%s\n", fails ? "FAIL" : "PASS");
+    ctx->r[3] = fails ? 7 : 42;
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 1, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[1] = {
+    { 0x82001000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    hooks = *h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase)
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry
+                       - (uintptr_t)info.dli_fbase);
+}
+"""
+    IMPORTS = [
+        {"thunkAddress": 0x82F00000, "ordinal": 1040,
+         "isFunction": True, "library": "xam.xex",
+         "name": "GetCurrentThreadId"},
+        {"thunkAddress": 0x82F00010, "ordinal": 0,
+         "isFunction": True, "library": "xam.xex",
+         "name": "SetLastError"},
+        {"thunkAddress": 0x82F00020, "ordinal": 0,
+         "isFunction": True, "library": "xam.xex",
+         "name": "GetLastError"},
+    ]
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_pcr_kthread_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            exe, dylib = _compile_boot(
+                td, self.GUEST, HangDiagnostics.HARNESS, self.IMPORTS)
+            log = td / "pcr.log"
+            env = dict(os.environ, APPLEX360_CRASH_LOG=str(log))
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            text = log.read_text() + proc.stderr
+            assert "[test] RESULT=PASS" in text, text[-3000:]
+            assert "kthread=0x" in text, text[-3000:]
+            assert "guest entry returned r3=0x0000002a" in text
+
+
 if __name__ == "__main__":
     unittest.main()
