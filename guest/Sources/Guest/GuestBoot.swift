@@ -184,11 +184,19 @@ enum GuestBoot {
             return result ?? "Guest boot already started — see "
                 + "[applex360] boot log / crash diag."
         }
+        // Claim atomically: two Play taps must never boot twice
+        // into the same guest reservation/HLE state. Synchronous
+        // STOP paths below clear the claim before returning.
+        started = true
         lock.unlock()
+        func unclaim() {
+            lock.lock(); started = false; lock.unlock()
+        }
 
         guard exists(basefileURL), let dataDir = gameDataDir,
               let image = try? Data(contentsOf: basefileURL!),
               !image.isEmpty else {
+            unclaim()
             return exists(dylibURL)
                 ? "STOP: GameData/basefile.pe missing from bundle "
                     + "— repackage."
@@ -200,6 +208,7 @@ enum GuestBoot {
         // here instead of crashing in guest code with nothing to
         // open. started stays false; repackage is the fix.
         if exists(dylibURL), !hasGameData {
+            unclaim()
             return noGameDataStop
         }
         // $APPLEX360_GAME_DIR: read-only in the bundle (game:/
@@ -234,13 +243,13 @@ enum GuestBoot {
 
         if exists(dylibURL) {
             guard exists(importsURL), let imports = importsURL else {
+                unclaim()
                 return "STOP: GameData/imports.bin missing — "
                     + "builder must write it (guest/README.md "
                     + "format). No fake boot."
             }
             let dylibPath = dylibURL.path
             let importsPath = imports.path
-            lock.lock(); started = true; lock.unlock()
             record("Booting guest via GuestCode.dylib (bring-up) — "
                    + "crash diag / loud stub is the expected first "
                    + "evidence. playable:false")
@@ -281,7 +290,6 @@ enum GuestBoot {
         }
 
         if let macBoot = macBootSymbol {
-            lock.lock(); started = true; lock.unlock()
             record("Booting Mac-linked guest (bring-up) — crash "
                    + "diag / loud stub is the expected first evidence.")
             Thread.detachNewThread {
@@ -301,6 +309,7 @@ enum GuestBoot {
                 + "diag / loud stub is the expected first evidence."
         }
 
+        unclaim()
         return "runtime-no-code STOP: basefile.pe packaged but "
             + "Frameworks/GuestCode.dylib absent and no Mac-linked "
             + "applex360_boot — on-device linker has not run. "

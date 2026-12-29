@@ -120,7 +120,7 @@ static int ax360rt_fail(int code, const char *fmt, ...) {
 static uint32_t ax360rt_trace[AX360RT_TRACE_LEN];
 static unsigned ax360rt_trace_pos;
 static volatile sig_atomic_t ax360rt_in_diag; /* dump already sent */
-static volatile sig_atomic_t ax360rt_in_handler;
+static _Thread_local volatile sig_atomic_t ax360rt_in_handler;
 static int ax360rt_crash_state; /* atomic, see above */
 static char ax360rt_crash_summary[1024];
 static size_t ax360rt_crash_summary_len;
@@ -261,6 +261,17 @@ static void *ax360rt_watchdog_main(void *arg) {
         unsigned distinct, paths;
         struct timespec ts = { 1, 0 };
         nanosleep(&ts, NULL);
+        if (ax360rt_entry_returned
+            || __atomic_load_n(&ax360rt_crash_state,
+                               __ATOMIC_ACQUIRE) == 2) {
+            /* Boot finished/crashed: stop heartbeating and clear
+             * the status so UI shows the final CRASH/returned
+             * line, not a forever-"Booting"/false HANG?. */
+            pthread_mutex_lock(&ax360rt_status_lock);
+            ax360rt_boot_status_buf[0] = '\0';
+            pthread_mutex_unlock(&ax360rt_status_lock);
+            return NULL;
+        }
         elapsed = ax360rt_elapsed_sec();
         /* Progress = a new distinct import or a new HLE file
          * path. Raw call counts do NOT count: polling

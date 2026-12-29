@@ -7,11 +7,13 @@ the pipeline never fakes a build.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import sys
 
-from .extract import Xdvdfs
+from .extract import Xdvdfs, XdvdfsError
 from .inspect import inspect, sha256
 from .lift import C_PREAMBLE, decode, lift_function
 from .package import PackageError, package_ipa, validate_export
@@ -38,6 +40,8 @@ def load_profile(profile_path: str) -> dict:
     """
     with open(profile_path) as f:
         profile = json.load(f)
+    if not isinstance(profile, dict):
+        raise StageNotBuilt("profile JSON is not an object")
     stage = profile.get("furthest_stage", "inspect")
     if stage not in PROFILE_STAGES:
         raise StageNotBuilt(
@@ -61,7 +65,10 @@ def load_profile(profile_path: str) -> dict:
             if not isinstance(entries, list):
                 raise StageNotBuilt(f"hints {kind} must be a list")
             count += len(entries)
-        cap = hints.get("caps", {}).get("max_hints", 512)
+        if not isinstance(hints, dict):
+            raise StageNotBuilt("hints JSON is not an object")
+        caps = hints.get("caps", {})
+        cap = caps.get("max_hints", 512) if isinstance(caps, dict) else 512
         if count > cap:
             raise StageNotBuilt(
                 f"{count} hand hints exceeds cap {cap}: divergence is a "
@@ -82,30 +89,85 @@ class Pipeline:
         self.workdir = workdir
         os.makedirs(workdir, exist_ok=True)
         self.state_path = os.path.join(workdir, "pipeline-state.json")
+        self.identity = self._identity()
         self.state = self._load_state()
+
+    def _identity(self) -> dict:
+        def sig(path):
+            if not path or not os.path.isfile(path):
+                return {"path": os.path.abspath(path) if path else None,
+                        "missing": True}
+            st = os.stat(path)
+            return {"path": os.path.abspath(path), "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns}
+        return {"dump": sig(self.dump), "profile": sig(self.profile_path)}
 
     def _load_state(self) -> dict:
         if os.path.exists(self.state_path):
-            with open(self.state_path) as f:
-                return json.load(f)
-        return {"dump": self.dump, "done": [], "facts": {}}
+            try:
+                with open(self.state_path) as f:
+                    state = json.load(f)
+            except (OSError, ValueError):
+                state = None
+            # Resume only for the exact same dump+profile inputs;
+            # otherwise old stage results would describe another game.
+            if (isinstance(state, dict)
+                    and state.get("identity") == self.identity
+                    and isinstance(state.get("done"), list)
+                    and isinstance(state.get("facts"), dict)):
+                return state
+        return {"dump": self.dump, "identity": self.identity,
+                "done": [], "facts": {}}
 
     def _save_state(self) -> None:
-        with open(self.state_path, "w") as f:
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(self.state, f, indent=2)
+        os.replace(tmp, self.state_path)
 
     def log(self, message: str) -> None:
         print(message, flush=True)
 
+    def _artifact_ok(self, stage: str) -> bool:
+        """A done stage whose artifact was deleted is not done."""
+        w = self.workdir
+        if stage == "extract":
+            kind = self.state["facts"].get("dump", {}).get("kind")
+            return kind == "xex2" or os.path.isfile(
+                os.path.join(w, "extracted", "default.xex"))
+        if stage == "lift":
+            return (os.path.isfile(os.path.join(w, "lifted.c"))
+                    and os.path.isfile(
+                        os.path.join(w, "lift-coverage.json")))
+        if stage == "package":
+            ipa = os.path.join(w, "Guest-unsigned.ipa")
+            if not os.path.isfile(ipa):
+                return False
+            try:
+                from .package import verify_ipa
+                verify_ipa(ipa)
+                return True
+            except Exception:
+                return False
+        return True
+
     def run(self) -> int:
         for stage in STAGES:
             if stage in self.state["done"]:
-                self.log(f"[{stage}] already done, skipping (resumable)")
-                continue
+                if self._artifact_ok(stage):
+                    self.log(f"[{stage}] already done, skipping (resumable)")
+                    continue
+                self.log(f"[{stage}] artifact missing — redoing "
+                         "this and downstream stages")
+                idx = STAGES.index(stage)
+                self.state["done"] = [
+                    d for d in self.state["done"]
+                    if STAGES.index(d) < idx]
             self.log(f"[{stage}] …")
             try:
                 getattr(self, f"stage_{stage}")()
-            except StageNotBuilt as exc:
+            except (StageNotBuilt, XdvdfsError, OSError,
+                    ValueError) as exc:
                 self.log(f"[{stage}] STOP: {exc}")
                 self._save_state()
                 return 2
@@ -132,6 +194,8 @@ class Pipeline:
             return
         if kind == "xgd-image":
             outdir = os.path.join(self.workdir, "extracted")
+            # Never let a previous game's files survive into verify.
+            shutil.rmtree(outdir, ignore_errors=True)
             with Xdvdfs(self.dump) as fs:
                 entries = fs.entries()
                 written = fs.extract_all(outdir)
@@ -149,14 +213,36 @@ class Pipeline:
                 "unknown builds are never guessed"
             )
         profile = load_profile(self.profile_path)
-        digest = sha256(self.dump)
+        # xex_sha256 is the executable hash, NOT the whole disc image.
+        kind = self.state["facts"].get("dump", {}).get("kind")
+        if kind == "xex2":
+            xex_path = self.dump
+        else:
+            extracted = os.path.join(self.workdir, "extracted")
+            xex_path = None
+            if os.path.isdir(extracted):
+                for name in sorted(os.listdir(extracted)):
+                    if name.lower() == "default.xex":
+                        xex_path = os.path.join(extracted, name)
+                        break
+            if xex_path is None:
+                raise StageNotBuilt(
+                    "no extracted default.xex to verify against profile "
+                    "(run extract first); refusing to hash the whole disc")
+        digest = sha256(xex_path)
         self.state["facts"]["sha256"] = digest
+        self.state["facts"]["xex_path"] = xex_path
         expected = profile.get("xex_sha256", "")
-        if expected and expected != digest:
+        if expected and expected.lower() != digest.lower():
             raise StageNotBuilt(
-                f"hash mismatch: profile expects {expected}, dump is {digest}"
+                f"hash mismatch: profile expects {expected}, "
+                f"default.xex is {digest}"
             )
+        if not expected:
+            self.log("  UNVERIFIED profile: xex_sha256 empty — "
+                     "executable identity not proven")
         self.state["facts"]["profile"] = {
+            "verified": bool(expected),
             "title": profile.get("title"),
             "furthest_stage": profile.get("furthest_stage", "inspect"),
             "hints_file": profile.get("hints_file"),
@@ -169,7 +255,26 @@ class Pipeline:
 
     # --- not built yet (fail loudly, never fake) ----------------------------
     def stage_decrypt(self) -> None:
-        raise StageNotBuilt("XEX unpack/decrypt is roadmap stage 3, not built yet")
+        # Python XEX decrypt is not built; the iOS app produces
+        # basefile.pe. If a parseable basefile.pe is present that
+        # is real evidence decrypt happened — proceed, don't
+        # dead-end the whole pipeline forever.
+        basefile = self._find_basefile()
+        if basefile is not None:
+            try:
+                image = load_pe(basefile)
+            except PeError as exc:
+                raise StageNotBuilt(
+                    f"basefile.pe present but unusable: {exc}")
+            self.state["facts"]["decrypt"] = {
+                "basefile": basefile,
+                "entry": f"0x{image.entry_va:08x}",
+                "source": "existing basefile.pe (iOS app decrypt)"}
+            self.log(f"  basefile.pe present + parses: {basefile}")
+            return
+        raise StageNotBuilt(
+            "XEX unpack/decrypt not built in Python and no "
+            "basefile.pe found; run BUILD in the iOS app first")
 
     def _find_basefile(self) -> str | None:
         candidates = [
@@ -325,14 +430,19 @@ class Pipeline:
             facts = validate_export(export)
         except PackageError as exc:
             raise StageNotBuilt(str(exc))
-        objects = [n for n in os.listdir(os.path.join(export, "obj"))
-                   if n.endswith(".o")] \
-            if os.path.isdir(os.path.join(export, "obj")) else []
-        expected = len(facts["chunks"]) + 2  # + runtime.c, hle.c
+        objdir = os.path.join(export, "obj")
+        wanted = [c[:-2] + ".o" for c in facts["chunks"]] + \
+            ["runtime.o", "hle.o"]
+        objects = [n for n in wanted
+                   if os.path.isfile(os.path.join(objdir, n))
+                   and os.path.getsize(os.path.join(objdir, n)) > 0]
+        expected = len(wanted)
         if len(objects) < expected:
+            missing = [n for n in wanted if n not in objects]
             raise StageNotBuilt(
                 f"export valid ({len(facts['chunks'])} chunks) but "
-                f"{len(objects)}/{expected} objects compiled; run on "
+                f"{len(objects)}/{expected} objects compiled "
+                f"(missing/empty: {missing[:3]}); run on "
                 f"Mac/CI: sh tools/compile_lifted.sh --dir {export} "
                 "--ios --jobs 8 --opt 1")
         self.state["facts"]["compile"] = {
@@ -349,6 +459,10 @@ class Pipeline:
         for candidate in candidates:
             if os.path.isfile(os.path.join(
                     candidate, "compile-manifest.json")):
+                try:
+                    validate_export(candidate)
+                except PackageError:
+                    continue
                 return candidate
         return None
 
@@ -369,9 +483,14 @@ class Pipeline:
                 "+ packages). No fake IPA.")
         out = os.path.join(self.workdir, "Guest-unsigned.ipa")
         try:
+            export = self._find_export()
+            compiled = (
+                "compile" in self.state["done"]
+                and self.state["facts"].get("compile", {})
+                .get("export") == export and export is not None)
             result = package_ipa(app, out,
-                                 export_dir=self._find_export(),
-                                 compiled=True, force=True)
+                                 export_dir=export,
+                                 compiled=compiled, force=True)
         except PackageError as exc:
             raise StageNotBuilt(str(exc))
         self.state["facts"]["package"] = {

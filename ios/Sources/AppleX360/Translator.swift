@@ -766,6 +766,10 @@ enum Translator {
                 action = "{ uint32_t t = (uint32_t)ctx->\(reg); "
                     + "ctx->lr = 0x\(hex(pc &+ 4))u; "
                     + "ppc_call_indirect(ctx, base, t); }"
+            } else if ins.kind == .condLR {
+                // bclr non-lk is a return: LR is an interior
+                // return address, not a dispatch target.
+                action = "return;"
             } else {
                 action = "{ ppc_call_indirect(ctx, base, "
                     + "(uint32_t)ctx->\(reg)); return; }"
@@ -1564,7 +1568,7 @@ enum Translator {
             if xo == 1014 {
                 return Ins(text: "dcbz r\(ra), r\(rb)",
                            c: "memset(base + ((\(eaIndexed(ra, rb))) "
-                               + "& ~31u), 0, 32);")
+                               + "& ~127u), 0, 128);")
             }
             return Ins(text: "\(name) r\(ra), r\(rb)",
                        c: "/* \(name): host-coherent nop */")

@@ -25,13 +25,48 @@ class Entry:
     is_dir: bool
 
 
+class XdvdfsError(ValueError):
+    pass
+
+
+MAX_ENTRIES = 200_000
+MAX_DEPTH = 64
+
+
+def _safe_name(raw: bytes) -> str:
+    try:
+        name = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise XdvdfsError(f"non-ASCII XDVDFS name {raw!r}") from exc
+    if (not name or name in (".", "..") or "/" in name or "\\" in name
+            or "\x00" in name or any(ord(c) < 0x20 for c in name)):
+        raise XdvdfsError(f"unsafe XDVDFS name {name!r}")
+    return name
+
+
 class Xdvdfs:
     def __init__(self, path: str):
         self.path = path
+        self.file_size = os.path.getsize(path)
         self.file = open(path, "rb")
-        self.partition = self._find_partition()
-        self.file.seek(self.partition + 0x10000 + len(MAGIC))
-        self.root_sector, self.root_size = struct.unpack("<II", self.file.read(8))
+        try:
+            self.partition = self._find_partition()
+            self.file.seek(self.partition + 0x10000 + len(MAGIC))
+            raw = self.file.read(8)
+            if len(raw) != 8:
+                raise XdvdfsError("truncated XDVDFS volume descriptor")
+            self.root_sector, self.root_size = struct.unpack("<II", raw)
+            self._check_range(self.root_sector, self.root_size, "root directory")
+        except Exception:
+            self.file.close()
+            raise
+
+    def _check_range(self, sector: int, size: int, what: str) -> None:
+        start = self.partition + sector * SECTOR
+        if start < self.partition or start > self.file_size or size > self.file_size - start:
+            raise XdvdfsError(
+                f"{what} range sector={sector} size={size} outside image "
+                f"({self.file_size} bytes)")
 
     def _find_partition(self) -> int:
         size = os.path.getsize(self.path)
@@ -52,52 +87,105 @@ class Xdvdfs:
         self.close()
 
     def _read_dir(self, sector: int, size: int) -> bytes:
+        self._check_range(sector, size, "directory")
         self.file.seek(self.partition + sector * SECTOR)
-        return self.file.read(size)
-
-    def _walk(self, data: bytes, offset: int, prefix: str, out: list[Entry]) -> None:
-        if offset * 4 + 14 > len(data):
-            return
-        left, right, sector, size = struct.unpack_from("<HHII", data, offset * 4)
-        attributes = data[offset * 4 + 12]
-        name_len = data[offset * 4 + 13]
-        name = data[offset * 4 + 14: offset * 4 + 14 + name_len].decode(
-            "ascii", errors="replace")
-        is_dir = bool(attributes & 0x10)
-        path = f"{prefix}{name}"
-        out.append(Entry(path, sector, size, is_dir))
-        if left != 0xFFFF:
-            self._walk(data, left, prefix, out)
-        if right != 0xFFFF:
-            self._walk(data, right, prefix, out)
-        if is_dir and size:
-            self._walk(self._read_dir(sector, size), 0, path + "/", out)
+        data = self.file.read(size)
+        if len(data) != size:
+            raise XdvdfsError("truncated XDVDFS directory")
+        return data
 
     def entries(self) -> list[Entry]:
+        """Iterative walk: BST depth is disc-controlled, recursion
+        would RecursionError on a degenerate-but-valid tree."""
         out: list[Entry] = []
-        if self.root_size:
-            self._walk(self._read_dir(self.root_sector, self.root_size), 0, "", out)
+        if not self.root_size:
+            return out
+        seen_dirs = {(self.root_sector, self.root_size)}
+        seen_offsets: dict[int, set[int]] = {}
+        # (data, offset, prefix, depth)
+        stack = [(self._read_dir(self.root_sector, self.root_size),
+                  0, "", 0)]
+        while stack:
+            data, offset, prefix, depth = stack.pop()
+            if depth > MAX_DEPTH:
+                raise XdvdfsError(
+                    "XDVDFS directory nesting too deep (cycle?)")
+            offsets = seen_offsets.setdefault(id(data), set())
+            if offset in offsets:
+                raise XdvdfsError(
+                    f"XDVDFS directory tree cycle at offset {offset}")
+            offsets.add(offset)
+            if len(out) >= MAX_ENTRIES:
+                raise XdvdfsError(
+                    f"XDVDFS entry count exceeds {MAX_ENTRIES}")
+            base = offset * 4
+            if base + 14 > len(data):
+                raise XdvdfsError(
+                    f"XDVDFS entry offset {offset} outside directory")
+            left, right, sector, size = struct.unpack_from(
+                "<HHII", data, base)
+            attributes = data[base + 12]
+            name_len = data[base + 13]
+            if base + 14 + name_len > len(data):
+                raise XdvdfsError("truncated XDVDFS entry name")
+            name = _safe_name(data[base + 14:base + 14 + name_len])
+            is_dir = bool(attributes & 0x10)
+            self._check_range(sector, size, f"entry {prefix}{name}")
+            path = f"{prefix}{name}"
+            out.append(Entry(path, sector, size, is_dir))
+            if is_dir and size:
+                key = (sector, size)
+                if key in seen_dirs:
+                    raise XdvdfsError(
+                        f"XDVDFS subdirectory cycle at sector {sector}")
+                seen_dirs.add(key)
+                stack.append((self._read_dir(sector, size), 0,
+                              path + "/", depth + 1))
+            if right != 0xFFFF:
+                stack.append((data, right, prefix, depth))
+            if left != 0xFFFF:
+                stack.append((data, left, prefix, depth))
+        seen: set[str] = set()
+        for entry in out:
+            key = entry.path.lower()
+            if key in seen:
+                raise XdvdfsError(f"duplicate XDVDFS path {entry.path!r}")
+            seen.add(key)
         return out
 
     def extract(self, entry: Entry, dest: str) -> str:
+        self._check_range(entry.sector, entry.size, f"entry {entry.path}")
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         self.file.seek(self.partition + entry.sector * SECTOR)
         remaining = entry.size
-        with open(dest, "wb") as f:
-            while remaining:
-                chunk = self.file.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                f.write(chunk)
-                remaining -= len(chunk)
+        try:
+            with open(dest, "wb") as f:
+                while remaining:
+                    chunk = self.file.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise XdvdfsError(
+                            f"truncated file {entry.path}: "
+                            f"{remaining} bytes missing")
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            raise
         return dest
 
     def extract_all(self, outdir: str) -> list[str]:
+        root = os.path.realpath(outdir)
+        os.makedirs(root, exist_ok=True)
         written = []
         for entry in self.entries():
             if entry.is_dir:
                 continue
-            dest = os.path.join(outdir, entry.path)
+            dest = os.path.realpath(os.path.join(root, *entry.path.split("/")))
+            if os.path.commonpath([root, dest]) != root:
+                raise XdvdfsError(f"extraction path escapes output: {entry.path!r}")
             written.append(self.extract(entry, dest))
         return written
 

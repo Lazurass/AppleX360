@@ -19,8 +19,9 @@ from x360.pipeline import Pipeline, StageNotBuilt
 def make_export(root, chunks=3):
     os.makedirs(root)
     for name in ("lifted.h", "runtime.c", "hle.c", "basefile.pe"):
-        with open(os.path.join(root, name), "w") as f:
-            f.write(f"/* synthetic {name} */\n")
+        with open(os.path.join(root, name), "wb") as f:
+            f.write(b"MZ synthetic" if name == "basefile.pe"
+                    else f"/* synthetic {name} */\n".encode())
     names = []
     for i in range(chunks):
         name = f"lifted-{i}.c"
@@ -30,7 +31,8 @@ def make_export(root, chunks=3):
     manifest = {
         "format": 1, "functions": 42, "unimplemented": 0,
         "weakStubs": False,
-        "chunks": [{"file": n, "functions": 500, "bytes": 10}
+        "chunks": [{"file": n, "functions": 500,
+                        "bytes": os.path.getsize(os.path.join(root, n))}
                    for n in names],
     }
     with open(os.path.join(root, "compile-manifest.json"), "w") as f:
@@ -78,6 +80,18 @@ class PackageTest(unittest.TestCase):
 
     def test_validate_export_missing_chunk_refused(self):
         os.remove(os.path.join(self.export, "lifted-1.c"))
+        with self.assertRaises(PackageError):
+            validate_export(self.export)
+
+    def test_validate_export_corrupt_chunk_refused(self):
+        with open(os.path.join(self.export, "lifted-0.c"), "a") as f:
+            f.write("tampered")
+        with self.assertRaises(PackageError):
+            validate_export(self.export)
+
+    def test_validate_export_extra_chunk_refused(self):
+        with open(os.path.join(self.export, "lifted-99.c"), "w") as f:
+            f.write("stale")
         with self.assertRaises(PackageError):
             validate_export(self.export)
 
@@ -150,7 +164,8 @@ class PackageTest(unittest.TestCase):
         os.makedirs(obj)
         for name in ("lifted-0", "lifted-1", "lifted-2",
                      "runtime", "hle"):
-            open(os.path.join(obj, name + ".o"), "w").close()
+            with open(os.path.join(obj, name + ".o"), "wb") as fh:
+                fh.write(b"\xcf\xfa\xed\xfe object")
         pipe.stage_compile()
         # Guest .app present: package stage produces a real IPA.
         import shutil as sh

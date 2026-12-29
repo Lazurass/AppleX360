@@ -1102,10 +1102,10 @@ def _compile_op31(e, word, pc, rt, ra, rb):
     elif name == "dcbz":
         _ea_indexed(e, ra, rb)
         e.emit(a64_mov_reg(13, 15))                      # EA32
-        e.emit(a64_lsr_imm(13, 13, 5))
-        e.emit(a64_lsl_imm(13, 13, 5))                   # ea & ~31
+        e.emit(a64_lsr_imm(13, 13, 7))
+        e.emit(a64_lsl_imm(13, 13, 7))                   # ea & ~127 (Xenon line)
         e.emit(a64_reg(0x8B000000, 13, BASE_REG, 13))
-        for off in (0, 8, 16, 24):
+        for off in range(0, 128, 8):
             e.emit(a64_str_imm(XZR, 13, off))
     elif name in ("sync", "eieio", "dcbf", "dcbst", "dcbt", "dcbtst",
                   "icbi", "dcbi"):

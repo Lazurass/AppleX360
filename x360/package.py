@@ -57,8 +57,18 @@ def validate_export(export_dir: str) -> dict:
         raise PackageError(f"no such export dir: {export_dir}")
     missing = [name for name in REQUIRED_EXPORT
                if not os.path.isfile(os.path.join(export_dir, name))]
+    for name in REQUIRED_EXPORT:
+        path = os.path.join(export_dir, name)
+        if os.path.isfile(path) and os.path.getsize(path) == 0:
+            raise PackageError(f"export file empty: {name}")
+    basefile = os.path.join(export_dir, "basefile.pe")
+    if os.path.isfile(basefile):
+        with open(basefile, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise PackageError("basefile.pe does not start with MZ")
     chunks = sorted(name for name in os.listdir(export_dir)
-                    if name.startswith("lifted-") and name.endswith(".c"))
+                    if name.startswith("lifted-") and name.endswith(".c")
+                    and os.path.isfile(os.path.join(export_dir, name)))
     if not chunks:
         missing.append("lifted-*.c (no chunks)")
     if missing:
@@ -71,13 +81,80 @@ def validate_export(export_dir: str) -> dict:
             manifest = json.load(f)
     except (OSError, ValueError) as exc:
         raise PackageError(f"compile-manifest.json unreadable: {exc}")
-    expected = [c.get("file") for c in manifest.get("chunks", [])]
+    if not isinstance(manifest, dict) or not isinstance(
+            manifest.get("chunks"), list) or not manifest["chunks"]:
+        raise PackageError("compile-manifest.json has no chunk list")
+    expected = []
+    for entry in manifest["chunks"]:
+        if not isinstance(entry, dict):
+            raise PackageError("compile-manifest chunk entry is not an object")
+        name = entry.get("file")
+        if (not isinstance(name, str) or os.path.basename(name) != name
+                or not name.startswith("lifted-")
+                or not name.endswith(".c")):
+            raise PackageError(f"compile-manifest chunk name invalid: {name!r}")
+        expected.append(name)
+        path = os.path.join(export_dir, name)
+        if os.path.isfile(path):
+            declared = entry.get("bytes")
+            if declared is not None and declared != os.path.getsize(path):
+                raise PackageError(
+                    f"{name} size {os.path.getsize(path)} != manifest {declared}")
+            digest = entry.get("sha256")
+            if digest is not None and not isinstance(digest, str):
+                raise PackageError(f"{name} sha256 is not a string")
+            if digest and digest.lower() != sha256_file(path):
+                raise PackageError(f"{name} sha256 mismatch vs compile-manifest")
+    if len(set(expected)) != len(expected):
+        raise PackageError("compile-manifest lists duplicate chunks")
     absent = [name for name in expected if name not in chunks]
-    if absent:
+    extra = [name for name in chunks if name not in expected]
+    if absent or extra:
         raise PackageError(
-            f"manifest lists {len(expected)} chunks, "
-            f"{len(absent)} absent (first: {absent[0]}) — "
-            "partial copy; export again")
+            f"manifest/disk chunk mismatch: absent={absent[:3]} "
+            f"extra={extra[:3]} — partial or stale export; export again")
+    # export-manifest.json (written by app) hashes every file; verify
+    # it when present so a partial/corrupt copy cannot pass.
+    export_manifest = os.path.join(export_dir, "export-manifest.json")
+    if os.path.isfile(export_manifest):
+        try:
+            with open(export_manifest) as f:
+                em = json.load(f)
+        except (OSError, ValueError) as exc:
+            raise PackageError(f"export-manifest.json unreadable: {exc}")
+        files = em.get("files") if isinstance(em, dict) else None
+        if not isinstance(files, list) or not files:
+            raise PackageError("export-manifest.json has no file list")
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise PackageError("export-manifest entry is not an object")
+            name = entry.get("file")
+            if (not isinstance(name, str)
+                    or os.path.basename(name) != name):
+                raise PackageError(f"export-manifest file invalid: {name!r}")
+            path = os.path.join(export_dir, name)
+            if not os.path.isfile(path):
+                raise PackageError(f"export-manifest file missing: {name}")
+            if entry.get("bytes") is not None and \
+                    entry["bytes"] != os.path.getsize(path):
+                raise PackageError(f"{name} size mismatch vs export-manifest")
+            digest = entry.get("sha256")
+            if not isinstance(digest, str) or \
+                    digest.lower() != sha256_file(path):
+                raise PackageError(f"{name} sha256 mismatch vs export-manifest")
+    indices = []
+    for name in chunks:
+        stem = name[len("lifted-"):-len(".c")]
+        if not stem.isdigit():
+            raise PackageError(f"chunk name not lifted-<n>.c: {name}")
+        indices.append(int(stem))
+    if sorted(indices) != list(range(len(indices))):
+        raise PackageError(
+            f"chunk indices not contiguous 0..{len(indices)-1}: "
+            f"{sorted(indices)[:5]}…")
+    for name in chunks:
+        if os.path.getsize(os.path.join(export_dir, name)) == 0:
+            raise PackageError(f"chunk empty: {name}")
     total = sum(os.path.getsize(os.path.join(export_dir, name))
                 for name in chunks)
     return {
@@ -130,16 +207,24 @@ def package_ipa(app_dir: str, out_path: str, *,
     plist_path = os.path.join(app_dir, "Info.plist")
     if not os.path.isfile(plist_path):
         raise PackageError(f"{app_dir} has no Info.plist")
-    with open(plist_path, "rb") as f:
-        info = plistlib.load(f)
+    try:
+        with open(plist_path, "rb") as f:
+            info = plistlib.load(f)
+    except Exception as exc:
+        raise PackageError(f"Info.plist unreadable: {exc}")
+    if not isinstance(info, dict):
+        raise PackageError("Info.plist is not a dict")
     executable = info.get("CFBundleExecutable")
-    if not executable or not os.path.isfile(
-            os.path.join(app_dir, executable)):
+    if (not isinstance(executable, str) or "/" in executable
+            or not os.path.isfile(os.path.join(app_dir, executable))):
         raise PackageError(
             f"CFBundleExecutable {executable!r} missing from {app_dir}")
     if os.path.exists(out_path) and not force:
         raise PackageError(f"{out_path} exists (use --force to replace)")
 
+    if compiled and not export_dir:
+        raise PackageError(
+            "compiled=True with no export bundle is a fake claim")
     export = validate_export(export_dir) if export_dir else None
 
     app_name = os.path.basename(app_dir)
@@ -147,14 +232,17 @@ def package_ipa(app_dir: str, out_path: str, *,
         staged = os.path.join(tmp, "Payload", app_name)
         shutil.copytree(app_dir, staged, symlinks=False)
         stripped = []
-        for junk in ("_CodeSignature", "embedded.mobileprovision"):
-            path = os.path.join(staged, junk)
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-                stripped.append(junk)
-            elif os.path.exists(path):
-                os.remove(path)
-                stripped.append(junk)
+        for root, dirs, files in os.walk(staged):
+            for junk in ("_CodeSignature", "embedded.mobileprovision"):
+                path = os.path.join(root, junk)
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                    stripped.append(os.path.relpath(path, staged))
+                    if junk in dirs:
+                        dirs.remove(junk)
+                elif os.path.lexists(path):
+                    os.remove(path)
+                    stripped.append(os.path.relpath(path, staged))
 
         if title:
             info["CFBundleDisplayName"] = title
@@ -165,17 +253,18 @@ def package_ipa(app_dir: str, out_path: str, *,
             plistlib.dump(info, f)
 
         data_files = 0
+        if game_data:
+            if os.path.islink(game_data) or not os.path.isdir(game_data):
+                raise PackageError(f"no such game-data dir: {game_data}")
+            data_files += _copy_tree_no_symlink_escape(
+                game_data, os.path.join(staged, "GameData"))
         if export_dir:
+            # Validated basefile LAST: game-data must never swap it.
             data_dir = os.path.join(staged, "GameData")
             os.makedirs(data_dir, exist_ok=True)
             shutil.copy2(os.path.join(export_dir, "basefile.pe"),
                          os.path.join(data_dir, "basefile.pe"))
             data_files += 1
-        if game_data:
-            if not os.path.isdir(game_data):
-                raise PackageError(f"no such game-data dir: {game_data}")
-            data_files += _copy_tree_no_symlink_escape(
-                game_data, os.path.join(staged, "GameData"))
 
         entitlements = {key: True for key in ENTITLEMENTS}
         with open(os.path.join(staged, "AppleX360.entitlements"),
@@ -208,19 +297,31 @@ def package_ipa(app_dir: str, out_path: str, *,
         os.makedirs(os.path.dirname(os.path.abspath(out_path)),
                     exist_ok=True)
         tmp_ipa = out_path + ".tmp"
-        with zipfile.ZipFile(tmp_ipa, "w",
-                             zipfile.ZIP_DEFLATED) as zf:
-            for root, _dirs, files in os.walk(os.path.join(tmp, "Payload")):
-                for name in sorted(files):
-                    full = os.path.join(root, name)
-                    arc = os.path.relpath(full, tmp)
-                    entry = zipfile.ZipInfo(arc)
-                    mode = os.stat(full).st_mode
-                    entry.external_attr = (mode & 0xFFFF) << 16
-                    entry.compress_type = zipfile.ZIP_DEFLATED
-                    with open(full, "rb") as fh:
-                        zf.writestr(entry, fh.read())
-        os.replace(tmp_ipa, out_path)
+        try:
+            with zipfile.ZipFile(tmp_ipa, "w",
+                                 zipfile.ZIP_DEFLATED) as zf:
+                for root, dirs, files in os.walk(
+                        os.path.join(tmp, "Payload")):
+                    for name in sorted(dirs):
+                        arc = os.path.relpath(
+                            os.path.join(root, name), tmp) + "/"
+                        zf.writestr(arc, "")
+                    for name in sorted(files):
+                        full = os.path.join(root, name)
+                        arc = os.path.relpath(full, tmp)
+                        entry = zipfile.ZipInfo(arc)
+                        mode = os.stat(full).st_mode
+                        entry.external_attr = (mode & 0xFFFF) << 16
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        # Stream: game data can be multi-GB.
+                        with open(full, "rb") as fh, \
+                                zf.open(entry, "w") as dst:
+                            shutil.copyfileobj(fh, dst, 1024 * 1024)
+            verify_ipa(tmp_ipa)  # never replace a good IPA with bad
+            os.replace(tmp_ipa, out_path)
+        finally:
+            if os.path.exists(tmp_ipa):
+                os.remove(tmp_ipa)
 
     facts = verify_ipa(out_path)
     facts.update({
@@ -243,6 +344,14 @@ def verify_ipa(path: str) -> dict:
     except (OSError, zipfile.BadZipFile) as exc:
         raise PackageError(f"not a readable IPA zip: {exc}")
     names = zf.namelist()
+    if len(set(names)) != len(names):
+        raise PackageError("IPA has duplicate entries")
+    for name in names:
+        parts = name.split("/")
+        if (name.startswith("/") or ".." in parts
+                or not name.startswith("Payload/")
+                or "embedded.mobileprovision" in parts):
+            raise PackageError(f"IPA entry outside Payload app: {name}")
     apps = sorted({name.split("/")[1] for name in names
                    if name.startswith("Payload/")
                    and len(name.split("/")) > 2
@@ -267,6 +376,15 @@ def verify_ipa(path: str) -> dict:
     if not (entry.external_attr >> 16) & 0o100:
         raise PackageError(f"executable {executable!r} lost its exec bit")
     manifest = json.loads(zf.read(f"{app}/BUILD-MANIFEST.json"))
+    if not isinstance(manifest, dict) or manifest.get("playable") is not False:
+        raise PackageError("BUILD-MANIFEST playable must be false")
+    try:
+        ent = plistlib.loads(zf.read(f"{app}/AppleX360.entitlements"))
+    except Exception as exc:
+        raise PackageError(f"entitlements unreadable: {exc}")
+    if not isinstance(ent, dict) or not all(
+            ent.get(k) is True for k in ENTITLEMENTS):
+        raise PackageError("entitlements missing required keys")
     return {"app": apps[0], "bundle_id": info.get("CFBundleIdentifier"),
             "title": info.get("CFBundleDisplayName"),
             "files": len(names), "manifest": manifest}

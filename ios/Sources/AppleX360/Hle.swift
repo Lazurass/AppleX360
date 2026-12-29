@@ -3666,7 +3666,17 @@ static uint32_t hle_vm_find(uint32_t lo, uint32_t hi, uint64_t size,
 /* mprotect [addr,addr+size) RW (host-rounded) and zero newly
  * committed guest pages outside the heap/image/system ranges.
  * Caller holds hle_lock. 0 on success. */
-static int hle_vm_commit(uint8_t *base, uint32_t addr, uint64_t size) {
+static int hle_vm_host_prot(uint32_t protect) {
+    /* PAGE_NOACCESS 0x01, PAGE_READONLY 0x02, PAGE_EXECUTE_READ
+     * 0x20 -> no write; everything else guest-writable. Host
+     * exec is never granted: guest code is translated ARM64. */
+    protect &= ~0x600u; /* PAGE_NOCACHE / PAGE_WRITECOMBINE */
+    if (protect == 0x01u) return PROT_NONE;
+    if (protect == 0x02u || protect == 0x20u) return PROT_READ;
+    return PROT_READ | PROT_WRITE;
+}
+static int hle_vm_commit(uint8_t *base, uint32_t addr, uint64_t size,
+                         uint32_t protect) {
     long page = sysconf(_SC_PAGESIZE);
     uintptr_t start, end;
     uint32_t p, n, i;
@@ -3688,6 +3698,13 @@ static int hle_vm_commit(uint8_t *base, uint32_t addr, uint64_t size) {
             memset(base + va, 0, 0x1000);
     }
     hle_vm_mark(addr, size, 1, 1);
+    /* Apply requested protection after zeroing (zeroing needs
+     * RW). Host-page rounding can widen this to neighbours in
+     * the same 16KiB host page — bitmap remains guest truth. */
+    if (hle_vm_host_prot(protect) != (PROT_READ | PROT_WRITE)
+        && mprotect((void *)start, end - start,
+                    hle_vm_host_prot(protect)) != 0)
+        return -1;
     return 0;
 }
 /* Decommit/release virtual-window pages: discard host pages that
@@ -4410,19 +4427,20 @@ HLE_IMPL(MmSetAddressProtect) {
     end = (uintptr_t)(base + addr + size + page - 1)
           & ~((uintptr_t)page - 1);
     mprotect((void *)start, end - start,
-             HLE_ARG(2) == 0x01u ? PROT_NONE
-                                 : PROT_READ | PROT_WRITE);
+             hle_vm_host_prot(HLE_ARG(2)));
     HLE_RET(0x04);
 }
 HLE_IMPL(NtAllocateVirtualMemory) {
-    /* (&base, zero_bits, &size, alloc_type, protect)
-     * MEM_COMMIT 0x1000, MEM_RESERVE 0x2000,
-     * MEM_LARGE_PAGES 0x20000000 (64KiB window; plain requests
-     * use the 4KiB window below 0x40000000). Reserve costs no
-     * pages; commit zeroes only newly committed pages. */
-    uint32_t base_ptr = HLE_ARG(0), zero_bits = HLE_ARG(1);
-    uint32_t size_ptr = HLE_ARG(2), alloc_type = HLE_ARG(3);
-    uint32_t protect = HLE_ARG(4);
+    /* Xbox 360 form: (&base, &size, alloc_type, protect,
+     * debug_memory). There is NO ZeroBits argument (that is
+     * Windows NT); decoding one shifts every argument and
+     * faults/fails the first real call. MEM_COMMIT 0x1000,
+     * MEM_RESERVE 0x2000, MEM_LARGE_PAGES 0x20000000 (64KiB
+     * window; plain requests use the 4KiB window below
+     * 0x40000000). Reserve costs no pages; commit zeroes only
+     * newly committed pages. */
+    uint32_t base_ptr = HLE_ARG(0), size_ptr = HLE_ARG(1);
+    uint32_t alloc_type = HLE_ARG(2), protect = HLE_ARG(3);
     uint32_t want, size, granule, addr = 0, status;
     uint64_t rounded;
     int large, commit;
@@ -4443,6 +4461,11 @@ HLE_IMPL(NtAllocateVirtualMemory) {
         status = HLE_STATUS_NO_MEMORY;
     } else if (want >= 0x10000u) {
         addr = want & ~(granule - 1);
+        /* Cover the whole [want, want+size) range: rounding size
+         * alone leaves the tail past addr+rounded uncommitted
+         * for unaligned wants (guest faults on its own alloc). */
+        rounded = ((uint64_t)size + (want - addr) + granule - 1)
+                  & ~(uint64_t)(granule - 1);
         if ((uint64_t)addr + rounded > 0x100000000ull) {
             status = HLE_STATUS_NO_MEMORY;
             addr = 0;
@@ -4454,7 +4477,7 @@ HLE_IMPL(NtAllocateVirtualMemory) {
             status = 0xC0000018u; /* STATUS_CONFLICTING_ADDRESSES */
             addr = 0;
         } else if (commit
-                   && hle_vm_commit(base, addr, rounded) != 0) {
+                   && hle_vm_commit(base, addr, rounded, protect) != 0) {
             status = HLE_STATUS_NO_MEMORY;
             addr = 0;
         } else {
@@ -4464,20 +4487,20 @@ HLE_IMPL(NtAllocateVirtualMemory) {
         /* want==0 (or a tiny hint the old code treated as 0). */
         if (large)
             addr = hle_vm_find(0x40000000u, 0x70000000u, rounded,
-                               granule, zero_bits);
+                               granule, 0);
         else
             addr = hle_vm_find(0x00010000u, 0x40000000u, rounded,
-                               granule, zero_bits);
+                               granule, 0);
         if (!addr) /* fall back to the other window */
             addr = large
                 ? hle_vm_find(0x00010000u, 0x40000000u, rounded,
-                              0x1000u, zero_bits)
+                              0x1000u, 0)
                 : hle_vm_find(0x40000000u, 0x70000000u, rounded,
-                              0x10000u, zero_bits);
+                              0x10000u, 0);
         if (!addr) {
             status = HLE_STATUS_NO_MEMORY;
         } else if (commit
-                   && hle_vm_commit(base, addr, rounded) != 0) {
+                   && hle_vm_commit(base, addr, rounded, protect) != 0) {
             status = HLE_STATUS_NO_MEMORY;
             addr = 0;
         } else {
@@ -4486,10 +4509,10 @@ HLE_IMPL(NtAllocateVirtualMemory) {
     }
     fprintf(stderr, "[applex360] NtAllocateVirtualMemory "
                     "want=0x%08x size=0x%x type=0x%x "
-                    "protect=0x%x zeroBits=%u -> addr=0x%08x "
+                    "protect=0x%x -> addr=0x%08x "
                     "rounded=0x%llx status=0x%08x "
                     "heapNext=0x%x\n",
-            want, size, alloc_type, protect, zero_bits, addr,
+            want, size, alloc_type, protect, addr,
             (unsigned long long)rounded, status, hle_heap_next);
     pthread_mutex_unlock(&hle_lock);
     if (status == HLE_STATUS_OK) {
@@ -4514,11 +4537,19 @@ HLE_IMPL(NtFreeVirtualMemory) {
     }
     pthread_mutex_lock(&hle_lock);
     if (!size && (free_type & 0x8000u)) {
+        /* Whole contiguous reservation — but never walk into
+         * the heap arena: it is marked reserved and sits
+         * directly below the 64KiB-window allocations, so an
+         * unbounded walk "releases" the heap too. */
         uint32_t lo = addr & ~0xFFFu, hi = lo;
-        while (lo >= 0x1000u
+        uint32_t lo_min = addr >= HLE_HEAP_BASE + HLE_HEAP_SIZE
+            ? HLE_HEAP_BASE + HLE_HEAP_SIZE : 0x1000u;
+        uint32_t hi_max = addr < HLE_HEAP_BASE
+            ? HLE_HEAP_BASE : 0xFFFFF000u;
+        while (lo > lo_min
                && hle_vm_bit(hle_vm_reserved, (lo - 0x1000u) >> 12))
             lo -= 0x1000u;
-        while (hi < 0xFFFFF000u
+        while (hi < hi_max
                && hle_vm_bit(hle_vm_reserved, hi >> 12))
             hi += 0x1000u;
         addr = lo;
@@ -4554,9 +4585,7 @@ HLE_IMPL(NtProtectVirtualMemory) {
             end = (uintptr_t)(base + addr + size + page - 1)
                   & ~((uintptr_t)page - 1);
             mprotect((void *)start, end - start,
-                     HLE_ARG(2) == 0x01u
-                         ? PROT_NONE
-                         : PROT_READ | PROT_WRITE);
+                     hle_vm_host_prot(HLE_ARG(2)));
         }
     }
     if (old_ptr) PPC_STORE32(base, old_ptr, 0x04);
@@ -4566,7 +4595,9 @@ HLE_IMPL(NtQueryVirtualMemory) {
     /* MEMORY_BASIC_INFORMATION-ish: base, alloc base, protect,
      * region size, state, protect, type (BE words). State and
      * region size come from the VM bitmaps. */
-    uint32_t addr = HLE_ARG(1), buf = HLE_ARG(3);
+    /* Xbox form: (base_address, info_ptr, region_type). */
+    uint32_t addr = HLE_ARG(0), buf = HLE_ARG(1);
+    if (HLE_ARG(2) > 2u) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     uint32_t page, state, run = 0;
     if (!buf) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     page = addr >> 12;
@@ -8597,22 +8628,23 @@ HLE_IMPL(MmDoubleMapMemory) {
     uint64_t size = ((uint64_t)HLE_ARG(1) + 0xFFFu) & ~0xFFFull;
     if (addr && size && addr < 0x80000000u) {
         pthread_mutex_lock(&hle_lock);
-        hle_vm_commit(base, addr, size);
+        hle_vm_commit(base, addr, size, 0x04u);
         pthread_mutex_unlock(&hle_lock);
     }
     HLE_RET(HLE_ARG(0));
 }
 HLE_IMPL(MmUnmapMemory) { HLE_RET(0); }
 HLE_IMPL(MmMapIoSpace) {
-    /* (physical_addr, size, protect) identity model + commit. */
-    uint32_t addr = HLE_ARG(0) & ~0xFFFu;
-    uint64_t size = ((uint64_t)HLE_ARG(1) + 0xFFFu) & ~0xFFFull;
+    /* Xbox form: (unk0, src_addr, size, flags). Identity model
+     * + commit so touching it does not fault on PROT_NONE. */
+    uint32_t addr = HLE_ARG(1) & ~0xFFFu;
+    uint64_t size = ((uint64_t)HLE_ARG(2) + 0xFFFu) & ~0xFFFull;
     if (addr && size && addr < 0x80000000u) {
         pthread_mutex_lock(&hle_lock);
-        hle_vm_commit(base, addr, size);
+        hle_vm_commit(base, addr, size, 0x04u);
         pthread_mutex_unlock(&hle_lock);
     }
-    HLE_RET(HLE_ARG(0));
+    HLE_RET(HLE_ARG(1));
 }
 HLE_IMPL(MmUnmapIoSpace) { HLE_RET(0); }
 HLE_IMPL(MmLockAndMapSegmentArray) { HLE_RET(0); }
@@ -8635,10 +8667,15 @@ HLE_IMPL(MmDbgReleaseAddress) { HLE_RET(0); }
 HLE_IMPL(MmGetPoolPagesType) { HLE_RET(0); }
 HLE_IMPL(MmResetLowestAvailablePages) { HLE_RET(0); }
 HLE_IMPL(NtAllocateEncryptedMemory) {
-    HLE_RET(hle_alloc(base, HLE_ARG(0), 0x454E4352u, 4096));
+    /* Xbox form: (unk, region_size, &base_out) -> status. */
+    uint32_t addr = hle_alloc(base, HLE_ARG(1), 0x454E4352u, 4096);
+    if (!addr) HLE_RET(HLE_STATUS_NO_MEMORY);
+    if (HLE_ARG(2)) PPC_STORE32(base, HLE_ARG(2), addr);
+    HLE_RET(0);
 }
 HLE_IMPL(NtFreeEncryptedMemory) {
-    hle_free(base, HLE_ARG(0));
+    /* Xbox form: (region_type, &base_ptr). */
+    if (HLE_ARG(1)) hle_free(base, PPC_LOAD32(base, HLE_ARG(1)));
     HLE_RET(0);
 }
 HLE_IMPL(NtQueryDirectoryObject) {

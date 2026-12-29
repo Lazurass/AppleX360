@@ -799,8 +799,8 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
      * 64KiB window at/above the old arena end. */
     st32(base, heap, 0);
     st32(base, heap + 4, 0x10000000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x2000u | 0x20000000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x2000u | 0x20000000u, 0x04, 0, 0);
     addr = ld32(base, heap);
     size = ld32(base, heap + 4);
     fprintf(stderr, "[test] reserve rc=0x%x addr=0x%08x "
@@ -810,16 +810,16 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
     /* Commit a subrange, write/read it (the beta-91 fault). */
     st32(base, heap, addr + 0x10000u);
     st32(base, heap + 4, 0x2000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x1000u | 0x20000000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x1000u | 0x20000000u, 0x04, 0, 0);
     if (rc != 0) ok = 0;
     st32(base, addr + 0x12000u, 0xdeadbeefu);
     if (ld32(base, addr + 0x12000u) != 0xdeadbeefu) ok = 0;
     /* Re-commit must not wipe live data. */
     st32(base, heap, addr + 0x10000u);
     st32(base, heap + 4, 0x2000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x1000u | 0x20000000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x1000u | 0x20000000u, 0x04, 0, 0);
     if (rc != 0 || ld32(base, addr + 0x12000u) != 0xdeadbeefu)
         ok = 0;
     /* Release whole reservation, reserve again. */
@@ -830,8 +830,8 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
     if (rc != 0) ok = 0;
     st32(base, heap, 0);
     st32(base, heap + 4, 0x10000000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x3000u | 0x20000000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x3000u | 0x20000000u, 0x04, 0, 0);
     addr = ld32(base, heap);
     fprintf(stderr, "[test] re-reserve+commit rc=0x%x "
                     "addr=0x%08x\n", rc, addr);
@@ -841,19 +841,37 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
     /* Plain 4KiB-window allocation. */
     st32(base, heap, 0);
     st32(base, heap + 4, 0x3000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x3000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x3000u, 0x04, 0, 0);
     addr = ld32(base, heap);
     fprintf(stderr, "[test] small rc=0x%x addr=0x%08x\n",
             rc, addr);
     if (rc != 0 || !addr || addr >= 0x40000000u) ok = 0;
     st32(base, addr + 0x2000u, 0xabcdef01u);
     if (ld32(base, addr + 0x2000u) != 0xabcdef01u) ok = 0;
+    /* Unaligned fixed want: allocation must cover the tail
+     * [want, want+size), not just addr+rounded(size). */
+    st32(base, heap, 0x20001234u);
+    st32(base, heap + 4, 0x1000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x3000u, 0x04, 0, 0);
+    addr = ld32(base, heap); size = ld32(base, heap + 4);
+    if (rc != 0 || addr != 0x20001000u || size < 0x2000u) ok = 0;
+    st32(base, 0x20001234u + 0xFFCu, 0xfeedfaceu);
+    if (ld32(base, 0x20001234u + 0xFFCu) != 0xfeedfaceu) ok = 0;
+    /* Exact reported address shape: commit at 0x60002000. */
+    st32(base, heap, 0x60002000u);
+    st32(base, heap + 4, 0x1000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x3000u | 0x20000000u, 0x04, 0, 0);
+    if (rc != 0) ok = 0;
+    st32(base, 0x60002000u, 0x60002000u);
+    if (ld32(base, 0x60002000u) != 0x60002000u) ok = 0;
     /* Huge size must fail, not wrap. */
     st32(base, heap, 0);
     st32(base, heap + 4, 0xfffff000u);
-    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
-                  0x3000u | 0x20000000u, 0x04, 0);
+    rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                  0x3000u | 0x20000000u, 0x04, 0, 0);
     if (rc == 0) ok = 0;
     fprintf(stderr, "[test] RESULT=%s\n", ok ? "PASS" : "FAIL");
     ctx->r[3] = ok ? 42 : 13;

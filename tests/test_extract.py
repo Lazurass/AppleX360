@@ -3,7 +3,7 @@ import struct
 import tempfile
 import unittest
 
-from x360.extract import MAGIC, SECTOR, Xdvdfs
+from x360.extract import MAGIC, SECTOR, Xdvdfs, XdvdfsError
 
 
 def entry(left, right, sector, size, attrs, name):
@@ -45,6 +45,29 @@ class TestExtract(unittest.TestCase):
                 self.assertEqual(f.read(), b"XEX2fake")
             with open(os.path.join(tmp, "out", "data", "a.bin"), "rb") as f:
                 self.assertEqual(f.read(), b"hello")
+
+
+    def test_traversal_name_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = os.path.join(tmp, "evil.iso")
+            make_image(iso)
+            with open(iso, "r+b") as f:
+                f.seek(34 * SECTOR + 14)
+                f.write(b"../evil.xex"[:11])
+            with Xdvdfs(iso) as fs:
+                with self.assertRaises(XdvdfsError):
+                    fs.entries()
+
+    def test_out_of_bounds_entry_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = os.path.join(tmp, "oob.iso")
+            make_image(iso)
+            with open(iso, "r+b") as f:
+                f.seek(34 * SECTOR + 4)
+                f.write(struct.pack("<I", 999999))
+            with Xdvdfs(iso) as fs:
+                with self.assertRaises(XdvdfsError):
+                    fs.entries()
 
 
 if __name__ == "__main__":

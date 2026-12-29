@@ -258,7 +258,10 @@ def prep(export_dir: str, *, verify_hashes: bool = True,
          sample: int = 0) -> dict:
     """Full prep report. Raises PrepError/PackageError on stop."""
     export_dir = os.path.abspath(export_dir)
-    facts = validate_export(export_dir)
+    try:
+        facts = validate_export(export_dir)
+    except PackageError as exc:
+        raise PrepError(str(exc)) from exc
     manifest = facts["manifest"]
     warnings = []
 

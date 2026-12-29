@@ -1081,8 +1081,13 @@ enum Arm64Backend {
                 guard xo == 16 || xo == 528 else {
                     return unsupported(em, "op19-xo\(xo)")
                 }
-                if xo == 16 && bo == 20 && !lk {
-                    em.epilogue() // blr: return to host caller
+                if xo == 16 && !lk {
+                    // bclr any BO (blr/beqlr/bnelr/...): return
+                    // to host caller when condition holds. LR is
+                    // an interior return address, NOT a dispatch
+                    // target — helperCall(lr) fatals on the first
+                    // taken conditional return.
+                    em.withCond(bo: bo, bi: bi) { em.epilogue() }
                     return .ok
                 }
                 let offset = xo == 16
@@ -1407,16 +1412,16 @@ enum Arm64Backend {
                 switch xo {
                 case 235:
                     em.rr(0x9B00_7C00, 8, 8, 9, w32: true) // mul w
-                case 75: // mulhw
+                case 75: // mulhw: high word of 32x32->64
                     em.e(0x9340_7C00 | 8 << 5 | 8) // sxtw
                     em.e(0x9340_7C00 | 9 << 5 | 9)
-                    em.rr(0x9B40_7C00, 8, 8, 9) // smulh
-                    em.ubfx(8, 8, 0, 32)
+                    em.rr(0x9B00_7C00, 8, 8, 9) // mul x
+                    em.ubfx(8, 8, 32, 32)
                 case 11: // mulhwu
                     em.ubfx(8, 8, 0, 32)
                     em.ubfx(9, 9, 0, 32)
-                    em.rr(0x9BC0_7C00, 8, 8, 9) // umulh
-                    em.ubfx(8, 8, 0, 32)
+                    em.rr(0x9B00_7C00, 8, 8, 9) // mul x
+                    em.ubfx(8, 8, 32, 32)
                 default: // divw / divwu: divisor 0 -> 0
                     em.e(0x7100_0000 | 9 << 5 | 31) // cmp w9, #0
                     let zero = em.newLabel()
@@ -1646,12 +1651,12 @@ enum Arm64Backend {
                 // host-coherent nops
                 em.e(0xD503_201F) // nop
                 return .ok
-            case 1014: // dcbz: zero 32-byte block at EA & ~31
+            case 1014: // dcbz: Xenon line is 128B, zero EA & ~127
                 eaIndexed(em, ra: ra, rb: rb)
-                em.movImm(16, UInt64(bitPattern: Int64(-32)))
+                em.movImm(16, UInt64(bitPattern: Int64(-128)))
                 em.rr(0x8A00_0000, 14, 14, 16) // and
                 em.rr(0x8B00_0000, 8, 20, 14) // add x8, x20, x14
-                for off in [0, 8, 16, 24] {
+                for off in stride(from: 0, through: 120, by: 8) {
                     em.e(0xF900_0000 | UInt32(off / 8) << 10
                         | 8 << 5 | 31) // str xzr, [x8, #off]
                 }

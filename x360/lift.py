@@ -954,7 +954,7 @@ def _decode_op31(word, pc, name, rt, ra, rb, rc) -> Instruction:
         if name == "dcbz":
             ea = _ea_indexed(ra, rb)
             return ins(f"dcbz r{ra}, r{rb}",
-                       f"memset(base + (({ea}) & ~31u), 0, 32);",
+                       f"memset(base + (({ea}) & ~127u), 0, 128);",
                        ra=ra, rb=rb)
         return ins(name, f"{name} r{ra}, r{rb}",
                    f"/* {name}: host-coherent nop */", ra=ra, rb=rb)
@@ -1698,6 +1698,8 @@ def _emit(d: Instruction, func_start: int, func_end: int) -> str:
             action = (f"{{ uint32_t t = (uint32_t)ctx->{reg}; "
                       f"ctx->lr = 0x{(d.pc + 4) & 0xFFFFFFFF:08x}u; "
                       f"ppc_call_indirect(ctx, base, t); }}")
+        elif reg == "lr":
+            action = "return;"  # bclr non-lk: LR is return addr
         else:
             action = (f"{{ ppc_call_indirect(ctx, base, "
                       f"(uint32_t)ctx->{reg}); return; }}")
