@@ -33,9 +33,15 @@ import Foundation
 /// prologue); direct call/tail sites also set x2 = target.
 /// twi/tdi (condition evaluated), tw and sc call the runtime
 /// helper _ppc_trap(ctx, base, pc, word) — log-and-continue
-/// semantics live in the runtime, not here. Estimates
-/// vexptefp/vlogefp (+128), OE forms, lswx/stswx, privileged
-/// and other SPRs and everything else are counted unsupported
+/// semantics live in the runtime, not here. vexptefp/vlogefp
+/// (+128) evaluate a float64 polynomial in NEON (<= 1 float
+/// ulp vs exp2f/log2f, vecExpLog). Embedded data words in
+/// .pdata ranges (nonzero op0, invalid rld forms, op6 VMX128
+/// shift code4 10/11) are padding-counted and BRK-trapped if
+/// executed, like Translator; op31 xo827 is sradi with sh
+/// bit5 set (sh >= 32), a real instruction, and is translated.
+/// OE forms, lswx/stswx, privileged and other SPRs and
+/// everything else are counted unsupported
 /// (named where known) and emit BRK — loud if ever executed,
 /// never a silent miscompile. Even at 0 unsupported the object
 /// is NOT a playable build: runtime/HLE are not native-linked
@@ -75,6 +81,16 @@ enum Arm64Backend {
         let padding: Int
         let objectBytes: Int
         let topUnsupported: [NameCount]
+        // Link proof (docs/LINK.md): BRANCH26 resolution
+        // measurement, not a link. Runtime/HLE hooks and
+        // external _sub_* targets are still undefined.
+        let relocations: Int
+        let resolvedRelocations: Int
+        let runtimeHookRelocations: Int
+        let externalSubSymbols: Int
+        let textBytes: Int
+        let maxBranchDelta: Int
+        let outOfRangeRelocations: Int
         var percent: Int {
             instructions > 0 ? supported * 100 / instructions : 0
         }
@@ -697,7 +713,7 @@ enum Arm64Backend {
         }
 
         func unsupported(_ em: Emitter, _ name: String) -> Outcome {
-            em.e(0xD420_0000) // brk: loud, never silent
+            em.e(0xD420_6C00) // brk #0x360: loud, never silent
             return .unsupported(name)
         }
 
@@ -717,7 +733,7 @@ enum Arm64Backend {
                 // Nonzero op0 is data embedded in .pdata ranges
                 // (jump tables / constants), counted with padding
                 // like Translator; BRK if ever executed.
-                em.e(0xD420_0000)
+                em.e(0xD420_6C00)
                 return .padding
             }
             if word == 0x6000_0000 {
@@ -1432,7 +1448,10 @@ enum Arm64Backend {
                 em.storeG(8, ra)
                 record(8)
                 return .ok
-            case 826: // sradi (sh bit5 is instruction bit1)
+            case 826, 827: // sradi (XS-form: 9-bit XO 413 in
+                // bits 2-10, sh bit5 in bit1, Rc in bit0, so
+                // xo is 826 for sh < 32 and 827 for sh >= 32;
+                // both real, sh extraction below handles both)
                 let sh = rb | (Int(word & 2) << 4)
                 em.loadG(8, rt)
                 em.movImm(9, UInt64(sh))
@@ -2025,7 +2044,12 @@ enum Arm64Backend {
                        : ((UInt64(1) << UInt64(mb + 1)) - 1)
                            << UInt64(63 - mb))
             } else {
-                return unsupported(em, "rld")
+                // Invalid rld form (xoMd/xoMds combo hardware
+                // does not define): embedded data word,
+                // padding-counted, BRK if executed
+                // (Translator; Deadpool rld:10).
+                em.e(0xD420_6C00) // brk #0x360
+                return .padding
             }
             em.loadG(8, rt)
             if let sh = shiftImm {
@@ -2087,6 +2111,179 @@ enum Arm64Backend {
             if fz { fzBegin(em) }
             em.e(base | 1 << 5 | 0)
             if fz { fzEnd(em) }
+            em.storeV(0, vd)
+        }
+
+
+        /// dup v<dest>.2d, x8 with x8 = bits (float64/int64
+        /// pattern), for vecExpLog constants.
+        func vecConstD(_ em: Emitter, dest: Int, bits: UInt64) {
+            em.movImm(8, bits)
+            em.e(0x4E08_0C00 | 8 << 5 | UInt32(dest)) // dup.2d
+        }
+
+        /// dup v<dest>.4s, w8 with w8 = bits (float32 pattern).
+        func vecConstS(_ em: Emitter, dest: Int, bits: UInt32) {
+            em.movImm(8, UInt64(bits))
+            dupW(em, dest: dest, wreg: 8, bits: 32)
+        }
+
+        /// Float64 Horner: sum coeffs[i] * x^i, FMLA, p/tmp
+        /// alternate as accumulator; returns accumulator reg.
+        /// Mirrors arm64.py _vec_horner_d exactly.
+        func vecHornerD(_ em: Emitter, coeffs: [UInt64],
+                        x: Int, p: Int, tmp: Int) -> Int {
+            vecConstD(em, dest: p, bits: coeffs[coeffs.count - 1])
+            var cur = p
+            var nxt = tmp
+            for coeff in coeffs.dropLast().reversed() {
+                vecConstD(em, dest: nxt, bits: coeff)
+                em.rr(0x4E60_CC00, nxt, x, cur) // fmla.2d
+                let swap = cur
+                cur = nxt
+                nxt = swap
+            }
+            return cur
+        }
+
+        /// vexptefp/vlogefp (+128). NEON has no exp2/log2, so
+        /// each lane widens to float64 (fcvtl/2), evaluates a
+        /// polynomial there, and narrows back (fcvtn/2):
+        /// exp2 via k = rint(clamp(x, -150, 128)), r = x - k,
+        /// 2^k * sum (ln2^i / i!) r^i (i = 0..9, scaling adds
+        /// k << 52 to the exponent bits); log2 via exponent
+        /// extraction (denormal inputs widen to normal doubles
+        /// and stay finite -- Translator flushes only the
+        /// result), m in [sqrt(1/2), sqrt(2)), s = (m-1)/(m+1),
+        /// e + s * sum ((2/ln2)/(2i+1)) s^(2i) (i = 0..7).
+        /// Truncation < 7e-12 relative (exp) / < 2e-14 abs
+        /// (log): correctly rounded to float except rare
+        /// double-rounding boundaries, <= 1 ulp vs exp2f/log2f
+        /// (model verified in tests/test_arm64.py). Specials
+        /// mirror PPC_FLUSHF(exp2f/log2f(x)): NaN -> quiet NaN
+        /// (payload | 0x400000), exp2(+inf/overflow) = +inf,
+        /// exp2(-inf) = +0, log2(+-0) = -inf, log2(x < 0 incl.
+        /// -inf) = qNaN 0x7FC00000, log2(+inf) = +inf. Result
+        /// denormal flush is explicit bit masking (exponent
+        /// field 0 -> sign only), not FPCR.FZ, so denormal
+        /// inputs are not flushed. v1 = input (preserved for
+        /// selects), v2/v3 = float64 halves, v0 = result.
+        /// Instruction-for-instruction mirror of arm64.py
+        /// _vec_exp_log; coefficient bit patterns identical.
+        func vecExpLog(_ em: Emitter, isExp: Bool, vd: Int,
+                       vb: Int) {
+            let expCoeffs: [UInt64] = [
+                0x3FF0_0000_0000_0000, 0x3FE6_2E42_FEFA_39EF,
+                0x3FCE_BFBD_FF82_C58F, 0x3FAC_6B08_D704_A0C0,
+                0x3F83_B2AB_6FBA_4E77, 0x3F55_D87F_E78A_6731,
+                0x3F24_3091_2F86_C787, 0x3EEF_FCBF_C588_B0C7,
+                0x3EB6_2C02_23A5_C824, 0x3E7B_5253_D395_E7C4,
+            ]
+            let logCoeffs: [UInt64] = [
+                0x4007_1547_652B_82FE, 0x3FEE_C709_DC3A_03FD,
+                0x3FE2_776C_50EF_9BFE, 0x3FDA_6176_2A7A_DED9,
+                0x3FD4_84B1_3D7C_02A9, 0x3FD0_C9A8_4994_022D,
+                0x3FCC_68F5_68D3_1760, 0x3FC8_9F3B_1694_CFFE,
+            ]
+            em.loadV(1, vb)
+            for half in 0..<2 {
+                let d = 2 + half
+                let cvtBase: UInt32 = half == 0
+                    ? 0x0E61_7800 : 0x4E61_7800 // fcvtl / fcvtl2
+                em.e(cvtBase | 1 << 5 | UInt32(d))
+                if isExp {
+                    vecConstD(em, dest: 7,
+                              bits: 0x4060_0000_0000_0000) // 128
+                    em.rr(0x4EE0_F400, d, d, 7) // fmin.2d
+                    vecConstD(em, dest: 7,
+                              bits: 0xC062_C000_0000_0000) // -150
+                    em.rr(0x4E60_F400, d, d, 7) // fmax.2d
+                    em.e(0x4E61_8800 | UInt32(d) << 5 | 4)
+                    // frintn v4.2d, d.2d (k)
+                    em.rr(0x4EE0_D400, 5, d, 4) // fsub r = x - k
+                    let p = vecHornerD(em, coeffs: expCoeffs,
+                                       x: 5, p: 6, tmp: 7)
+                    em.e(0x4EE1_B800 | 4 << 5 | 4) // fcvtzs.2d k
+                    em.e(0x4F00_5400 | UInt32(64 + 52) << 16
+                         | 4 << 5 | 4) // shl v4.2d, v4.2d, #52
+                    em.rr(0x4EE0_8400, d, p, 4) // add.2d scale
+                } else {
+                    em.e(0x6F00_0400 | UInt32(128 - 52) << 16
+                         | UInt32(d) << 5 | 4)
+                    // ushr v4.2d, d.2d, #52 (exponent field)
+                    vecConstD(em, dest: 7, bits: 0x7FF)
+                    em.rr(0x4E20_1C00, 4, 4, 7) // and.16b
+                    vecConstD(em, dest: 7, bits: 1023)
+                    em.rr(0x6EE0_8400, 4, 4, 7) // sub.2d
+                    em.e(0x4E61_D800 | 4 << 5 | 4) // scvtf.2d e
+                    vecConstD(em, dest: 7,
+                              bits: 0x000F_FFFF_FFFF_FFFF)
+                    em.rr(0x4E20_1C00, d, d, 7) // and mantissa
+                    vecConstD(em, dest: 7,
+                              bits: 0x3FF0_0000_0000_0000) // 1.0
+                    em.rr(0x4EA0_1C00, d, d, 7) // orr m in [1,2)
+                    vecConstD(em, dest: 7,
+                              bits: 0x3FF6_A09E_667F_3BCD) // sqrt2
+                    em.rr(0x6EE0_E400, 6, d, 7) // fcmgt m > sqrt2
+                    vecConstD(em, dest: 7,
+                              bits: 0x3FE0_0000_0000_0000) // 0.5
+                    em.rr(0x6E60_DC00, 5, d, 7) // fmul m / 2
+                    em.rr(0x4EA0_1C00, 7, 6, 6) // orr mask copy
+                    em.rr(0x6E60_1C00, 7, 5, d) // bsl m select
+                    em.rr(0x4EA0_1C00, d, 7, 7) // orr mov m
+                    vecConstD(em, dest: 7,
+                              bits: 0x3FF0_0000_0000_0000) // 1.0
+                    em.rr(0x4E60_D400, 5, 4, 7) // fadd e + 1
+                    em.rr(0x6E60_1C00, 6, 5, 4) // bsl e select
+                    em.rr(0x4EA0_1C00, 4, 6, 6) // orr mov e
+                    vecConstD(em, dest: 7,
+                              bits: 0x3FF0_0000_0000_0000) // 1.0
+                    em.rr(0x4EE0_D400, d, d, 7) // fsub f = m - 1
+                    vecConstD(em, dest: 7,
+                              bits: 0x4000_0000_0000_0000) // 2.0
+                    em.rr(0x4E60_D400, 6, d, 7) // fadd 2 + f
+                    em.rr(0x6E60_FC00, 5, d, 6) // fdiv s
+                    em.rr(0x6E60_DC00, 6, 5, 5) // fmul s^2
+                    let q = vecHornerD(em, coeffs: logCoeffs,
+                                       x: 6, p: d, tmp: 7)
+                    em.rr(0x4E60_CC00, 4, 5, q) // fmla e += s*q
+                    em.rr(0x4EA0_1C00, d, 4, 4) // orr mov result
+                }
+            }
+            em.e(0x0E61_6800 | 2 << 5 | 0) // fcvtn v0.2s, v2.2d
+            em.e(0x4E61_6800 | 3 << 5 | 0) // fcvtn2 v0.4s, v3.2d
+            if !isExp {
+                em.e(0x4F00_E400 | 2) // movi v2.16b, #0
+                em.rr(0x4E20_E400, 3, 1, 2) // fcmeq x == 0
+                vecConstS(em, dest: 4, bits: 0xFF80_0000) // -inf
+                em.rr(0x6E60_1C00, 3, 4, 0) // bsl log2(+-0)
+                em.rr(0x4EA0_1C00, 0, 3, 3) // orr mov
+                em.rr(0x6EA0_E400, 3, 2, 1) // fcmgt 0 > x
+                vecConstS(em, dest: 4, bits: 0x7FC0_0000) // qNaN
+                em.rr(0x6E60_1C00, 3, 4, 0) // bsl log2(x < 0)
+                em.rr(0x4EA0_1C00, 0, 3, 3) // orr mov
+                vecConstS(em, dest: 3, bits: 0x7F80_0000) // +inf
+                em.rr(0x6EA0_8C00, 3, 1, 3) // cmeq x == +inf
+                vecConstS(em, dest: 4, bits: 0x7F80_0000) // +inf
+                em.rr(0x6E60_1C00, 3, 4, 0) // bsl log2(+inf)
+                em.rr(0x4EA0_1C00, 0, 3, 3) // orr mov
+            }
+            em.rr(0x4E20_E400, 3, 1, 1) // fcmeq x == x
+            em.e(0x6E20_5800 | 3 << 5 | 3) // mvn NaN mask
+            vecConstS(em, dest: 4, bits: 0x0040_0000) // quiet
+            em.rr(0x4EA0_1C00, 4, 1, 4) // orr qNaN payload
+            em.rr(0x6E60_1C00, 3, 4, 0) // bsl NaN select
+            em.rr(0x4EA0_1C00, 0, 3, 3) // orr mov
+            // PPC_FLUSHF result: exponent 0 -> sign bit only.
+            em.e(0x6F20_0400 | UInt32(32 - 23) << 16 | 0 << 5 | 3)
+            // ushr v3.4s, v0.4s, #23
+            vecConstS(em, dest: 4, bits: 0xFF)
+            em.rr(0x4E20_1C00, 3, 3, 4) // and exponent field
+            em.e(0x4EA0_9800 | 3 << 5 | 3) // cmeq v3.4s, #0
+            vecConstS(em, dest: 4, bits: 0x8000_0000) // sign
+            em.rr(0x4E20_1C00, 4, 0, 4) // and sign bit
+            em.rr(0x6E60_1C00, 3, 4, 0) // bsl flush select
+            em.rr(0x4EA0_1C00, 0, 3, 3) // orr mov
             em.storeV(0, vd)
         }
 
@@ -2767,10 +2964,9 @@ enum Arm64Backend {
                 fzEnd(em)
                 em.storeV(0, vd)
                 return .ok
-            case 394:
-                return unsupported(em, "vexptefp")
-            case 458:
-                return unsupported(em, "vlogefp")
+            case 394, 458: // vexptefp / vlogefp
+                vecExpLog(em, isExp: xo == 394, vd: vd, vb: vb)
+                return .ok
             case 1540: // mfvscr: VSCR into word lane 3
                 em.rr(0x6E20_1C00, 0, 0, 0) // eor zero
                 em.loadCtxW(8, Arm64Backend.vscrOffset)
@@ -3099,9 +3295,11 @@ enum Arm64Backend {
         }
 
         /// VMX128 op5/op6 forms, mirroring lift.py
-        /// _decode_vmx128 (vexptefp128/vlogefp128 unsupported,
-        /// named; vrlw128/vcmpbfp128/vrlimi128/vupkd3d128/
-        /// vpkd3d128/vslo128/vsro128 from Translator).
+        /// _decode_vmx128 (vexptefp128/vlogefp128 via
+        /// vecExpLog; vrlw128/vcmpbfp128/vrlimi128/
+        /// vupkd3d128/vpkd3d128/vslo128/vsro128 from
+        /// Translator; op6 shift code4 10/11 fallthrough is
+        /// embedded data, padding-counted).
         func decodeVmx128(_ em: Emitter, word: UInt32, op: Int,
                           ra: Int, vd: Int, va: Int,
                           vb: Int) -> Outcome {
@@ -3236,10 +3434,10 @@ enum Arm64Backend {
                                  : 0x4F08_A400,
                              vd: vd, vb: vb, fz: false)
                     return .ok
-                case 0x6B:
-                    return unsupported(em, "vexptefp128")
-                case 0x6F:
-                    return unsupported(em, "vlogefp128")
+                case 0x6B, 0x6F: // vexptefp128 / vlogefp128
+                    vecExpLog(em, isExp: code7 == 0x6B,
+                              vd: vd, vb: vb)
+                    return .ok
                 default:
                     break
                 }
@@ -3400,6 +3598,20 @@ enum Arm64Backend {
                 vecPackD3d(em, vd: vd, vb: vb, type: ra >> 2,
                            mask: ra & 3, shift: code4 & 1)
                 return .ok
+            case 10, 11:
+                // No op6 shift form with code4 10/11 (those
+                // are vmaxfp128/vminfp128 in marker=0):
+                // embedded data word, padding-counted, BRK
+                // if executed (Translator; Deadpool
+                // shift10:1 + shift11:1, logged here under
+                // the generic "vmx128" name before). Only
+                // this fallthrough is data: code4 10/11 words
+                // matching vcsxwfp128/vcuxwfp128, vexptefp128/
+                // vlogefp128 (ra == 0) or vpermwi128 were
+                // already decoded above, exactly as in
+                // Translator's ordering.
+                em.e(0xD420_6C00) // brk #0x360
+                return .padding
             default:
                 return unsupported(em, "vmx128")
             }
@@ -3415,6 +3627,7 @@ enum Arm64Backend {
                 234: "addme",
                 58: "cntlzd",
                 27: "sld", 539: "srd", 794: "srad", 826: "sradi",
+                827: "sradi",
                 73: "mulhd", 9: "mulhdu",
                 144: "mtcrf",
                 778: "addo", 552: "subfo", 616: "nego",
@@ -3472,6 +3685,36 @@ enum Arm64Backend {
         }
 
         let object = machObject(compiler)
+        // Link proof: resolve every BRANCH26 against the
+        // defined set and measure the worst internal delta
+        // vs the +/-128MiB BL/B range (docs/LINK.md).
+        var definedOffsets: [String: Int] = [:]
+        for symbol in compiler.defined
+        where definedOffsets[symbol.name] == nil {
+            definedOffsets[symbol.name] = symbol.offset
+        }
+        var resolvedRelocations = 0
+        var runtimeHookRelocations = 0
+        var externalSubs = Set<UInt32>()
+        var maxBranchDelta = 0
+        var outOfRangeRelocations = 0
+        for reloc in compiler.relocs {
+            switch reloc.target {
+            case .helper, .trap:
+                runtimeHookRelocations += 1
+            case .sub(let address):
+                if let target = definedOffsets[reloc.target.symbol] {
+                    resolvedRelocations += 1
+                    let delta = target - reloc.offset
+                    maxBranchDelta = max(maxBranchDelta, abs(delta))
+                    if delta < -(1 << 27) || delta > (1 << 27) - 4 {
+                        outOfRangeRelocations += 1
+                    }
+                } else {
+                    externalSubs.insert(address)
+                }
+            }
+        }
         let instructions = compiler.supported + compiler.unsupported
         let top = compiler.byName
             .sorted { $0.value != $1.value
@@ -3490,6 +3733,7 @@ enum Arm64Backend {
           "topUnsupported": [\(top.map {
               "{\"name\": \"\($0.name)\", \"count\": \($0.count)}"
           }.joined(separator: ", "))],
+          "linkProof": {"relocations": \(compiler.relocs.count), "resolvedInternal": \(resolvedRelocations), "runtimeHookRelocations": \(runtimeHookRelocations), "externalSubSymbols": \(externalSubs.count), "textBytes": \(compiler.code.count), "maxBranchDelta": \(maxBranchDelta), "branchRangeLimit": \(1 << 27), "outOfRangeRelocations": \(outOfRangeRelocations), "linked": false},
           "complete": false,
           "playable": false
         }
@@ -3513,7 +3757,16 @@ enum Arm64Backend {
                       unsupported: compiler.unsupported,
                       padding: compiler.padding,
                       objectBytes: object.count,
-                      topUnsupported: top)
+                      topUnsupported: top,
+                      relocations: compiler.relocs.count,
+                      resolvedRelocations: resolvedRelocations,
+                      runtimeHookRelocations:
+                          runtimeHookRelocations,
+                      externalSubSymbols: externalSubs.count,
+                      textBytes: compiler.code.count,
+                      maxBranchDelta: maxBranchDelta,
+                      outOfRangeRelocations:
+                          outOfRangeRelocations)
     }
 
     /// MH_OBJECT arm64: one __TEXT,__text section, LC_BUILD_VERSION

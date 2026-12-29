@@ -264,6 +264,7 @@ _OP31 = {
     202: "addze", 200: "subfze", 234: "addme", 232: "subfme",
     # 64-bit shifts / sign extend / count
     27: "sld", 539: "srd", 794: "srad", 826: "sradi",
+    827: "sradi",  # XS-form: sh bit5 in bit1 (sh >= 32)
     986: "extsw", 58: "cntlzd",
     # indexed loads/stores incl. update + 64-bit + FP + vector
     55: "lwzux", 119: "lbzux", 183: "stwux", 247: "stbux",

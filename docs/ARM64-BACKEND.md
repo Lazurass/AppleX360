@@ -9,8 +9,8 @@ to AArch64 machine code and wrapped in a Mach-O relocatable object
 (`MH_OBJECT`, arm64) that can be linked with the guest runtime.
 
 It is **v3: integer core + scalar FPU + VMX128/AltiVec + the beta-77
-top-unsupported categories** (Swift mirror in `Arm64Backend.swift`,
-same scope). It does not make any title playable by itself, and it
+top-unsupported categories + the beta-78 last-23 categories**
+(Swift mirror in `Arm64Backend.swift`, same scope). It does not make any title playable by itself, and it
 must never be reported as a complete compile. The Compile stage stays
 orange (and packages stay `playable: false`) until a title reports
 **zero unsupported instructions** *and* the runtime/HLE is linked
@@ -26,6 +26,16 @@ percentage is whatever the next on-device log reports — not claimed
 here (the remaining 79 "other" plus any still-unsupported
 sub-variants, e.g. `vupkd3d128` types above 6, will still count).
 
+Deadpool beta-78 then reported the last 23 unsupported:
+`rld` 10, `op31-xo827` 4, `vexptefp128` 4, `vlogefp128` 3,
+`vmx128` 2. All five categories are now handled (below), so the
+*expected* next on-device log is zero unsupported from these
+categories — supported +11 (`vexptefp128`/`vlogefp128` 7 +
+`sradi` xo827 4), padding +12 (invalid `rld` 10 + VMX128 shift
+10/11 2), instruction total unchanged. That is an expectation
+from the beta-78 counts, not a measured result: the exact
+native % is whatever the next log reports.
+
 ## API
 
 ```python
@@ -37,7 +47,7 @@ result = compile_function(words, pc, known_entries={...})
 # result.unsupported   [(pc, word, reason)]     counted, BRK-trapped
 # result.instructions  total guest words
 # result.supported     translated words
-# result.padding       zero words skipped
+# result.padding       zero + embedded-data words (BRK-trapped)
 # result.complete      True only if unsupported is empty
 # result.extra_symbols [(symbol, byte_offset)]  interior-entry wrappers
 
@@ -128,6 +138,29 @@ their conventions and documented approximations:
   `mfsrin/mtsrin` index `sr[(r[rb]>>28)&15]`.
 - `mftb` reads host `cntvct_el0` (monotonic; different rate/origin
   from Translator's synthetic `PPC_TIMEBASE` counter).
+- **Embedded data words** in `.pdata` ranges — nonzero op0,
+  invalid `rld` forms (xoMd/xoMds combos hardware does not
+  define), and the op6 VMX128 marker=1 shift fallthrough with
+  code4 10/11 (Deadpool shift10:1 + shift11:1, previously logged
+  under Swift's generic `vmx128` name) — are counted with
+  `padding`, excluded from unsupported/coverage, and emitted as
+  a `BRK` trap that aborts loudly if ever executed, exactly like
+  Translator.swift's `PPC_UNIMPLEMENTED` data words. Detection
+  is precise and ordered like Translator: code4 10/11 words
+  matching `vcsxwfp128`/`vcuxwfp128`, `vexptefp128`/`vlogefp128`
+  (ra == 0) or `vpermwi128` decode as those real instructions;
+  only the shift fallthrough is data. Other invalid VMX128
+  forms stay counted unsupported, named where known.
+- **`op31-xo827` is not data**: `sradi` is XS-form (9-bit XO 413
+  in bits 2–10, sh bit5 in bit1, Rc in bit0), so the 10-bit
+  extraction `(word >> 1) & 0x3FF` yields 826 for sh < 32 and
+  827 for sh >= 32. The Python backend already translated both;
+  the Swift mirror only had 826, hence beta-78's `op31-xo827:4`.
+  Both are now translated as `sradi` in both mirrors (a BRK
+  padding trap would crash if those words are executed code).
+  Note Translator.swift currently padding-classifies xo827 as
+  data — that is a Translator bug to fix separately; the ARM64
+  backend deliberately does not mirror it.
 - D3D pack/unpack mirrors Translator's `PPC_HALF_TO_FLOAT` /
   `PPC_FLOAT_TO_HALF` / `PPC_PACK_D3D` exactly, including Xenos half
   exponent-31-as-normal, denormal flush to sign, pack mask/shift
@@ -157,6 +190,31 @@ their conventions and documented approximations:
   shifts, op5/op6 128 forms incl. `vperm128/vpermwi128`.
   VMX FP denormals flush via FPCR FZ set/restore around the op
   (inputs + result, `PPC_FLUSHF`); compares unflushed.
+  `vexptefp`/`vlogefp` (+128) are the exception: NEON has no
+  exp2/log2 instruction, so each lane widens to float64
+  (`fcvtl`/`fcvtl2`), evaluates a polynomial, and narrows back
+  (`fcvtn`/`fcvtn2`). exp2: `k = rint(clamp(x, -150, 128))`,
+  `r = x - k`, `2^k * sum (ln2^i / i!) r^i` (i = 0..9, Horner
+  FMLA, scaling by adding `k << 52` to the exponent bits);
+  truncation < 7e-12 relative. log2: exponent-field extraction
+  with `m` reduced to `[sqrt(1/2), sqrt(2))`, `s = (m-1)/(m+1)`,
+  `e + s * sum ((2/ln2)/(2i+1)) s^(2i)` (i = 0..7, atanh
+  series); truncation < 2e-14 absolute. Both are correctly
+  rounded to float except rare double-rounding boundary cases:
+  **≤ 1 ulp vs `exp2f`/`log2f`** (semantic model in
+  `tests/test_arm64.py`, sampled + edges). Specials mirror
+  Translator's `PPC_FLUSHF(exp2f(x))` / `PPC_FLUSHF(log2f(x))`
+  exactly: NaN → quiet NaN (input payload | `0x400000`),
+  exp2(+inf) = +inf, exp2(-inf) = +0, exp2 overflow (x ≥ 128)
+  = +inf, exp2 result denormal (x < -126) flushed to +0,
+  log2(±0) = -inf, log2(x < 0, incl. -inf) = canonical qNaN
+  `0x7FC00000`, log2(+inf) = +inf. The result flush is explicit
+  bit masking (exponent field 0 → sign bit only), *not*
+  FPCR.FZ, so denormal inputs are not flushed — log2 of a
+  denormal stays finite (≈ -149…-126), as in Translator.
+  (Like the rest of the backend this assumes the caller's FPCR
+  is round-to-nearest with FZ clear outside the FZ-wrapped ops;
+  FPSCR exception bits are not modelled.)
 - Carry arithmetic (`addc/adde/subfc/subfe/addze/subfze/addme/subfme`,
   non-OE), `rld*`, cache ops (host-coherent nops, `dcbz` zeroes),
   indexed-update loads/stores, `ldx/stdx/lwax/ldbrx/stdbrx`, `mtcrf`,
@@ -175,7 +233,7 @@ their conventions and documented approximations:
 
 ## Unsupported — counted + `BRK #0x360` trap, never faked
 
-- `vexptefp/vlogefp` (+128), `vupkd3d128` types above 6
+- `vupkd3d128` types above 6
 - OE overflow-recording forms — XER OV/SO not modelled
 - `lswx/stswx`, privileged `rfi`/tlb/`eciwx`/`ecowx`/`slbie`/`mcrxr`,
   SPRs other than LR/CTR/XER/VRSAVE (all named where known)
@@ -209,9 +267,14 @@ the code only runs on Apple silicon.
 
 ## Next steps
 
-1. On-device v3 log: exact native % + top unsupported for Deadpool.
-2. Remaining named gaps (exp/log estimates, OE, `lswx/stswx`,
-   privileged/SPRs) as counts demand.
-3. Link the object into the guest shell with the HLE/runtime and an
-   entry wrapper; only then can Compile go green, and only for titles
-   with zero unsupported instructions.
+1. On-device log after the beta-78 last-23 fix: exact native %
+   + top unsupported for Deadpool (expected zero unsupported
+   from the beta-78 categories; verify, don't assume).
+2. Remaining named gaps (OE, `lswx/stswx`, privileged/SPRs) as
+   counts demand. (Translator/lift `sradi` sh >= 32 xo827 decode
+   fixed alongside the last-23 backend fix.)
+3. Link per `docs/LINK.md`: link proof (landed — reloc resolution
+   + max branch delta in the compile log/manifest), then generic
+   runtime/HLE into the guest template, then the on-device
+   `GuestCode.dylib` linker. Compile goes green only after a
+   signed guest IPA boots to its first stub/crash-diag line.

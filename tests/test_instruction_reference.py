@@ -152,6 +152,16 @@ int main(void) {
         self.run_guest([extsb, BLR], "ctx.r[4] = 0x12345680u;",
                        "(int64_t)ctx.r[5] == -128")
 
+    def test_sradi_sh_at_least_32_xo827(self):
+        # XS-form: xo=(word>>1)&0x3FF is 826 (sh<32) or 827
+        # (sh>=32, sh bit5 in bit1). Both are real sradi; the
+        # xo827 form was misclassified as data (Deadpool: 4).
+        sradi37 = x31(4, 3, 5, 827)  # sradi r3, r4, 37
+        self.assertEqual(decode(sradi37, PC).mnemonic, "sradi")
+        self.run_guest([sradi37, BLR],
+                       "ctx.r[4] = (uint64_t)-1LL << 40;",
+                       "(int64_t)ctx.r[3] == -8")
+
     def test_bdnz_loop_and_bctr_jump_table(self):
         # Sum 5+4+3+2+1 via mtctr/bdnz, then jump-table via bctr:
         # harness dispatch adds 1000 for target A, 2000 for target B.

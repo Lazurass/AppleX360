@@ -775,10 +775,11 @@ struct ContentView: View {
                                 if !arm64.topUnsupported.isEmpty {
                                     await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                                 }
+                                await uiLog("[link] proof: \(arm64.relocations) relocs, \(arm64.resolvedRelocations) resolved internal, \(arm64.externalSubSymbols) external sub symbols, \(arm64.runtimeHookRelocations) runtime-hook relocs, text \(arm64.textBytes) bytes, max branch delta \(arm64.maxBranchDelta) bytes, out-of-range \(arm64.outOfRangeRelocations) — measurement only, not linked yet (docs/LINK.md)")
                                 if arm64.unsupported > 0 {
                                     await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet and runtime/HLE are not native-linked — arm64.o is not a playable build. No fake green.")
                                 } else {
-                                    await uiLog("[compile] Compile stays orange: all instructions native, but runtime/HLE are not native-linked yet — arm64.o alone is not a playable build. No fake green.")
+                                    await uiLog("[compile] Compile stays orange: all instructions native, but runtime/HLE are not native-linked into the guest yet — arm64.o alone is not a playable build. No fake green.")
                                 }
                             } else {
                                 await uiLog("[compile] ARM64 backend failed: no functions discovered or write failed")

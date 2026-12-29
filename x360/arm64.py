@@ -16,8 +16,15 @@ wrappers + ``x2`` dispatch, no code duplication), segment/MSR state
 ``_ppc_trap`` log-and-continue hook), ``vcmpbfp`` (+128),
 ``vrlimi128``, ``vupkd3d128`` types 0-6, ``vpkd3d128``,
 ``vslo128``/``vsro128``, CR logical ops / ``mcrf`` / ``isync``,
-``mtfsf``/``mcrfs``, ``lmw/stmw``, ``lswi/stswi`` and ``mftb``
-(host ``cntvct_el0``).  Semantics mirror ``x360/lift.py`` and the
+``mtfsf``/``mcrfs``, ``lmw/stmw``, ``lswi/stswi``, ``mftb``
+(host ``cntvct_el0``) and ``vexptefp``/``vlogefp`` (+128, double
+polynomial, <= 1 float ulp vs ``exp2f``/``log2f``; see
+``_vec_exp_log``).  Embedded data words in ``.pdata`` ranges
+(nonzero op0, invalid ``rld`` forms, op6 VMX128 shift code4
+10/11) are padding-counted and BRK-trapped if executed, exactly
+like Translator.swift; op31 xo827 is *not* data -- it is
+``sradi`` with sh bit5 set (sh >= 32) and is translated.
+Semantics mirror ``x360/lift.py`` and the
 Swift ``Translator.swift`` where it has corrections/extras (VMX128
 store XOs, saturating/pack/merge/shift families, CR6 dotted compares,
 VSCR saturation bit, D3D pack/unpack approximations).  VMX FP
@@ -27,8 +34,8 @@ exception bits are not modelled (Rc copies FPSCR[28:31] into CR1,
 exactly like lift.py).
 
 Honesty contract (same as the rest of AppleX360): anything outside the
-implemented subset -- OE overflow recording, ``vexptefp``/``vlogefp``
-(+128), ``lswx/stswx``, privileged ``rfi``/tlb/``eciwx`` family, most
+implemented subset -- OE overflow recording, ``lswx/stswx``,
+privileged ``rfi``/tlb/``eciwx`` family, most
 SPRs, ``vupkd3d128`` types above 6, ... -- is counted in
 ``unsupported`` (named where known) and emitted as a ``BRK`` trap.
 Nothing is silently approximated into a fake "complete" build; the
@@ -423,7 +430,7 @@ class CompileResult:
     unsupported: list = field(default_factory=list)   # [(pc, word, reason)]
     instructions: int = 0      # total guest words
     supported: int = 0
-    padding: int = 0           # zero words skipped as padding
+    padding: int = 0           # zero + embedded-data words (BRK)
     pc: int = 0
     # [(symbol, byte_offset)] interior-entry wrappers defined in code,
     # after the body epilogue+ret (see compile_function).
@@ -700,8 +707,10 @@ class _Emitter:
 
 
 # --- per-instruction translation ----------------------------------------------
-# Each returns None when supported, "padding" for a zero word, or a reason
-# string when unsupported (caller emits BRK and records it).
+# Each returns None when supported, "padding" for a zero word or an
+# embedded data word (the decoder itself emits the BRK trap for data
+# words; the caller only counts them), or a reason string when
+# unsupported (caller emits BRK and records it).
 
 def _ea_dform(e: _Emitter, ra, disp):
     """EA32 -> x15, host address base+EA -> x14. Clobbers x9, x10."""
@@ -787,7 +796,11 @@ _OP31 = {
     202: "addze", 200: "subfze", 234: "addme", 232: "subfme",
     # 64-bit shifts / count
     27: "sld", 539: "srd", 794: "srad", 826: "sradi", 827: "sradi",
-    58: "cntlzd",   # 827 = sradi with sh bit5 (instruction bit1) set
+    # sradi is XS-form: 9-bit XO 413 in bits 2-10, sh bit5 in
+    # bit1, Rc in bit0, so (word >> 1) & 0x3FF is 826 (sh < 32)
+    # or 827 (sh >= 32).  Both are real instructions, translated
+    # below -- never data/padding.
+    58: "cntlzd",
     0: "cmp", 32: "cmpl",
     23: "lwzx", 87: "lbzx", 279: "lhzx", 343: "lhax",
     151: "stwx", 215: "stbx", 407: "sthx",
@@ -1659,6 +1672,174 @@ def _vec_unary_fp(e, name, vd, vb):
     e.store_vr(0, vd)
 
 
+# vexptefp/vlogefp (+128) polynomial coefficients, as float64 bit
+# patterns (identical list in Arm64Backend.swift).  NEON has no
+# exp2/log2 instruction, so each float lane is widened to float64
+# (fcvtl/fcvtl2), evaluated there, and narrowed back (fcvtn/2):
+#
+#   exp2: k = rint(clamp(x, -150, 128)), r = x - k in [-1/2, 1/2],
+#         2^x = 2^k * sum_i (ln2^i / i!) r^i, i = 0..9, Horner
+#         FMLA; scaling adds k << 52 to the result exponent bits.
+#         Truncation error < 7e-12 relative.
+#   log2: x = m * 2^e with m reduced to [sqrt(1/2), sqrt(2)) by
+#         exponent-field extraction (denormal inputs widen to
+#         normal doubles, so they stay finite -- Translator does
+#         not flush the input, only the result), f = m - 1,
+#         s = f / (2 + f), |s| <= 0.1716,
+#         log2(x) = e + s * sum_i ((2/ln2) / (2i+1)) s^(2i),
+#         i = 0..7 (atanh series).  Truncation error < 2e-14 abs.
+#
+# Both are therefore correctly rounded to float except for rare
+# double-rounding boundary cases: <= 1 ulp vs exp2f/log2f (the
+# Python model in tests/test_arm64.py verifies this on samples
+# incl. edges).  Specials mirror Translator's
+# PPC_FLUSHF(exp2f(x)) / PPC_FLUSHF(log2f(x)): NaN -> quiet NaN
+# (input payload | 0x400000), exp2(+inf) = +inf, exp2(-inf) = +0,
+# exp2 overflow (>= 128) = +inf, log2(+-0) = -inf, log2(x < 0,
+# incl. -inf) = canonical qNaN 0x7FC00000, log2(+inf) = +inf.
+# The result is denormal-flushed by explicit bit masking
+# (exponent field 0 -> sign bit only, PPC_FLUSHF exactly) rather
+# than FPCR.FZ, so denormal *inputs* are not flushed.  Assumes
+# caller FPCR is round-to-nearest with FZ clear, like the rest
+# of the backend; FPSCR exception bits are not modelled.
+_EXP2_COEFFS = (0x3FF0000000000000, 0x3FE62E42FEFA39EF,
+                0x3FCEBFBDFF82C58F, 0x3FAC6B08D704A0C0,
+                0x3F83B2AB6FBA4E77, 0x3F55D87FE78A6731,
+                0x3F2430912F86C787, 0x3EEFFCBFC588B0C7,
+                0x3EB62C0223A5C824, 0x3E7B5253D395E7C4)
+_LOG2_COEFFS = (0x40071547652B82FE, 0x3FEEC709DC3A03FD,
+                0x3FE2776C50EF9BFE, 0x3FDA61762A7ADED9,
+                0x3FD484B13D7C02A9, 0x3FD0C9A84994022D,
+                0x3FCC68F568D31760, 0x3FC89F3B1694CFFE)
+
+
+def _vec_const_d(e, reg, bits):
+    """dup v<reg>.2d, x8 with x8 = bits (float64/int64 pattern)."""
+    e.materialize(8, bits)
+    e.emit(0x4E080C00 | 8 << 5 | reg)           # dup .2d, x8
+
+
+def _vec_const_s(e, reg, bits):
+    """dup v<reg>.4s, w8 with w8 = bits (float32/int32 pattern)."""
+    e.materialize(8, bits)
+    e.emit(a64_dup_gpr(reg, 8, "s"))
+
+
+def _vec_horner_d(e, coeffs, x_reg, p_reg, tmp_reg):
+    """p = sum coeffs[i] * x^i in float64 (FMLA Horner, p/tmp
+    alternate as accumulator).  Returns the accumulator register.
+    Clobbers x8 (constant materialization) only besides p/tmp."""
+    _vec_const_d(e, p_reg, coeffs[-1])
+    cur, nxt = p_reg, tmp_reg
+    for coeff in reversed(coeffs[:-1]):
+        _vec_const_d(e, nxt, coeff)
+        # fmla nxt.2d, x, cur: nxt = coeff + x * cur
+        e.emit(a64_fp3(0x4E60CC00, cur, x_reg, nxt))
+        cur, nxt = nxt, cur
+    return cur
+
+
+def _vec_exp_log(e, name, vd, vb):
+    """vexptefp/vlogefp (+128): see coefficient comment above.
+    v1 = input (preserved for special-case selects), v2/v3 = the
+    two float64 halves, v0 = float result, v4-v7 temps."""
+    is_exp = "exp" in name
+    e.load_vr(1, vb)
+    for half in range(2):
+        d = 2 + half
+        # fcvtl / fcvtl2 d.2d, v1.2s / v1.4s
+        e.emit((0x0E617800 if half == 0 else 0x4E617800)
+               | 1 << 5 | d)
+        if is_exp:
+            _vec_const_d(e, 7, 0x4060000000000000)      # 128.0
+            e.emit(a64_fp3(0x4EE0F400, 7, d, d))        # fmin.2d
+            _vec_const_d(e, 7, 0xC062C00000000000)      # -150.0
+            e.emit(a64_fp3(0x4E60F400, 7, d, d))        # fmax.2d
+            e.emit(a64_fp2(0x4E618800, d, 4))           # frintn.2d k
+            e.emit(a64_fp3(0x4EE0D400, 4, d, 5))        # fsub r = x-k
+            p = _vec_horner_d(e, _EXP2_COEFFS, 5, 6, 7)
+            e.emit(a64_fp2(0x4EE1B800, 4, 4))           # fcvtzs.2d k
+            # shl v4.2d, v4.2d, #52 (immh:immb = 64 + 52)
+            e.emit(0x4F005400 | (64 + 52) << 16 | 4 << 5 | 4)
+            e.emit(a64_fp3(0x4EE08400, 4, p, d))        # add.2d scale
+        else:
+            # e = exponent field - 1023 (sign/mantissa ignored;
+            # specials are selected over the result below, and
+            # denormal floats widen to normal doubles first).
+            # ushr v4.2d, d.2d, #52 (immh:immb = 128 - 52)
+            e.emit(0x6F000400 | (128 - 52) << 16 | d << 5 | 4)
+            _vec_const_d(e, 7, 0x7FF)
+            e.emit(a64_fp3(0x4E201C00, 7, 4, 4))        # and.16b
+            _vec_const_d(e, 7, 1023)
+            e.emit(a64_fp3(0x6EE08400, 7, 4, 4))        # sub.2d
+            e.emit(a64_fp2(0x4E61D800, 4, 4))           # scvtf.2d e
+            # m = mantissa with exponent field forced to 1023.
+            _vec_const_d(e, 7, 0x000FFFFFFFFFFFFF)
+            e.emit(a64_fp3(0x4E201C00, 7, d, d))        # and.16b
+            _vec_const_d(e, 7, 0x3FF0000000000000)      # 1.0 bits
+            e.emit(a64_fp3(0x4EA01C00, 7, d, d))        # orr.16b
+            # If m > sqrt(2): m /= 2, e += 1 (mask kept in v6).
+            _vec_const_d(e, 7, 0x3FF6A09E667F3BCD)      # sqrt(2)
+            e.emit(a64_fp3(0x6EE0E400, 7, d, 6))        # fcmgt.2d
+            _vec_const_d(e, 7, 0x3FE0000000000000)      # 0.5
+            e.emit(a64_fp3(0x6E60DC00, 7, d, 5))        # fmul m/2
+            e.emit(a64_fp3(0x4EA01C00, 6, 6, 7))        # orr mask copy
+            e.emit(a64_fp3(0x6E601C00, d, 5, 7))        # bsl m sel
+            e.emit(a64_fp3(0x4EA01C00, 7, 7, d))        # orr mov m
+            _vec_const_d(e, 7, 0x3FF0000000000000)      # 1.0
+            e.emit(a64_fp3(0x4E60D400, 7, 4, 5))        # fadd e + 1
+            e.emit(a64_fp3(0x6E601C00, 4, 5, 6))        # bsl e sel
+            e.emit(a64_fp3(0x4EA01C00, 6, 6, 4))        # orr mov e
+            _vec_const_d(e, 7, 0x3FF0000000000000)      # 1.0
+            e.emit(a64_fp3(0x4EE0D400, 7, d, d))        # fsub f = m-1
+            _vec_const_d(e, 7, 0x4000000000000000)      # 2.0
+            e.emit(a64_fp3(0x4E60D400, 7, d, 6))        # fadd 2 + f
+            e.emit(a64_fp3(0x6E60FC00, 6, d, 5))        # fdiv s
+            e.emit(a64_fp3(0x6E60DC00, 5, 5, 6))        # fmul s^2
+            q = _vec_horner_d(e, _LOG2_COEFFS, 6, d, 7)
+            # fmla e.2d, s, q: e += s * q, then move into d.
+            e.emit(a64_fp3(0x4E60CC00, q, 5, 4))
+            e.emit(a64_fp3(0x4EA01C00, 4, 4, d))        # orr mov
+    e.emit(0x0E616800 | 2 << 5 | 0)                     # fcvtn v0.2s
+    e.emit(0x4E616800 | 3 << 5 | 0)                     # fcvtn2 v0.4s
+    if not is_exp:
+        # log2(+-0) = -inf (mask v3, value v4, zero in v2).
+        e.emit(a64_movi_zero(2))
+        e.emit(a64_fp3(0x4E20E400, 2, 1, 3))            # fcmeq.4s
+        _vec_const_s(e, 4, 0xFF800000)                  # -inf
+        e.emit(a64_fp3(0x6E601C00, 0, 4, 3))            # bsl
+        e.emit(a64_fp3(0x4EA01C00, 3, 3, 0))            # orr mov
+        # log2(x < 0) = canonical qNaN (incl. -inf; -0 is not < 0).
+        e.emit(a64_fp3(0x6EA0E400, 1, 2, 3))            # fcmgt 0 > x
+        _vec_const_s(e, 4, 0x7FC00000)                  # qNaN
+        e.emit(a64_fp3(0x6E601C00, 0, 4, 3))            # bsl
+        e.emit(a64_fp3(0x4EA01C00, 3, 3, 0))            # orr mov
+        # log2(+inf) = +inf (exact bit-pattern compare).
+        _vec_const_s(e, 3, 0x7F800000)                  # +inf bits
+        e.emit(a64_fp3(0x6EA08C00, 3, 1, 3))            # cmeq.4s
+        _vec_const_s(e, 4, 0x7F800000)                  # +inf
+        e.emit(a64_fp3(0x6E601C00, 0, 4, 3))            # bsl
+        e.emit(a64_fp3(0x4EA01C00, 3, 3, 0))            # orr mov
+    # NaN input -> quiet NaN with input payload (both ops; the
+    # clamped/extracted computation above never traps on NaN).
+    e.emit(a64_fp3(0x4E20E400, 1, 1, 3))                # fcmeq x == x
+    e.emit(a64_fp2(0x6E205800, 3, 3))                   # mvn NaN mask
+    _vec_const_s(e, 4, 0x00400000)                      # quiet bit
+    e.emit(a64_fp3(0x4EA01C00, 4, 1, 4))                # orr qNaN
+    e.emit(a64_fp3(0x6E601C00, 0, 4, 3))                # bsl
+    e.emit(a64_fp3(0x4EA01C00, 3, 3, 0))                # orr mov
+    # PPC_FLUSHF result: exponent field 0 -> sign bit only.
+    e.emit(a64_ushr_imm_s(3, 0, 23))                    # ushr.4s
+    _vec_const_s(e, 4, 0xFF)
+    e.emit(a64_fp3(0x4E201C00, 4, 3, 3))                # and exp
+    e.emit(a64_fp2(0x4EA09800, 3, 3))                   # cmeq #0
+    _vec_const_s(e, 4, 0x80000000)                      # sign mask
+    e.emit(a64_fp3(0x4E201C00, 4, 0, 4))                # and sign
+    e.emit(a64_fp3(0x6E601C00, 0, 4, 3))                # bsl
+    e.emit(a64_fp3(0x4EA01C00, 3, 3, 0))                # orr mov
+    e.store_vr(0, vd)
+
+
 def _vec_compare(e, base, size, vd, va, vb, dotted):
     e.load_vr(1, va)
     e.load_vr(2, vb)
@@ -2063,9 +2244,10 @@ def _compile_vmx(e, word, op, rt, ra, rb):
              266: "vrefp", 330: "vrsqrtefp",
              394: "vexptefp", 458: "vlogefp"}
     if xo in unary:
-        if xo in (394, 458):
-            return f"{unary[xo]} not implemented"
-        _vec_unary_fp(e, unary[xo], vd, vb)
+        if xo in (394, 458):                     # vexptefp/vlogefp
+            _vec_exp_log(e, unary[xo], vd, vb)
+        else:
+            _vec_unary_fp(e, unary[xo], vd, vb)
         return None
     vc_xo = xo & ~0x400
     if vc_xo == 966:                             # vcmpbfp / vcmpbfp.
@@ -2272,7 +2454,8 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
     if code7 in unary and ra == 0:
         name = unary[code7]
         if name in ("vexptefp128", "vlogefp128"):
-            return f"{name} not implemented"
+            _vec_exp_log(e, name, vd, vb)
+            return None
         if name in ("vupkhsb128", "vupklsb128"):
             e.load_vr(2, vb)
             base = 0x0F08A400 if name == "vupkhsb128" else 0x4F08A400
@@ -2367,6 +2550,18 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
     if name in ("vslw128", "vsrw128", "vsraw128"):
         _vec_elem_shift(e, name[:-3], vd, va, vb)      # vslw/vsrw/vsraw
         return None
+    if code4 in (10, 11):
+        # No op6 shift form with code4 10/11 (those are
+        # vmaxfp128/vminfp128 in marker=0): embedded data word,
+        # padding-counted, BRK if executed (Translator.swift;
+        # Deadpool shift10:1 + shift11:1 = the vmx128:2 log line,
+        # which Arm64Backend.swift names generically "vmx128").
+        # Only this fallthrough is data: code4 10/11 words
+        # matching vcsxwfp128/vcuxwfp128, vexptefp128/
+        # vlogefp128 (ra == 0) or vpermwi128 were already
+        # decoded above, exactly as in Translator's ordering.
+        e.emit(a64_brk())
+        return "padding"
     return f"vmx128-op6-shift{code4} not implemented"
 
 
@@ -2409,9 +2604,11 @@ def _compile_rld(e, word, rt, ra, rb):
         e.emit(a64_reg(0xCB000000, 10, XZR, 10))         # neg: rotl via rorv
         e.emit(a64_reg(0x9AC02C00, 10, 9, 8))            # rorv x8, x9, x10
     else:
-        # Invalid form (data in .pdata ranges): counted unsupported
-        # here, decided before emitting anything.
-        return "rld-invalid form not implemented"
+        # Invalid rld form (xo_md/xo_mds combo hardware does not
+        # define): embedded data word, padding-counted, BRK if
+        # executed (Translator.swift; Deadpool rld:10).
+        e.emit(a64_brk())
+        return "padding"
     e.materialize(10, mask)
     e.emit(a64_reg(0x8A000000, 10, 8, 8))                # and x8, x8, x10
     if name == "rldimi":
@@ -2426,7 +2623,13 @@ def _compile_rld(e, word, rt, ra, rb):
 
 
 def _compile_word(e: _Emitter, word: int, pc: int):
-    """Translate one guest word. Returns None / 'padding' / reason."""
+    """Translate one guest word. Returns None / 'padding' / reason.
+
+    'padding' covers zero words (NOP) and embedded data words
+    (nonzero op0, invalid rld, VMX128 op6 shift code4 10/11),
+    which emit a BRK trap here/in the sub-decoder and are counted
+    with padding, never unsupported -- Translator.swift's model.
+    """
     op = word >> 26
     rt = (word >> 21) & 31
     ra = (word >> 16) & 31
@@ -2436,6 +2639,12 @@ def _compile_word(e: _Emitter, word: int, pc: int):
 
     if word == 0:
         e.emit(A64_NOP)
+        return "padding"
+    if op == 0:
+        # Nonzero op0 is not an instruction: embedded data in
+        # .pdata ranges, padding-counted, BRK if executed
+        # (Translator.swift / Arm64Backend.swift).
+        e.emit(a64_brk())
         return "padding"
     if word == 0x60000000:                               # nop (ori 0,0,0)
         e.emit(A64_NOP)
@@ -2975,7 +3184,43 @@ def write_macho_object(functions: dict, known_entries=None):
                            n_sect, 0, n_value)
     out += strtab
 
+    # Link proof (docs/LINK.md): resolve every BRANCH26 against
+    # the defined set, measure the worst internal branch delta
+    # against the +/-128MiB BL/B range, and name what is still
+    # external (runtime hooks + undefined _sub_* targets that
+    # HLE thunks / unresolved stubs must provide). This is a
+    # measurement gate for the GuestCode.dylib link, not a link.
+    defined_offsets = dict(defined)
+    resolved = 0
+    max_delta = 0
+    out_of_range = 0
+    hook_relocs = 0
+    for guest_pc in sorted(compiled):
+        for off, sym in compiled[guest_pc].relocations:
+            if sym in ("_ppc_call_indirect", "_ppc_trap"):
+                hook_relocs += 1
+            elif sym in defined_offsets:
+                resolved += 1
+                delta = defined_offsets[sym] - (offsets[guest_pc] + off)
+                max_delta = max(max_delta, abs(delta))
+                if not -(1 << 27) <= delta <= (1 << 27) - 4:
+                    out_of_range += 1
+    link_proof = {
+        "relocations": len(relocations),
+        "resolved_internal": resolved,
+        "runtime_hook_relocations": hook_relocs,
+        "external_sub_symbols": sum(
+            1 for name in undefined if name.startswith("_sub_")),
+        "undefined_symbols": undefined,
+        "text_bytes": len(code),
+        "max_branch_delta": max_delta,
+        "branch_range_limit": 1 << 27,
+        "out_of_range_relocations": out_of_range,
+        "linked": False,
+    }
+
     stats = {
+        "link_proof": link_proof,
         "functions": len(compiled),
         "instructions": sum(r.instructions for r in compiled.values()),
         "supported": sum(r.supported for r in compiled.values()),

@@ -1464,7 +1464,9 @@ enum Translator {
                         + "(ctx->r[\(rb)] & 63)));"
             return Ins(text: "\(name) r\(ra), r\(rt), r\(rb)",
                        c: record(c, ra))
-        case 826: // sradi (sh bit5 is instruction bit30)
+        case 826, 827: // sradi XS-form (sh bit5 is instruction
+            // bit1, so xo=(word>>1)&0x3FF is 826 for sh<32
+            // and 827 for sh>=32; both real instructions)
             let sh = rb | (Int(word & 2) << 4)
             return Ins(text: "sradi r\(ra), r\(rt), \(sh)",
                        c: record("ctx->r[\(ra)] = (uint64_t)"
@@ -1657,15 +1659,6 @@ enum Translator {
             return Ins(text: "\(name) r\(rt), r\(ra), r\(rb)",
                        c: "{ uint32_t ea = \(address); \(body) }")
         default:
-            if xo == 827 {
-                // No such op31 instruction (srawi=824, sradi=826):
-                // data word in a .pdata range. Padding-counted,
-                // loud abort if executed. (Deadpool xo827:4.)
-                return Ins(text: "data .word 0x\(hex(word))",
-                           c: "PPC_UNIMPLEMENTED(0x\(hex(pc))u, "
-                               + "0x\(hex(word))u);",
-                           isPadding: true)
-            }
             // Name by extended opcode, never bare "unimplemented".
             let known = [50: "rfi", 306: "tlbie",
                          370: "tlbia", 434: "slbie", 512: "mcrxr",

@@ -7,8 +7,11 @@ arm64-apple-ios17.0 as a link proof (the guest code itself only runs
 on Apple silicon, so there is no execution test here).
 """
 
+import math
+import random
 import shutil
 import struct
+from decimal import Decimal, localcontext
 import subprocess
 import tempfile
 import unittest
@@ -232,7 +235,8 @@ class TestCompileFunction(unittest.TestCase):
                          arm64.a64_movz(2, 0x1200))
 
     def test_unsupported_vmx_fpu_counted_and_brk(self):
-        # lvx + fadd + mtfsf are supported now; vexptefp + lswx stay loud.
+        # lvx + fadd + mtfsf + vexptefp are supported now; lswx
+        # stays loud.
         lvx = x_form(31, 3, 4, 5, 103)           # lvx (VMX load)
         fadd = 63 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | 21 << 1
         mtfsf = 63 << 26 | 0xFF << 16 | 3 << 11 | 711 << 1
@@ -242,15 +246,14 @@ class TestCompileFunction(unittest.TestCase):
         lswx = x_form(31, 3, 4, 5, 533)
         words = [d_form(14, 3, 0, 1), vexptefp, lswx, BLR]
         result = compile_function(words, 0x1000)
-        self.assertEqual(result.supported, 2)
-        self.assertEqual(len(result.unsupported), 2)
+        self.assertEqual(result.supported, 3)
+        self.assertEqual(len(result.unsupported), 1)
         self.assertFalse(result.complete)
         self.assertEqual([u[0] for u in result.unsupported],
-                         [0x1004, 0x1008])
-        self.assertIn("vexptefp", result.unsupported[0][2])
-        self.assertIn("lswx", result.unsupported[1][2])
+                         [0x1008])
+        self.assertIn("lswx", result.unsupported[0][2])
         code = words_of(result.code)
-        self.assertEqual(code.count(arm64.a64_brk()), 2)
+        self.assertEqual(code.count(arm64.a64_brk()), 1)
 
     def test_bc_ctr_decrement(self):
         # bdnz back to self: BO=16 (ignore CR, decrement, branch if != 0)
@@ -536,7 +539,7 @@ class TestFpVmxCoverage(unittest.TestCase):
                0, 64, 128, 1024, 1088, 1152,
                12, 76, 268, 332, 140, 396,
                652, 780, 844, 908, 524, 588,
-               778, 842, 906, 970, 522, 586, 650, 714, 266, 330,
+               778, 842, 906, 970, 522, 586, 650, 714, 266, 330, 394, 458,
                512, 576, 640, 768, 832, 896, 1536, 1600, 1664,
                1792, 1856, 1920, 2, 66, 130, 514, 578, 642,
                258, 322, 386, 770, 834, 898,
@@ -562,7 +565,7 @@ class TestFpVmxCoverage(unittest.TestCase):
                   for code in range(8, 16)]                   # packs128
         words += [vmx128_form(6, 1, 0, 3, code7 << 4)
                   for code7 in (0x63, 0x67, 0x33, 0x37, 0x3B, 0x3F,
-                                0x38, 0x3C)]                  # unary128
+                                0x38, 0x3C, 0x6B, 0x6F)]      # unary128
         words += [vmx128_form(6, 1, 5, 3, code7 << 4)
                   for code7 in (0x23, 0x27, 0x2B, 0x2F)]      # conv128
         words.append(vmx128_form(6, 1, 31, 3, 0x77 << 4))     # vspltisw128
@@ -677,10 +680,6 @@ class TestFpVmxCoverage(unittest.TestCase):
 
     def test_named_unsupported_remaining(self):
         cases = {
-            "vexptefp": vmx_form(1, 0, 3, 394),
-            "vlogefp": vmx_form(1, 0, 3, 458),
-            "vexptefp128": vmx128_form(6, 1, 0, 3, 0x6B << 4),
-            "vlogefp128": vmx128_form(6, 1, 0, 3, 0x6F << 4),
             "vupkd3d128-type7": vmx128_form(6, 1, 7, 3, 0x7F << 4),
             "vupkd3d128-type31": vmx128_form(6, 1, 31, 3, 0x7F << 4),
             "add with OE": x_form(31, 3, 4, 5, 266 + 512),
@@ -690,7 +689,6 @@ class TestFpVmxCoverage(unittest.TestCase):
             "rfi": x_form(31, 0, 0, 0, 50),
             "tlbie": x_form(31, 0, 0, 5, 306),
             "eciwx": x_form(31, 3, 4, 5, 310),
-            "rld-invalid": 30 << 26 | 3 << 21 | 4 << 16 | 5 << 3,
         }
         for name, word in cases.items():
             with self.subTest(name=name):
@@ -907,6 +905,280 @@ class TestV3(unittest.TestCase):
         self.assertTrue(result.complete)
 
 
+def _f32_from_bits(bits):
+    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+
+
+def _f32_bits(value):
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _round_f32(value):
+    try:
+        return _f32_from_bits(_f32_bits(value))
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _flush_f32_bits(bits):
+    """PPC_FLUSHF on a bit pattern: exponent 0 -> sign only."""
+    return bits & 0x80000000 if bits & 0x7F800000 == 0 else bits
+
+
+def _horner_model(coeff_bits, x):
+    """Emitted FMLA Horner in float64 (Decimal = exact product,
+    rounded once per step like FMLA)."""
+    coeffs = [struct.unpack("<d", struct.pack("<Q", b))[0]
+              for b in coeff_bits]
+    with localcontext() as ctx:
+        ctx.prec = 60
+        p = coeffs[-1]
+        for coeff in reversed(coeffs[:-1]):
+            p = float(Decimal(coeff) + Decimal(x) * Decimal(p))
+    return p
+
+
+def _exp2_model_bits(bits):
+    """Semantic model of _vec_exp_log(is_exp=True), lane-wise."""
+    x = _f32_from_bits(bits)
+    if math.isnan(x):
+        return bits | 0x00400000                # quiet NaN
+    clamped = min(max(x, -150.0), 128.0)
+    k = round(clamped)                          # frintn, ties even
+    p = _horner_model(arm64._EXP2_COEFFS, clamped - k)
+    result = _round_f32(math.ldexp(p, k))
+    return _flush_f32_bits(_f32_bits(result))
+
+
+def _log2_model_bits(bits):
+    """Semantic model of _vec_exp_log(is_exp=False), lane-wise."""
+    x = _f32_from_bits(bits)
+    if math.isnan(x):
+        return bits | 0x00400000                # quiet NaN
+    if x == 0:
+        return 0xFF800000                       # log2(+-0) = -inf
+    if x < 0:
+        return 0x7FC00000                       # canonical qNaN
+    if math.isinf(x):
+        return 0x7F800000                       # log2(+inf) = +inf
+    mantissa, exponent = math.frexp(x)          # x = m * 2^e
+    mantissa *= 2.0                             # m in [1, 2)
+    exponent -= 1
+    if mantissa > math.sqrt(2.0):
+        mantissa /= 2.0
+        exponent += 1
+    f = mantissa - 1.0
+    s = f / (2.0 + f)
+    q = _horner_model(arm64._LOG2_COEFFS, s * s)
+    with localcontext() as ctx:
+        ctx.prec = 60
+        result = float(Decimal(exponent)
+                       + Decimal(s) * Decimal(q))   # FMLA
+    return _flush_f32_bits(_f32_bits(_round_f32(result)))
+
+
+def _ulp_diff(bits_a, bits_b):
+    def monotonic(bits):
+        return bits if bits < 0x80000000 else 0x80000000 - bits
+    return abs(monotonic(bits_a) - monotonic(bits_b))
+
+
+class TestExpLogAndPadding(unittest.TestCase):
+    """beta-78 last-23: exp/log estimates + embedded-data words."""
+
+    def test_exp_log_encodings(self):
+        # Bases verified with llvm-mc -triple arm64-apple-ios17.0:
+        # dup v7.2d,x8 / fcvtl v2.2d,v1.2s / fcvtl2 v3.2d,v1.4s /
+        # fcvtn v0.2s,v2.2d / fcvtn2 v0.4s,v3.2d / shl v4.2d,#52 /
+        # ushr v4.2d,v2.2d,#52 / bsl v3.16b,v4.16b,v0.16b /
+        # cmeq v3.4s,v3.4s,#0 / ushr v3.4s,v0.4s,#23.
+        forms = {
+            "vexptefp": vmx_form(1, 0, 3, 394),
+            "vlogefp": vmx_form(1, 0, 3, 458),
+            "vexptefp128": vmx128_form(6, 100, 0, 33, 0x6B << 4),
+            "vlogefp128": vmx128_form(6, 100, 0, 33, 0x6F << 4),
+        }
+        for name, word in forms.items():
+            with self.subTest(name=name):
+                result = compile_function([word, BLR], 0x1000)
+                self.assertEqual(result.unsupported, [])
+                self.assertEqual(result.supported, 2)
+                code = words_of(result.code)
+                for encoding in (0x0E617822, 0x4E617823, 0x0E616840,
+                                 0x4E616860, 0x4E080D07, 0x6E601C83,
+                                 0x4EA09863, 0x6F290403):
+                    self.assertIn(encoding, code)
+                # No FPCR.FZ wrap: denormal inputs stay unflushed
+                # (Translator flushes only the result).
+                self.assertNotIn(arm64.a64_msr_fpcr(17), code)
+                if "exp" in name:
+                    self.assertIn(0x4F745484, code)   # shl.2d #52
+                    coeff = arm64._EXP2_COEFFS[-1]
+                else:
+                    self.assertIn(0x6F4C0444, code)   # ushr.2d #52
+                    coeff = arm64._LOG2_COEFFS[-1]
+                # First Horner coefficient materialized into x8.
+                self.assertIn(arm64.a64_movz(8, coeff & 0xFFFF),
+                              code)
+
+    def test_exp2_model_accuracy_and_edges(self):
+        rng = random.Random(0xE22)
+        samples = [_f32_bits(rng.uniform(-160.0, 140.0))
+                   for _ in range(20000)]
+        samples += [_f32_bits(k + frac)
+                    for k in range(-150, 129, 7)
+                    for frac in (0.0, 0.25, 0.5, 0.49999997,
+                                 0.99999994)]
+        worst = 0
+        for bits in samples:
+            reference = _flush_f32_bits(_f32_bits(_round_f32(
+                math.exp2(_f32_from_bits(bits)))))
+            worst = max(worst,
+                        _ulp_diff(_exp2_model_bits(bits), reference))
+        self.assertLessEqual(worst, 1)
+        edges = {
+            0x00000000: 0x3F800000,   # exp2(+0) = 1
+            0x80000000: 0x3F800000,   # exp2(-0) = 1
+            0x3F800000: 0x40000000,   # exp2(1) = 2
+            0xBF800000: 0x3F000000,   # exp2(-1) = 0.5
+            0x7F800000: 0x7F800000,   # exp2(+inf) = +inf
+            0xFF800000: 0x00000000,   # exp2(-inf) = +0
+            0x43000000: 0x7F800000,   # exp2(128) overflows
+            0xC2FC0000: 0x00800000,   # exp2(-126) = min normal
+            0xC2FE0000: 0x00000000,   # exp2(-127) flushed to +0
+            0x00000001: 0x3F800000,   # denormal input, unflushed
+            0x7FC00001: 0x7FC00001,   # qNaN payload kept
+            0x7F800001: 0x7FC00001,   # sNaN quieted
+        }
+        for bits, expected in edges.items():
+            self.assertEqual(_exp2_model_bits(bits), expected,
+                             hex(bits))
+
+    def test_log2_model_accuracy_and_edges(self):
+        rng = random.Random(0x102)
+        samples = []
+        for _ in range(20000):
+            exponent = rng.randint(0, 254)      # incl. denormals
+            samples.append(exponent << 23
+                           | rng.getrandbits(23))
+        samples += [_f32_bits(1.0 + delta)
+                    for delta in (0.0, 2**-23, -(2**-24), 0.5,
+                                  -0.5)]
+        worst = 0
+        for bits in samples:
+            x = _f32_from_bits(bits)
+            if x <= 0 or math.isinf(x):
+                continue
+            reference = _flush_f32_bits(
+                _f32_bits(_round_f32(math.log2(x))))
+            worst = max(worst,
+                        _ulp_diff(_log2_model_bits(bits), reference))
+        self.assertLessEqual(worst, 1)
+        edges = {
+            0x00000000: 0xFF800000,   # log2(+0) = -inf
+            0x80000000: 0xFF800000,   # log2(-0) = -inf
+            0x3F800000: 0x00000000,   # log2(1) = +0
+            0x40000000: 0x3F800000,   # log2(2) = 1
+            0x3F000000: 0xBF800000,   # log2(0.5) = -1
+            0xBF800000: 0x7FC00000,   # log2(-1) = qNaN
+            0xFF800000: 0x7FC00000,   # log2(-inf) = qNaN
+            0x7F800000: 0x7F800000,   # log2(+inf) = +inf
+            0x00800000: 0xC2FC0000,   # log2(min normal) = -126
+            0x7FC00001: 0x7FC00001,   # qNaN payload kept
+            0x7F800001: 0x7FC00001,   # sNaN quieted
+        }
+        for bits, expected in edges.items():
+            self.assertEqual(_log2_model_bits(bits), expected,
+                             hex(bits))
+        # Denormal input is NOT flushed: finite result near -149,
+        # where FPCR.FZ would have produced -inf.
+        denormal = _log2_model_bits(0x00000001)
+        self.assertLess(_ulp_diff(
+            denormal,
+            _f32_bits(_round_f32(math.log2(_f32_from_bits(1))))),
+            2)
+
+    def test_embedded_data_padding(self):
+        data_words = {
+            "op0": 0x00012345,
+            "rld-invalid": 30 << 26 | 3 << 21 | 4 << 16 | 5 << 3,
+            "vmx128-shift10": vmx128_form(
+                6, 1, 2, 3, 1 << 10 | 10 << 6 | 1 << 4),
+            "vmx128-shift11": vmx128_form(
+                6, 1, 2, 3, 1 << 10 | 11 << 6 | 1 << 4),
+        }
+        for name, word in data_words.items():
+            with self.subTest(name=name):
+                result = compile_function([word, BLR], 0x1000)
+                self.assertEqual(result.unsupported, [])
+                self.assertEqual(result.padding, 1)
+                self.assertEqual(result.supported, 1)   # BLR only
+                self.assertTrue(result.complete)
+                self.assertEqual(
+                    words_of(result.code).count(arm64.a64_brk()), 1)
+        # Zero word: padding without a trap (fallthrough NOP).
+        result = compile_function([0, BLR], 0x1000)
+        self.assertEqual(result.padding, 1)
+        self.assertNotIn(arm64.a64_brk(), words_of(result.code))
+
+    def test_shift10_11_lookalikes_are_real_instructions(self):
+        # Only the marker=1 fallthrough is data.  Code4 10/11
+        # words matching converts, exp/log128 or vpermwi128
+        # decode as those instructions (Translator ordering),
+        # and shift9 fallthrough stays honestly unsupported.
+        real = [
+            vmx128_form(6, 1, 2, 3, 10 << 6 | 1 << 5 | 1 << 4),
+            # vcsxwfp128 (code7 0x2B)
+            vmx128_form(6, 1, 2, 3, 11 << 6 | 1 << 5 | 1 << 4),
+            # vcuxwfp128 (code7 0x2F)
+            vmx128_form(6, 1, 0, 3, 0x6B << 4),   # vexptefp128
+            vmx128_form(6, 1, 0, 3, 0x6F << 4),   # vlogefp128
+            vmx128_form(6, 1, 2, 3, 10 << 6 | 1 << 4),
+            # vpermwi128 form (bit10=0, bit9=1, bit5=0)
+        ]
+        for word in real:
+            result = compile_function([word, BLR], 0x1000)
+            self.assertEqual(result.unsupported, [], hex(word))
+            self.assertEqual(result.padding, 0, hex(word))
+            self.assertEqual(result.supported, 2, hex(word))
+        shift9 = vmx128_form(6, 1, 2, 3, 1 << 10 | 9 << 6 | 1 << 4)
+        result = compile_function([shift9, BLR], 0x1000)
+        self.assertEqual(len(result.unsupported), 1)
+        self.assertIn("vmx128-op6-shift9", result.unsupported[0][2])
+        self.assertEqual(result.padding, 0)
+
+    def test_sradi_xo827_is_real(self):
+        # XS-form: xo 826 = sh < 32, xo 827 = sh >= 32 (bit1).
+        for xo, sh in ((826, 5), (827, 37)):
+            word = x_form(31, 3, 4, 5, xo, rc=1)
+            result = compile_function([word, BLR], 0x1000)
+            self.assertEqual(result.unsupported, [])
+            self.assertEqual(result.padding, 0)
+            self.assertEqual(result.supported, 2)
+            self.assertIn(arm64.a64_asr_imm(8, 9, sh),
+                          words_of(result.code))
+
+    def test_beta78_last23_categories(self):
+        # One synthetic word per Deadpool beta-78 unsupported
+        # count: rld:10, op31-xo827:4, vexptefp128:4,
+        # vlogefp128:3, vmx128:2 (shift10 + shift11).
+        words = [30 << 26 | 3 << 21 | 4 << 16 | 5 << 3] * 10
+        words += [x_form(31, 3, 4, 5, 827, rc=1)] * 4
+        words += [vmx128_form(6, 1, 0, 3, 0x6B << 4)] * 4
+        words += [vmx128_form(6, 1, 0, 3, 0x6F << 4)] * 3
+        words += [vmx128_form(6, 1, 2, 3,
+                              1 << 10 | code << 6 | 1 << 4)
+                  for code in (10, 11)]
+        self.assertEqual(len(words), 23)
+        result = compile_function(words + [BLR], 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual(result.padding, 12)    # rld + shift data
+        self.assertEqual(result.supported, 12)  # 11 real + BLR
+        self.assertTrue(result.complete)
+        self.assertEqual(words_of(result.code).count(arm64.a64_brk()),
+                         12)
+
+
 def parse_macho(data):
     magic, cputype, _sub, filetype, ncmds, sizeofcmds, _flags, _res = \
         struct.unpack_from("<IiiIIIII", data, 0)
@@ -1047,6 +1319,27 @@ class TestMachO(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("clang") and shutil.which("ld.lld"),
                          "clang/ld.lld not available")
+    def test_link_proof_stats(self):
+        # bl to a defined function + bl to an external target +
+        # bctr (runtime hook): proof must split the three.
+        bl_self = (18 << 26) | 1                    # bl +0
+        bl_ext = (18 << 26) | (0x1000) | 1          # bl +0x1000
+        bctr = (19 << 26) | (20 << 21) | (528 << 1)
+        blr = (19 << 26) | (20 << 21) | (16 << 1)
+        _obj, stats = write_macho_object(
+            {0x82000000: [bl_self, bl_ext, bctr, blr]})
+        proof = stats["link_proof"]
+        self.assertFalse(proof["linked"])
+        self.assertEqual(proof["relocations"], 3)
+        self.assertEqual(proof["resolved_internal"], 1)
+        self.assertEqual(proof["runtime_hook_relocations"], 1)
+        self.assertEqual(proof["external_sub_symbols"], 1)
+        self.assertEqual(proof["out_of_range_relocations"], 0)
+        self.assertLessEqual(proof["max_branch_delta"],
+                             proof["text_bytes"])
+        self.assertIn("_ppc_call_indirect",
+                      proof["undefined_symbols"])
+
     def test_link_proof_ios_arm64(self):
         stub = """
             extern void sub_00001000(void *ctx, unsigned char *base);
@@ -1085,7 +1378,16 @@ class TestMachO(unittest.TestCase):
             17 << 26,                  # sc -> _ppc_trap
             BLR,
             BLR,                       # 0x100c interior entry
+            vmx_form(1, 0, 3, 394),    # vexptefp
+            vmx128_form(6, 1, 0, 3, 0x6F << 4),   # vlogefp128
+            30 << 26 | 3 << 21 | 4 << 16 | 5 << 3,  # rld data
+            vmx128_form(6, 1, 2, 3, 1 << 10 | 10 << 6 | 1 << 4),
+            # VMX128 op6 shift10 data word
+            x_form(31, 3, 4, 5, 827, rc=1),       # sradi sh=37
+            BLR,
         ]})
+        self.assertEqual(stats["unsupported"], 0)
+        self.assertEqual(stats["padding"], 2)
         self.assertEqual(stats["defined_symbols"],
                          ["_sub_00001000", "_sub_0000100c"])
         self.assertEqual(stats["undefined_symbols"], ["_ppc_trap"])
