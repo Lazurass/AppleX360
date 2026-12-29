@@ -798,6 +798,9 @@ struct ContentView: View {
                                 url: peURL, info: pe,
                                 translated: translated) {
                                 await uiLog("[compile] ARM64 backend: \(arm64.supported)/\(arm64.instructions) instructions native (\(arm64.percent)%), \(arm64.unsupported) unsupported -> arm64.o (\(arm64.objectBytes) bytes) + arm64-manifest.json")
+                                if arm64.gapFunctions > 0 {
+                                    await uiLog("[compile] gap leaf bodies: \(arm64.gapFunctions) bodies / \(arm64.gapEntries) entries (no .pdata), \(arm64.gapUnsupported) unsupported in gap tails (BRK if executed, not link-blocking)")
+                                }
                                 if !arm64.topUnsupported.isEmpty {
                                     await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                                 }

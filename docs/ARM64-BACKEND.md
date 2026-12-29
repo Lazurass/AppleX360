@@ -329,3 +329,30 @@ the code only runs on Apple silicon.
    runtime/HLE into the guest template, then the on-device
    `GuestCode.dylib` linker. Compile goes green only after a
    signed guest IPA boots to its first stub/crash-diag line.
+
+## Gap leaf bodies (beta-90 stub fix)
+
+Beta-90 (first build reading section bytes at the RVA, flat-image
+fix) booted to the entry point and immediately loud-stubbed:
+`external sub_82f892b0 is not in imports.bin`, nearest dispatch
+`sub_82f89290+0x20`. Root cause: `.pdata` only lists functions
+with unwind info; leaf functions in the gaps between `.pdata`
+ranges were never compiled by the ARM64 backend (Translator
+already lifted them as entry points for the C path), so direct
+calls to leaves stayed external stubs. The pre-flat-fix garbage
+`.pdata` ranges had masked this.
+
+Fix (`Arm64Backend.gapDiscovery`, mirror `x360/pe.py`
+`gap_entry_bodies`): candidates are direct branch targets from
+`.pdata` bodies plus aligned BE32 data-section values pointing
+into code (vtables/function pointers; false positives add a
+never-called BRK-trapped tail). Interior candidates get wrappers;
+gap candidates become leaf bodies — tail to next `.pdata` start /
+section end, 8,192-byte cap, truncated after the first
+unconditional terminator (`blr`/`bctr`/`b`), worklist-scanned for
+further targets, overlapping tails clustered (64 KB span cap).
+Unsupported words in gap tails are counted separately
+(`gapUnsupported`, log + manifest) and BRK if executed; they do
+not block linking, unlike `.pdata` unsupported. Compile stays
+orange, `playable: false` until the signed guest boots past this
+stub on-device.

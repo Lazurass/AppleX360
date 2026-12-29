@@ -38,6 +38,9 @@ import Foundation
 /// Overlapping containers: smallest range, then lowest address.
 /// Targets outside every range stay external for HLE thunks /
 /// unresolved stubs. Direct call/tail sites also set x2 = target.
+/// Gap leaf functions (no .pdata entry) are discovered and
+/// compiled as extra bodies (gapDiscovery) so calls to leaves
+/// resolve; only targets outside code stay external.
 /// twi/tdi (condition evaluated), tw and sc call the runtime
 /// helper _ppc_trap(ctx, base, pc, word) — log-and-continue
 /// semantics live in the runtime, not here. vexptefp/vlogefp
@@ -86,6 +89,14 @@ enum Arm64Backend {
         let supported: Int
         let unsupported: Int
         let padding: Int
+        // Gap leaf bodies (no .pdata entry) compiled in addition
+        // to the .pdata functions; see gapDiscovery. Their
+        // unsupported words (data in tails, real gaps) BRK if
+        // executed and are reported separately — they do not
+        // block linking, unlike .pdata unsupported above.
+        let gapFunctions: Int
+        let gapEntries: Int
+        let gapUnsupported: Int
         let objectBytes: Int
         let topUnsupported: [NameCount]
         // Link proof (docs/LINK.md): BRANCH26 resolution
@@ -514,12 +525,14 @@ enum Arm64Backend {
         var padding = 0
         var byName: [String: Int] = [:]
 
-        init(data: Data, functions: [Lifter.Function]) {
+        init(data: Data, functions: [Lifter.Function],
+             extraEntries: [UInt32] = []) {
             self.data = data
             self.entrySet = Set(functions.map { $0.address })
             self.interiorByFunction = Self.globalInterior(
                 data: data, functions: functions,
-                entrySet: self.entrySet)
+                entrySet: self.entrySet,
+                extraEntries: extraEntries)
         }
 
         /// Two-pass global interior-wrapper assignment (mirror of
@@ -554,11 +567,16 @@ enum Arm64Backend {
         /// containing-function search.
         private static func globalInterior(
             data: Data, functions: [Lifter.Function],
-            entrySet: Set<UInt32>
+            entrySet: Set<UInt32>,
+            extraEntries: [UInt32] = []
         ) -> [[UInt32]] {
             var assigned = [[UInt32]](
                 repeating: [], count: functions.count)
-            var candidates: Set<UInt32> = []
+            // Extra entries (gap discovery: data-pointer targets
+            // and leaf entries inside cluster bodies) get wrappers
+            // even when no direct branch reaches them.
+            var candidates: Set<UInt32> = Set(
+                extraEntries.filter { !entrySet.contains($0) })
             data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 for fn in functions {
                     var j = 0
@@ -3824,6 +3842,222 @@ enum Arm64Backend {
 
     // MARK: - Mach-O object + manifest
 
+    // MARK: - gap leaf discovery
+
+    /// Leaf functions have no `.pdata` entry (no unwind info),
+    /// so compiling only `.pdata` functions leaves every direct
+    /// call to a leaf as an external loud stub — Deadpool beta-90
+    /// died on the entry point's first call that way
+    /// (sub_82f892b0, in the gap after sub_82f89290). Translator
+    /// already lifts these as entry points for the C path; this
+    /// is the ARM64 equivalent, mirroring x360/pe.py
+    /// `gap_entry_bodies`.
+    ///
+    /// Candidates: direct branch targets (op18/op16) scanned in
+    /// `.pdata` bodies, plus aligned BE32 values in non-code
+    /// sections pointing into code (vtables / function pointers;
+    /// false positives just add a BRK-trapped tail body that is
+    /// never called). Candidates interior to a `.pdata` function
+    /// become extra interior entries (wrapper only). Candidates
+    /// in gaps between `.pdata` ranges become leaf bodies: tail
+    /// to the next `.pdata` start / code-section end, capped at
+    /// 8,192 bytes, truncated after the first unconditional
+    /// terminator (blr / bctr / b) since fallthrough past it is
+    /// impossible and anything beyond is reached by a branch
+    /// target that gets its own entry. Worklist: leaf tails are
+    /// scanned for further targets. Overlapping tails cluster
+    /// into one body (span cap 64 KB), entries inside a cluster
+    /// get interior wrappers via extraEntries.
+    private struct GapDiscovery {
+        let bodies: [Lifter.Function]
+        let entries: [UInt32]
+    }
+
+    private static func gapDiscovery(
+        data: Data, info: PeInfo.Info,
+        functions: [Lifter.Function]
+    ) -> GapDiscovery {
+        let imageBase = UInt64(
+            UInt32(truncatingIfNeeded: info.imageBase))
+        struct Range { let start: UInt64; let end: UInt64
+                       let raw: Int }
+        let codeRanges: [Range] = info.sections
+            .filter { $0.isCode }.map {
+                let start = imageBase
+                    + UInt64($0.virtualAddress)
+                return Range(start: start,
+                             end: start + UInt64($0.rawSize),
+                             raw: Int($0.rawPointer))
+            }
+        func be32(_ offset: Int) -> UInt32 {
+            UInt32(data[offset]) << 24
+                | UInt32(data[offset + 1]) << 16
+                | UInt32(data[offset + 2]) << 8
+                | UInt32(data[offset + 3])
+        }
+        func codeRange(of target: UInt32) -> Range? {
+            codeRanges.first {
+                UInt64(target) >= $0.start
+                    && UInt64(target) < $0.end
+            }
+        }
+        // First .pdata function ending after target (sorted,
+        // non-overlapping): containing function or next start.
+        func nextIndex(after target: UInt32) -> Int {
+            var lo = 0
+            var hi = functions.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if functions[mid].end <= UInt64(target) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo
+        }
+        let defined = Set(functions.map { $0.address })
+        var entries: Set<UInt32> = []
+        var seen: Set<UInt32> = []
+        var queue: [UInt32] = []
+        func addCandidate(_ target: UInt32) {
+            guard target % 4 == 0, !defined.contains(target),
+                  !seen.contains(target) else { return }
+            let lo = nextIndex(after: target)
+            if lo < functions.count,
+               functions[lo].address < target,
+               UInt64(target) < functions[lo].end {
+                seen.insert(target)
+                entries.insert(target) // interior wrapper
+                return
+            }
+            guard codeRange(of: target) != nil else { return }
+            seen.insert(target)
+            entries.insert(target)
+            queue.append(target) // gap leaf body
+        }
+        func scanBranches(address: UInt32, size: Int,
+                          fileOffset: Int) {
+            var j = 0
+            while j + 4 <= size,
+                  fileOffset + j + 4 <= data.count {
+                let pc = address &+ UInt32(j)
+                let word = be32(fileOffset + j)
+                let op = word >> 26
+                if op == 18 || op == 16 {
+                    let aa = (word >> 1) & 1 != 0
+                    let masked = op == 18
+                        ? word & 0x03FF_FFFC : word & 0xFFFC
+                    let bits: UInt32 = op == 18 ? 26 : 16
+                    let shift = 32 - bits
+                    let disp = Int32(
+                        bitPattern: masked << shift)
+                        >> Int32(shift)
+                    addCandidate(aa
+                        ? UInt32(bitPattern: disp)
+                        : pc &+ UInt32(bitPattern: disp))
+                }
+                j += 4
+            }
+        }
+        for fn in functions {
+            scanBranches(address: fn.address, size: fn.size,
+                         fileOffset: fn.fileOffset)
+        }
+        // Function pointers / vtables in data sections.
+        // Metadata sections (.pdata/.reloc/.idata) hold address-
+        // like records that are not function pointers — skip.
+        for section in info.sections
+        where !section.isCode
+            && section.name != ".pdata"
+            && section.name != ".reloc"
+            && section.name != ".idata" {
+            let start = Int(section.rawPointer)
+            let end = min(start + Int(section.rawSize),
+                          data.count)
+            var offset = start
+            while offset + 4 <= end {
+                let value = be32(offset)
+                if value % 4 == 0,
+                   codeRange(of: value) != nil {
+                    addCandidate(value)
+                }
+                offset += 4
+            }
+        }
+        // Worklist: leaf tails, truncated at terminators.
+        var tails: [UInt32: UInt64] = [:]
+        var queueIndex = 0
+        while queueIndex < queue.count,
+              tails.count < 200_000 {
+            let target = queue[queueIndex]
+            queueIndex += 1
+            guard let range = codeRange(of: target) else {
+                continue
+            }
+            let lo = nextIndex(after: target)
+            var limit = min(range.end,
+                            UInt64(target) + 8192)
+            if lo < functions.count {
+                limit = min(limit,
+                            UInt64(functions[lo].address))
+            }
+            let fileOffset = range.raw
+                + Int(UInt64(target) - range.start)
+            var tailEnd = limit
+            var pc = UInt64(target)
+            while pc + 4 <= limit {
+                let offset = fileOffset
+                    + Int(pc - UInt64(target))
+                guard offset + 4 <= data.count else {
+                    tailEnd = pc
+                    break
+                }
+                let word = be32(offset)
+                if word == 0x4E80_0020 // blr
+                    || word == 0x4E80_0420 // bctr
+                    || (word >> 26 == 18 && word & 1 == 0) {
+                    tailEnd = pc + 4
+                    break
+                }
+                pc += 4
+            }
+            guard tailEnd > UInt64(target) else { continue }
+            tails[target] = tailEnd
+            scanBranches(address: target,
+                         size: Int(tailEnd - UInt64(target)),
+                         fileOffset: fileOffset)
+        }
+        // Cluster overlapping tails into shared bodies.
+        var bodies: [Lifter.Function] = []
+        for target in tails.keys.sorted() {
+            let tailEnd = tails[target]!
+            guard let range = codeRange(of: target) else {
+                continue
+            }
+            let fileOffset = range.raw
+                + Int(UInt64(target) - range.start)
+            if let last = bodies.last,
+               UInt64(target) <= last.end,
+               tailEnd - UInt64(last.address) <= 65_536,
+               fileOffset == last.fileOffset
+                   + Int(target - last.address) {
+                let newEnd = max(last.end, tailEnd)
+                bodies[bodies.count - 1] = Lifter.Function(
+                    address: last.address,
+                    size: Int(newEnd - UInt64(last.address)),
+                    fileOffset: last.fileOffset)
+            } else {
+                bodies.append(Lifter.Function(
+                    address: target,
+                    size: Int(tailEnd - UInt64(target)),
+                    fileOffset: fileOffset))
+            }
+        }
+        return GapDiscovery(bodies: bodies,
+                            entries: entries.sorted())
+    }
+
     /// Compile all discovered functions to Documents/arm64.o +
     /// arm64-manifest.json. Call OFF the main thread (Deadpool:
     /// 55k functions, tens of MB of native code).
@@ -3836,12 +4070,32 @@ enum Arm64Backend {
             for: .documentDirectory, in: .userDomainMask).first
         else { return nil }
 
+        // Gap leaf bodies (no .pdata entry) compile alongside
+        // the .pdata functions so direct calls to leaves resolve
+        // instead of loud-stubbing (beta-90 entry crash).
+        let gap = gapDiscovery(data: found.data, info: info,
+                               functions: found.functions)
+        let allFunctions = found.functions + gap.bodies
         let compiler = Compiler(data: found.data,
-                                functions: found.functions)
+                                functions: allFunctions,
+                                extraEntries: gap.entries)
         for (index, fn) in found.functions.enumerated() {
             compiler.compileFunction(
                 fn, interior: compiler.interiorByFunction[index])
         }
+        // .pdata counts are the headline coverage; gap-tail
+        // unsupported is reported separately (see Result).
+        let pdataSupported = compiler.supported
+        let pdataUnsupported = compiler.unsupported
+        let pdataPadding = compiler.padding
+        let pdataByName = compiler.byName
+        for (offset, fn) in gap.bodies.enumerated() {
+            compiler.compileFunction(
+                fn, interior: compiler.interiorByFunction[
+                    found.functions.count + offset])
+        }
+        let gapUnsupported = compiler.unsupported
+            - pdataUnsupported
 
         let object = machObject(compiler)
         // Link proof: resolve every BRANCH26 against the
@@ -3874,8 +4128,8 @@ enum Arm64Backend {
                 }
             }
         }
-        let instructions = compiler.supported + compiler.unsupported
-        let top = compiler.byName
+        let instructions = pdataSupported + pdataUnsupported
+        let top = pdataByName
             .sorted { $0.value != $1.value
                 ? $0.value > $1.value : $0.key < $1.key }
             .prefix(12)
@@ -3884,10 +4138,13 @@ enum Arm64Backend {
         let manifest = """
         {
           "functions": \(found.functions.count),
+          "gapFunctions": \(gap.bodies.count),
+          "gapEntries": \(gap.entries.count),
+          "gapUnsupported": \(gapUnsupported),
           "instructions": \(instructions),
-          "supported": \(compiler.supported),
-          "unsupported": \(compiler.unsupported),
-          "padding": \(compiler.padding),
+          "supported": \(pdataSupported),
+          "unsupported": \(pdataUnsupported),
+          "padding": \(pdataPadding),
           "objectBytes": \(object.count),
           "topUnsupported": [\(top.map {
               "{\"name\": \"\($0.name)\", \"count\": \($0.count)}"
@@ -3912,9 +4169,12 @@ enum Arm64Backend {
 
         return Result(functions: found.functions.count,
                       instructions: instructions,
-                      supported: compiler.supported,
-                      unsupported: compiler.unsupported,
-                      padding: compiler.padding,
+                      supported: pdataSupported,
+                      unsupported: pdataUnsupported,
+                      padding: pdataPadding,
+                      gapFunctions: gap.bodies.count,
+                      gapEntries: gap.entries.count,
+                      gapUnsupported: gapUnsupported,
                       objectBytes: object.count,
                       topUnsupported: top,
                       relocations: compiler.relocs.count,
