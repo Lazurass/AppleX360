@@ -25,6 +25,9 @@
 #if defined(__linux__)
 #define _GNU_SOURCE 1 /* dladdr */
 #endif
+#if defined(__APPLE__)
+#define _XOPEN_SOURCE 700 /* ucontext_t uc_mcontext->__ss.__pc */
+#endif
 #include "ax360rt.h"
 
 #include <dlfcn.h>

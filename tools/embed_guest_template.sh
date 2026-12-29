@@ -153,6 +153,9 @@ if [ -z "$GUEST" ]; then
     -derivedDataPath "$STAGE/derived" \
     CODE_SIGNING_ALLOWED=NO build >"$STAGE/xcodebuild.log" 2>&1 || {
       echo "STOP: guest shell build failed; log tail:" >&2
+      grep -E "error:|warning: .*error" "$STAGE/xcodebuild.log" \
+        | head -20 | while IFS= read -r line; do
+          echo "::error::$line" >&2; done
       tail -40 "$STAGE/xcodebuild.log" >&2; exit 2; }
   GUEST=$(find "$STAGE/derived" -name 'Guest.app' -maxdepth 6 | head -1)
   [ -n "$GUEST" ] || { echo "STOP: Guest.app not produced" >&2; exit 2; }
