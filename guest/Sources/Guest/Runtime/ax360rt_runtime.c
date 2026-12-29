@@ -1399,6 +1399,9 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         return ax360rt_fail(AX360RT_ERR_RESERVE,
                             "PPCContext allocation failed");
     ax360rt_hle_init(ctx, ax360rt_guest_base);
+    /* Beta-94 (PR #1, merged c4bdb7d): r13 must point at a complete
+     * KPCR/KTHREAD/TLS block before any guest code runs — a zeroed
+     * PCR was the beta-93 null+0x14C crash. */
     if (!ctx->r[1] || !ctx->r[13])
         return ax360rt_fail(AX360RT_ERR_RESERVE,
                             "HLE init left r1=0x%08llx r13=0x%08llx "
