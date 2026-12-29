@@ -775,13 +775,36 @@ static void hle_thread_exit(uint32_t code) {
 static uint32_t hle_make_pcr(uint8_t *base, uint32_t thread_id,
                              uint32_t stack_alloc, uint32_t stack_size,
                              uint32_t start_address) {
-    uint32_t pcr = hle_alloc(base, 0x1000, 0x50435220u, 16);
-    uint32_t kthread = hle_alloc(base, 0xAB0, 0x4B544852u, 16);
-    uint32_t tls = hle_alloc(base, 0x100, 0x544C5320u, 16);
-    uint32_t stack_base = stack_alloc + stack_size;
-    if (!pcr || !kthread) return pcr;
+    uint32_t pcr, kthread, tls, stack_base;
+    /* All-or-nothing: a PCR whose current_thread (or TLS) is
+     * NULL recreates the beta-93 fault at 0+0x14C, so any
+     * allocation failure frees the partial block and returns 0.
+     * Callers must not run guest code with r13 == 0. A stack
+     * allocation failure (stack_alloc == 0) or a wrapping stack
+     * range is likewise refused, not described in KTHREAD. */
+    if (!stack_alloc || !stack_size
+        || stack_size > 0xFFFFFFFFu - stack_alloc) {
+        fprintf(stderr, "[applex360] pcr refused: bad stack "
+                        "alloc=0x%08x size=0x%x tid=%u\n",
+                stack_alloc, stack_size, thread_id);
+        return 0;
+    }
+    stack_base = stack_alloc + stack_size;
+    pcr = hle_alloc(base, 0x1000, 0x50435220u, 16);
+    kthread = hle_alloc(base, 0xAB0, 0x4B544852u, 16);
+    tls = hle_alloc(base, 0x100, 0x544C5320u, 16);
+    if (!pcr || !kthread || !tls) {
+        fprintf(stderr, "[applex360] pcr alloc FAILED "
+                        "pcr=0x%08x kthread=0x%08x tls=0x%08x "
+                        "tid=%u — refusing incomplete PCR\n",
+                pcr, kthread, tls, thread_id);
+        if (tls) hle_free(base, tls);
+        if (kthread) hle_free(base, kthread);
+        if (pcr) hle_free(base, pcr);
+        return 0;
+    }
     PPC_STORE32(base, pcr + 0x000, tls);
-    if (tls) PPC_STORE32(base, tls + 0x10, 0xFFFFFFFFu);
+    PPC_STORE32(base, tls + 0x10, 0xFFFFFFFFu);
     PPC_STORE32(base, pcr + 0x100, kthread);
     PPC_STORE32(base, pcr + 0x108, kthread); /* idle_thread */
     base[pcr + 0x10C] = 0;                   /* current_cpu */
@@ -820,13 +843,37 @@ static void *hle_thread_main(void *arg) {
     hle_current_thread = s->object;
     PPCContext *ctx = (PPCContext *)calloc(1, sizeof(PPCContext));
     uint32_t stack_size = s->stack_size ? s->stack_size : 262144;
-    uint32_t stack = hle_alloc(s->base, stack_size,
-                               0x5354414Bu /*STAK*/, 16);
-    uint32_t target = s->startup ? s->startup : s->entry;
-    ctx->r[1] = stack + stack_size - 0x70;
+    uint32_t stack, target;
+    if (!ctx) {
+        if (s->object) {
+            s->object->exit_code = 0xC0000017u; /* NO_MEMORY */
+            hle_signal(s->object);
+        }
+        free(s);
+        return NULL;
+    }
+    stack = hle_alloc(s->base, stack_size,
+                      0x5354414Bu /*STAK*/, 16);
+    target = s->startup ? s->startup : s->entry;
+    ctx->r[1] = stack ? stack + stack_size - 0x70 : 0;
     ctx->r[13] = hle_make_pcr(s->base,
                               s->object ? s->object->thread_id : 0,
                               stack, stack_size, target);
+    if (!stack || !ctx->r[13]) {
+        /* Never enter guest code without a stack + complete
+         * PCR/KTHREAD: that is the beta-93 NULL-thread fault. */
+        fprintf(stderr, "[applex360] guest thread refused: "
+                        "stack=0x%08x pcr=0x%08llx tid=%u\n",
+                stack, (unsigned long long)ctx->r[13],
+                s->object ? s->object->thread_id : 0);
+        if (s->object) {
+            s->object->exit_code = 0xC0000017u; /* NO_MEMORY */
+            hle_signal(s->object);
+        }
+        free(ctx);
+        free(s);
+        return NULL;
+    }
     ctx->r[3] = s->startup ? s->entry : s->context;
     ctx->r[4] = s->context;
 #ifdef AX360RT_H
@@ -8483,10 +8530,19 @@ static void gpu_irq(uint32_t source) {
     static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t stack, pcr;
     if (pthread_mutex_trylock(&irq_lock) != 0) return;
-    if (!stack) {
+    if (!stack)
         stack = hle_alloc(gpu.base, 256 * 1024, 0x47505520u, 16);
+    if (stack && !pcr)
         pcr = hle_make_pcr(gpu.base, 0xFFFEu, stack, 256 * 1024,
                            gpu.irq_callback);
+    if (!stack || !pcr) {
+        /* No complete PCR/KTHREAD: skip this IRQ delivery
+         * (retried on the next one) instead of running the
+         * guest callback with r13 == 0 / a NULL current_thread. */
+        fprintf(stderr, "[applex360] gpu irq skipped: "
+                        "stack=0x%08x pcr=0x%08x\n", stack, pcr);
+        pthread_mutex_unlock(&irq_lock);
+        return;
     }
     PPCContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -9123,7 +9179,22 @@ static void hle_init_common(PPCContext *ctx, uint8_t *base) {
     if (!ctx->r[1]) {
         stack_alloc = hle_alloc(base, 1024 * 1024, 0x5354414Bu, 16);
         stack_size = 1024 * 1024;
-        ctx->r[1] = stack_alloc + stack_size - 0x70;
+        ctx->r[1] = stack_alloc
+            ? stack_alloc + stack_size - 0x70 : 0;
+    } else if (ctx->r[1] <= 0xFFFFFFFFu
+               && (uint32_t)ctx->r[1] >= 1024 * 1024 - 0x70) {
+        /* Caller preset r1: keep it and its contents untouched.
+         * Our stack convention is r1 = top - 0x70 over a 1 MiB
+         * window, so describe that window in KTHREAD instead of
+         * leaving stack_base/limit zero. (Previously stack_alloc/
+         * stack_size stayed 0 here and the fields were bogus.) */
+        stack_size = 1024 * 1024;
+        stack_alloc = (uint32_t)ctx->r[1] + 0x70 - stack_size;
+    } else {
+        fprintf(stderr, "[applex360] preset r1=0x%08llx has no "
+                        "room for the 1 MiB stack window — "
+                        "refusing PCR\n",
+                (unsigned long long)ctx->r[1]);
     }
     if (!ctx->r[13])
         ctx->r[13] = hle_make_pcr(base, 1, stack_alloc, stack_size, 0);

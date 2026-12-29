@@ -946,6 +946,30 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
     uint32_t pcr = (uint32_t)ctx->r[13];
     uint32_t kthread, tls;
     (void)target;
+    if (ctx->r[4] == 0xBEEF) {
+        /* Spawned guest thread: own PCR/KTHREAD/TLS, own tid,
+         * stack bounds containing its r1 — not the main block. */
+        int tfails = 0;
+        uint32_t tkt = pcr ? PPC_LOAD32(base, pcr + 0x100) : 0;
+        if (!pcr || pcr == PPC_LOAD32(base, 0x82001080u)) tfails++;
+        if (!tkt || tkt == PPC_LOAD32(base, 0x82001084u)) tfails++;
+        if (!tkt || PPC_LOAD32(base, tkt + 0x14C) == 1) tfails++;
+        if (!pcr || !PPC_LOAD32(base, pcr)) tfails++;
+        if (!tkt || PPC_LOAD32(base, tkt + 0x05C)
+                        <= (uint32_t)ctx->r[1]) tfails++;
+        if (!tkt || PPC_LOAD32(base, tkt + 0x060)
+                        >= (uint32_t)ctx->r[1]) tfails++;
+        hooks.external(ctx, base, 0x82f00000u);
+        if (!tkt || ctx->r[3] != PPC_LOAD32(base, tkt + 0x14C))
+            tfails++;
+        PPC_STORE32(base, 0x82001088u, (uint32_t)tfails);
+        PPC_STORE32(base, 0x8200108Cu, pcr);
+        PPC_STORE32(base, 0x82001090u,
+                    tkt ? PPC_LOAD32(base, tkt + 0x14C) : 0);
+        PPC_STORE32(base, 0x82001094u, tkt);
+        ctx->r[3] = tfails ? 7 : 42;
+        return;
+    }
     CHECK(pcr != 0);
     tls = PPC_LOAD32(base, pcr + 0x000);
     kthread = PPC_LOAD32(base, pcr + 0x100);
@@ -972,6 +996,28 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
     PPC_STORE32(base, kthread + 0x160, 0x5678);
     hooks.external(ctx, base, 0x82f00020u);
     CHECK(ctx->r[3] == 0x5678);
+    /* Spawn a guest thread; it must get its OWN PCR/KTHREAD. */
+    PPC_STORE32(base, 0x82001080u, pcr);
+    PPC_STORE32(base, 0x82001084u, kthread);
+    PPC_STORE32(base, 0x82001088u, 0xFF);
+    ctx->r[3] = 0x820010f0u;  /* &handle */
+    ctx->r[4] = 262144;       /* stack size */
+    ctx->r[5] = 0x820010f4u;  /* &thread id */
+    ctx->r[6] = 0;            /* startup */
+    ctx->r[7] = 0x82001000u;  /* entry (this function) */
+    ctx->r[8] = 0xBEEF;       /* context marker */
+    ctx->r[9] = 0;            /* flags */
+    hooks.external(ctx, base, 0x82f00030u); /* ExCreateThread */
+    CHECK(ctx->r[3] == 0);
+    ctx->r[3] = PPC_LOAD32(base, 0x820010f0u); /* handle */
+    ctx->r[4] = 0; ctx->r[5] = 0; ctx->r[6] = 0; ctx->r[7] = 0;
+    hooks.external(ctx, base, 0x82f00040u); /* KeWaitForSingleObject */
+    CHECK(PPC_LOAD32(base, 0x82001088u) == 0);
+    CHECK(PPC_LOAD32(base, 0x8200108Cu) != pcr);
+    CHECK(PPC_LOAD32(base, 0x82001090u)
+          == PPC_LOAD32(base, 0x820010f4u));
+    CHECK(PPC_LOAD32(base, 0x82001090u) != 1);
+    CHECK(PPC_LOAD32(base, 0x82001094u) != kthread);
     fprintf(stderr, "[test] RESULT=%s\n", fails ? "FAIL" : "PASS");
     ctx->r[3] = fails ? 7 : 42;
 }
@@ -1003,6 +1049,12 @@ __attribute__((constructor)) static void patch_dispatch(void) {
         {"thunkAddress": 0x82F00020, "ordinal": 0,
          "isFunction": True, "library": "xam.xex",
          "name": "GetLastError"},
+        {"thunkAddress": 0x82F00030, "ordinal": 13,
+         "isFunction": True, "library": "xboxkrnl.exe",
+         "name": "ExCreateThread"},
+        {"thunkAddress": 0x82F00040, "ordinal": 0,
+         "isFunction": True, "library": "xboxkrnl.exe",
+         "name": "KeWaitForSingleObject"},
     ]
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
@@ -1022,6 +1074,128 @@ __attribute__((constructor)) static void patch_dispatch(void) {
             assert "[test] RESULT=PASS" in text, text[-3000:]
             assert "kthread=0x" in text, text[-3000:]
             assert "guest entry returned r3=0x0000002a" in text
+
+    # Direct unit harness: includes the generated HLE C so the
+    # static hle_make_pcr / hle_init_common / gpu_irq can be
+    # driven into the two beta-94 edge cases (allocation failure
+    # mid-PCR, preset main-thread r1) plus GPU IRQ ownership.
+    UNIT = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt_hle.c"
+_Thread_local Ax360Recovery *ax360rt_recovery_tls;
+static PPCContext irq_ctx;
+static int irq_calls;
+void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
+                           uint32_t target) {
+    (void)base; (void)target;
+    irq_ctx = *ctx;
+    irq_calls++;
+}
+static int fails;
+#define CHECK(cond) do { if (!(cond)) { \
+    fprintf(stderr, "[test] FAIL %s line %d\n", #cond, __LINE__); \
+    fails++; } } while (0)
+int main(int argc, char **argv) {
+    uint8_t *base = (uint8_t *)mmap(NULL, 0x100000000ull,
+        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 90;
+    if (argc < 2) return 91;
+    if (strcmp(argv[1], "alloc-fail") == 0) {
+        uint32_t pcr, reuse;
+        hle_ensure_heap(base);
+        /* Room for the 0x1000 PCR exactly, none for KTHREAD/TLS:
+         * the old code returned that PCR with current_thread
+         * NULL — the beta-93 fault shape. Must return 0 and
+         * free the partial block (reuse succeeds despite the
+         * bump pointer being at the heap end). */
+        hle_heap_next = HLE_HEAP_SIZE - 0x1020;
+        pcr = hle_make_pcr(base, 7, 0x50000000u, 0x100000u, 0);
+        CHECK(pcr == 0);
+        reuse = hle_alloc(base, 0x1000, 0x54455354u, 16);
+        CHECK(reuse != 0);
+        /* Bad stack descriptors are refused, not described. */
+        CHECK(hle_make_pcr(base, 7, 0, 0x1000, 0) == 0);
+        CHECK(hle_make_pcr(base, 7, 0xFFFFF000u, 0x2000, 0) == 0);
+    } else if (strcmp(argv[1], "preset-r1") == 0) {
+        PPCContext ctx;
+        uint32_t pcr, kthread;
+        memset(&ctx, 0, sizeof(ctx));
+        hle_ensure_heap(base);
+        /* Caller preset r1 (inside the committed heap) with a
+         * sentinel on its stack: init must keep r1 and the
+         * contents, and populate real KTHREAD stack bounds. */
+        ctx.r[1] = 0x50000000u;
+        PPC_STORE32(base, 0x50000000u, 0xDEADBEEFu);
+        hle_init_common(&ctx, base);
+        CHECK(ctx.r[1] == 0x50000000u);
+        CHECK(PPC_LOAD32(base, 0x50000000u) == 0xDEADBEEFu);
+        pcr = (uint32_t)ctx.r[13];
+        CHECK(pcr != 0);
+        kthread = pcr ? PPC_LOAD32(base, pcr + 0x100) : 0;
+        CHECK(kthread != 0);
+        CHECK(PPC_LOAD32(base, kthread + 0x14C) == 1);
+        CHECK(PPC_LOAD32(base, kthread + 0x05C) == 0x50000070u);
+        CHECK(PPC_LOAD32(base, kthread + 0x060) == 0x4FF00070u);
+        CHECK(PPC_LOAD32(base, kthread + 0x064) == 0x50000070u - 240);
+        CHECK(PPC_LOAD32(base, pcr) != 0); /* tls */
+    } else if (strcmp(argv[1], "gpu-irq") == 0) {
+        uint32_t pcr, kthread;
+        hle_ensure_heap(base);
+        gpu.base = base;
+        gpu.irq_callback = 0x82001000u;
+        gpu.irq_context = 0x1234;
+        gpu_irq(0);
+        CHECK(irq_calls == 1);
+        pcr = (uint32_t)irq_ctx.r[13];
+        CHECK(pcr != 0);
+        kthread = pcr ? PPC_LOAD32(base, pcr + 0x100) : 0;
+        CHECK(kthread != 0);
+        CHECK(PPC_LOAD32(base, kthread + 0x14C) == 0xFFFEu);
+        CHECK(PPC_LOAD32(base, pcr) != 0); /* tls */
+        CHECK(PPC_LOAD32(base, kthread + 0x05C)
+              > (uint32_t)irq_ctx.r[1]);
+        CHECK(PPC_LOAD32(base, kthread + 0x060)
+              < (uint32_t)irq_ctx.r[1]);
+        CHECK(irq_ctx.r[3] == 0);      /* source */
+        CHECK(irq_ctx.r[4] == 0x1234); /* context */
+        /* Persistent ownership: same PCR on the next IRQ. */
+        gpu_irq(1);
+        CHECK(irq_calls == 2);
+        CHECK((uint32_t)irq_ctx.r[13] == pcr);
+        CHECK(irq_ctx.r[3] == 1);
+    } else return 92;
+    fprintf(stderr, "[test] RESULT=%s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}
+"""
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_pcr_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "unit.c").write_text(self.UNIT)
+            exe = td / "pcr-unit"
+            proc = subprocess.run(
+                ["cc", "-std=c11", "-I", str(RUNTIME_DIR),
+                 str(td / "unit.c"), "-o", str(exe),
+                 "-lpthread", "-lm", "-ldl"],
+                capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr[-3000:]
+            for mode in ("alloc-fail", "preset-r1", "gpu-irq"):
+                proc = subprocess.run(
+                    [str(exe), mode], capture_output=True,
+                    text=True, timeout=30)
+                assert proc.returncode == 0, (
+                    mode, proc.stdout, proc.stderr[-3000:])
+                assert "[test] RESULT=PASS" in proc.stderr, (
+                    mode, proc.stderr[-3000:])
+            # The alloc-fail path must log loudly, not silently.
+            proc = subprocess.run(
+                [str(exe), "alloc-fail"], capture_output=True,
+                text=True, timeout=30)
+            assert "refusing incomplete PCR" in proc.stderr
 
 
 if __name__ == "__main__":
