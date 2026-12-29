@@ -1,7 +1,8 @@
 import Foundation
 
-/// On-device PPC -> AArch64 direct backend (v2: integer core +
-/// scalar FPU + VMX/VMX128).
+/// On-device PPC -> AArch64 direct backend (v3: integer core +
+/// scalar FPU + VMX/VMX128 + interior-entry wrappers, traps,
+/// reservations, segment/MSR state, D3D pack/unpack).
 ///
 /// Swift mirror of the Python ARM64 backend: literal
 /// instruction-by-instruction translation of every `.pdata`
@@ -11,22 +12,35 @@ import Foundation
 /// first real output — there is no clang on iOS, so the backend
 /// encodes instructions itself.
 ///
-/// Honest scope: integer core incl. carry forms and rld,
-/// scalar FPU (loads/stores, single+double A-form, X-form
-/// converts/compares/FPSCR moves except mtfsf/mcrfs), and
-/// VMX/VMX128 (op4 AltiVec subset + load/store incl. partial
-/// lvlx/lvrx, op5/op6 forms) mirroring lift.py/Translator
-/// semantics: FPSCR arithmetic bits are not modelled (Rc copies
+/// Honest scope: integer core incl. carry forms, rld, CR
+/// logical/mcrf, lmw/stmw, lswi/stswi, mftb (cntvct_el0),
+/// segment/MSR state (mfmsr/mtmsr/mfsr/mtsr/mfsrin/mtsrin),
+/// single-thread reservations (lwarx/ldarx/lbarx/lharx +
+/// stwcx./stdcx./stbcx./sthcx.), scalar FPU (loads/stores,
+/// single+double A-form, X-form converts/compares/FPSCR moves
+/// incl. mtfsf/mcrfs), and VMX/VMX128 (op4 AltiVec subset +
+/// load/store incl. partial lvlx/lvrx, op5/op6 forms incl.
+/// vcmpbfp/vcmpbfp128, vrlimi128, vupkd3d128 types 0-6,
+/// vpkd3d128, vslo128/vsro128) mirroring lift.py/Translator
+/// semantics incl. its documented approximations (D3D
+/// mask/shift placement, Xenos half floats, mantissa-trick
+/// unpack): FPSCR arithmetic bits are not modelled (Rc copies
 /// FPSCR top nibble to CR1), VMX FP flushes denormals via FPCR
 /// FZ, saturating vector add/sub sets VSCR SAT via FPSR QC.
-/// Estimates vexptefp/vlogefp, vcmpbfp, vupkd3d128, vslo128/
-/// vsro128, traps, privileged, reservation and everything else
-/// are counted unsupported (named where known) and emit BRK —
-/// loud if ever executed, never a silent miscompile. Even at
-/// 0 unsupported the object is NOT a playable build:
-/// runtime/HLE are not native-linked against it yet, so Compile
-/// stays orange. complete/playable are false in the manifest,
-/// always, for v2.
+/// Intra-function bl/bcl targets that are not known entries
+/// get a _sub_<target> wrapper (x2 = target, branch to the
+/// containing function, which dispatches on x2 after its
+/// prologue); direct call/tail sites also set x2 = target.
+/// twi/tdi (condition evaluated), tw and sc call the runtime
+/// helper _ppc_trap(ctx, base, pc, word) — log-and-continue
+/// semantics live in the runtime, not here. Estimates
+/// vexptefp/vlogefp (+128), OE forms, lswx/stswx, privileged
+/// and other SPRs and everything else are counted unsupported
+/// (named where known) and emit BRK — loud if ever executed,
+/// never a silent miscompile. Even at 0 unsupported the object
+/// is NOT a playable build: runtime/HLE are not native-linked
+/// against it yet, so Compile stays orange. complete/playable
+/// are false in the manifest, always, for v3.
 ///
 /// ABI (matches Translator.swift's PPCContext layout):
 ///   sub_XXXXXXXX(ctx x0, base x1)
@@ -35,13 +49,18 @@ import Foundation
 ///   memory-resident: r[i] at ctx+i*8, f[i] doubles at 256,
 ///   vr[i] 16 bytes at 512 (lane 0 = guest leftmost = lowest
 ///   NEON lane), lr 2560, ctr 2568, cr 2576, xer 2580,
-///   fpscr 2584, vscr 2588 (CR0 LT/GT/EQ = field bits 8/4/2 +
+///   fpscr 2584, vscr 2588, sr[16] u32 at 2592, msr u64 at
+///   2656, res_addr u32 at 2664, res_val u64 at 2672,
+///   res_valid int at 2680 (CR0 LT/GT/EQ = field bits 8/4/2 +
 ///   SO; XER CA = bit 29).
-/// External calls set guest LR = pc+4, x0=ctx, x1=base and BL
-/// through an ARM64_RELOC_BRANCH26 relocation to _sub_<target>;
-/// tail branches restore the frame and B through the same
-/// relocation. Indirect branches call _ppc_call_indirect
-/// (ctx, base, uint32 target), mirroring the C translator.
+/// External calls set guest LR = pc+4, x0=ctx, x1=base,
+/// x2=target and BL through an ARM64_RELOC_BRANCH26 relocation
+/// to _sub_<target> (an interior target's wrapper re-sets x2
+/// and branches to its containing function); tail branches
+/// restore the frame and B through the same relocation.
+/// Indirect branches call _ppc_call_indirect (ctx, base,
+/// uint32 target) and traps call _ppc_trap (ctx, base, pc,
+/// word), mirroring the C translator.
 enum Arm64Backend {
     struct NameCount {
         let name: String
@@ -68,13 +87,20 @@ enum Arm64Backend {
     private static let xerOffset = 2580
     private static let fpscrOffset = 2584
     private static let vscrOffset = 2588
+    private static let srOffset = 2592
+    private static let msrOffset = 2656
+    private static let resAddrOffset = 2664
+    private static let resValOffset = 2672
+    private static let resValidOffset = 2680
 
     private enum RelocTarget {
         case helper
+        case trap
         case sub(UInt32)
         var symbol: String {
             switch self {
             case .helper: return "_ppc_call_indirect"
+            case .trap: return "_ppc_trap"
             case .sub(let address):
                 return "_sub_" + String(format: "%08x", address)
             }
@@ -311,18 +337,26 @@ enum Arm64Backend {
             storeCtxX(8, Arm64Backend.lrOffset)
         }
 
-        /// x0=ctx, x1=base, BL reloc (external call).
+        /// x0=ctx, x1=base, x2=target (.sub only, for the
+        /// interior-entry dispatch), BL reloc (external call).
         func callReloc(_ target: RelocTarget) {
             rr(0xAA00_0000, 0, 31, 19) // mov x0, x19
             rr(0xAA00_0000, 1, 31, 20) // mov x1, x20
+            if case .sub(let address) = target {
+                movImm(2, UInt64(address))
+            }
             relocs.append((words.count, target))
             e(0x9400_0000) // bl (relocated)
         }
 
-        /// x0=ctx, x1=base, restore frame, B reloc (tail call).
+        /// x0=ctx, x1=base, x2=target, restore frame, B reloc
+        /// (tail call).
         func tailReloc(_ target: RelocTarget) {
             rr(0xAA00_0000, 0, 31, 19)
             rr(0xAA00_0000, 1, 31, 20)
+            if case .sub(let address) = target {
+                movImm(2, UInt64(address))
+            }
             e(0xA941_53F3)
             e(0xA8C2_7BFD)
             relocs.append((words.count, target))
@@ -335,6 +369,16 @@ enum Arm64Backend {
             e(0xB940_0000 | UInt32(offset / 4) << 10 | 19 << 5 | 2)
             if lk { setGuestLR(pc) }
             callReloc(.helper)
+        }
+
+        /// _ppc_trap(ctx, base, pc, word): twi/tdi/tw/sc.
+        func trapCall(pc: UInt32, word: UInt32) {
+            rr(0xAA00_0000, 0, 31, 19) // mov x0, x19
+            rr(0xAA00_0000, 1, 31, 20) // mov x1, x20
+            movImm(2, UInt64(pc))
+            movImm(3, UInt64(word))
+            relocs.append((words.count, .trap))
+            e(0x9400_0000) // bl (relocated)
         }
 
         // Labels / fixups (intra-function branches only; external
@@ -351,6 +395,10 @@ enum Arm64Backend {
         }
         func branchCondToId(_ cond: Int, _ id: Int) {
             fixups.append((words.count, .id(id), cond))
+            e(0x5400_0000 | UInt32(cond))
+        }
+        func branchCondToPc(_ cond: Int, _ pc: UInt32) {
+            fixups.append((words.count, .pc(pc), cond))
             e(0x5400_0000 | UInt32(cond))
         }
 
@@ -426,6 +474,7 @@ enum Arm64Backend {
         var code = Data()
         var relocs: [Reloc] = []
         var defined: [(name: String, offset: Int)] = []
+        var definedNames: Set<String> = []
         var supported = 0
         var unsupported = 0
         var padding = 0
@@ -443,6 +492,36 @@ enum Arm64Backend {
         }
 
         func compileFunction(_ fn: Lifter.Function) {
+            // Pre-scan: intra-function bl/bcl targets that are
+            // not known entries get interior-entry wrappers
+            // (below), dispatched on x2 after the prologue.
+            // Target may be fn.end itself (branch to the
+            // epilogue = return); the function start needs no
+            // wrapper (default fallthrough).
+            var interiorSet: Set<UInt32> = []
+            var j = 0
+            while j + 4 <= fn.size {
+                let pc = fn.address &+ UInt32(j)
+                let word = be32(fn.fileOffset + j)
+                let op = Int(word >> 26)
+                if (op == 18 || op == 16) && word & 1 != 0 {
+                    let aa = (word >> 1) & 1 != 0
+                    let disp = op == 18
+                        ? sign(word & 0x03FF_FFFC, 26)
+                        : sign(word & 0xFFFC, 16)
+                    let target = aa ? UInt32(bitPattern: disp)
+                        : pc &+ UInt32(bitPattern: disp)
+                    if UInt64(target) >= UInt64(fn.address)
+                        && UInt64(target) <= fn.end
+                        && target != fn.address
+                        && !entrySet.contains(target) {
+                        interiorSet.insert(target)
+                    }
+                }
+                j += 4
+            }
+            let interior = interiorSet.sorted()
+
             let em = Emitter()
             let baseOffset = code.count
             em.e(0xA9BE_7BFD) // stp x29, x30, [sp, #-32]!
@@ -450,6 +529,11 @@ enum Arm64Backend {
             em.e(0xA901_53F3) // stp x19, x20, [sp, #16]
             em.rr(0xAA00_0000, 19, 31, 0) // mov x19, x0 (ctx)
             em.rr(0xAA00_0000, 20, 31, 1) // mov x20, x1 (base)
+            for target in interior {
+                em.movImm(8, UInt64(target))
+                em.rr(0xEB00_0000, 31, 2, 8) // cmp x2, x8
+                em.branchCondToPc(0, target) // b.eq interior
+            }
 
             var i = 0
             while i + 4 <= fn.size {
@@ -467,6 +551,9 @@ enum Arm64Backend {
                 }
                 i += 4
             }
+            // Branch to fn.end lands on the epilogue.
+            em.pcLabels[UInt32(truncatingIfNeeded: fn.end)]
+                = em.words.count
             em.epilogue() // fall off the end = return
             em.finish()
 
@@ -482,9 +569,38 @@ enum Arm64Backend {
                                         + reloc.index * 4,
                                     target: reloc.target))
             }
-            defined.append(("_sub_"
-                            + String(format: "%08x", fn.address),
-                            baseOffset))
+            let fnName = "_sub_"
+                + String(format: "%08x", fn.address)
+            if !definedNames.contains(fnName) {
+                definedNames.insert(fnName)
+                defined.append((fnName, baseOffset))
+            }
+            // Interior-entry wrappers: x2 = target, then B to
+            // the containing function (its prologue dispatch
+            // jumps to the interior pc). No code duplication.
+            for target in interior {
+                let name = "_sub_"
+                    + String(format: "%08x", target)
+                if definedNames.contains(name) { continue }
+                definedNames.insert(name)
+                let wrapper = Emitter()
+                wrapper.movImm(2, UInt64(target))
+                let branchIndex = wrapper.words.count
+                wrapper.e(0x1400_0000) // b (relocated)
+                let wrapperOffset = code.count
+                var wrapperChunk = Data(
+                    count: wrapper.words.count * 4)
+                wrapperChunk.withUnsafeMutableBytes { dst in
+                    wrapper.words.withUnsafeBytes { src in
+                        dst.copyMemory(from: src)
+                    }
+                }
+                code.append(wrapperChunk)
+                relocs.append(Reloc(
+                    offset: wrapperOffset + branchIndex * 4,
+                    target: .sub(fn.address)))
+                defined.append((name, wrapperOffset))
+            }
         }
 
         // MARK: effective address / guest memory
@@ -551,24 +667,21 @@ enum Arm64Backend {
         // MARK: branches
 
         /// Direct branch action (condition already handled).
-        /// Intra-function: jump label. External call: guest LR +
-        /// BL reloc. External tail: frame restore + B reloc.
-        /// Intra-function call to a non-entry target is
-        /// unsupported in v1 (BRK) unless the target is a known
-        /// function entry, which takes the external-call path.
+        /// Intra-function: jump label (fn.end = epilogue).
+        /// Call: guest LR + BL reloc to _sub_<target> — a
+        /// non-entry interior target resolves to its wrapper
+        /// (x2 dispatch, see compileFunction). External tail:
+        /// frame restore + B reloc.
         func branchAction(_ em: Emitter, target: UInt32, lk: Bool,
                           pc: UInt32, fn: Lifter.Function,
                           name: String) -> Outcome {
+            _ = name // kept for call-site symmetry / logging
             let inside = UInt64(target) >= UInt64(fn.address)
-                && UInt64(target) < fn.end
+                && UInt64(target) <= fn.end
             if lk {
-                if inside && !entrySet.contains(target) {
-                    em.e(0xD420_0000) // brk
-                    return .unsupported(name)
-                }
                 em.setGuestLR(pc)
                 em.callReloc(.sub(target))
-            } else if inside {
+            } else if inside && !entrySet.contains(target) {
                 em.branchToPc(target)
             } else {
                 em.tailReloc(.sub(target))
@@ -712,11 +825,67 @@ enum Arm64Backend {
                         name: lk ? "bcl-intra" : "bc")
                 }
                 return outcome
-            case 19: // bclr / blr / bcctr / bctr / bctrl
+            case 19: // bclr/blr/bcctr/bctr/bctrl, isync, CR ops
                 let xo = Int((word >> 1) & 0x3FF)
                 let bo = rt
                 let bi = ra
                 let lk = word & 1 != 0
+                if xo == 150 { // isync: host barrier nop
+                    em.e(0xD503_201F) // nop
+                    return .ok
+                }
+                if xo == 0 { // mcrf cr<bf>, cr<bfa>
+                    let bf = Int((word >> 23) & 7)
+                    let bfa = Int((word >> 18) & 7)
+                    em.loadCtxW(8, Arm64Backend.crOffset)
+                    em.ubfx(9, 8, 28 - bfa * 4, 4)
+                    if bf != 7 {
+                        em.movImm(10, UInt64(28 - bf * 4))
+                        em.rr(0x9AC0_2000, 9, 9, 10) // lslv
+                    }
+                    em.movImm(10, UInt64(~(UInt32(0xF)
+                                           << UInt32(28 - bf * 4))))
+                    em.rr(0x8A00_0000, 8, 8, 10) // and
+                    em.rr(0xAA00_0000, 8, 8, 9) // orr
+                    em.storeCtxW(8, Arm64Backend.crOffset)
+                    return .ok
+                }
+                if [257, 129, 289, 225, 33, 449, 417, 193]
+                    .contains(xo) {
+                    // crand/crandc/creqv/crnand/crnor/cror/
+                    // crorc/crxor bt, ba, bb (bt=rt, ba=ra,
+                    // bb=rb; CR bit n is at position 31-n).
+                    em.loadCtxW(8, Arm64Backend.crOffset)
+                    em.ubfx(9, 8, 31 - ra, 1)
+                    em.ubfx(10, 8, 31 - rb, 1)
+                    switch xo {
+                    case 257: em.rr(0x8A00_0000, 11, 9, 10)
+                    case 129: em.rr(0x8A20_0000, 11, 9, 10) // bic
+                    case 449: em.rr(0xAA00_0000, 11, 9, 10)
+                    case 417: em.rr(0xAA20_0000, 11, 9, 10) // orn
+                    case 193: em.rr(0xCA00_0000, 11, 9, 10)
+                    case 289: // creqv = ~(a ^ b)
+                        em.rr(0xCA00_0000, 11, 9, 10)
+                        em.rr(0xCA20_0000, 11, 11, 31) // eon ~x
+                    case 225: // crnand = ~(a & b)
+                        em.rr(0x8A00_0000, 11, 9, 10)
+                        em.rr(0xCA20_0000, 11, 11, 31)
+                    default: // crnor = ~(a | b)
+                        em.rr(0xAA00_0000, 11, 9, 10)
+                        em.rr(0xCA20_0000, 11, 11, 31)
+                    }
+                    em.ubfx(11, 11, 0, 1)
+                    if rt != 31 {
+                        em.movImm(12, UInt64(31 - rt))
+                        em.rr(0x9AC0_2000, 11, 11, 12) // lslv
+                    }
+                    em.movImm(12, UInt64(~(UInt32(1)
+                                           << UInt32(31 - rt))))
+                    em.rr(0x8A00_0000, 8, 8, 12) // and
+                    em.rr(0xAA00_0000, 8, 8, 11) // orr
+                    em.storeCtxW(8, Arm64Backend.crOffset)
+                    return .ok
+                }
                 guard xo == 16 || xo == 528 else {
                     return unsupported(em, "op19-xo\(xo)")
                 }
@@ -735,8 +904,8 @@ enum Arm64Backend {
                 return decodeRlw(em, op: op, rt: rt, ra: ra, rb: rb,
                                  word: word)
             case 31:
-                return decodeOp31(em, word: word, rt: rt, ra: ra,
-                                  rb: rb)
+                return decodeOp31(em, word: word, pc: pc, rt: rt,
+                                  ra: ra, rb: rb)
             case 48...55: // FP loads/stores (D-form)
                 return decodeFpLoadStore(em, op: op, rt: rt, ra: ra,
                                          si: si)
@@ -749,6 +918,73 @@ enum Arm64Backend {
             case 30: // rldicl/rldicr/rldic/rldimi + rldcl/rldcr
                 return decodeRld(em, word: word, rt: rt, ra: ra,
                                  rb: rb)
+            case 17: // sc: trap helper, always
+                em.trapCall(pc: pc, word: word)
+                return .ok
+            case 3, 2: // twi / tdi: trap helper if TO fires
+                let to = rt
+                if to == 0 {
+                    em.e(0xD503_201F) // nop: never traps
+                    return .ok
+                }
+                // TO: 16 signed <, 8 signed >, 4 eq (signed vs
+                // si; twi lhs is int32, tdi int64), 2 unsigned
+                // <, 1 unsigned > (full r[ra] vs zero-ext si).
+                em.movImm(12, 0) // fired accumulator
+                if to & 0x1C != 0 {
+                    em.loadG(8, ra)
+                    if op == 3 {
+                        em.e(0x9340_7C00 | 8 << 5 | 8) // sxtw
+                    }
+                    em.movImm(9, UInt64(bitPattern: Int64(si)))
+                    em.rr(0xEB00_0000, 31, 8, 9) // cmp
+                    if to & 16 != 0 {
+                        em.cset(10, 11) // lt
+                        em.rr(0xAA00_0000, 12, 12, 10)
+                    }
+                    if to & 8 != 0 {
+                        em.cset(10, 12) // gt
+                        em.rr(0xAA00_0000, 12, 12, 10)
+                    }
+                    if to & 4 != 0 {
+                        em.cset(10, 0) // eq
+                        em.rr(0xAA00_0000, 12, 12, 10)
+                    }
+                }
+                if to & 3 != 0 {
+                    em.loadG(8, ra)
+                    em.movImm(9, UInt64(ui))
+                    em.rr(0xEB00_0000, 31, 8, 9) // cmp
+                    if to & 2 != 0 {
+                        em.cset(10, 3) // lo (unsigned <)
+                        em.rr(0xAA00_0000, 12, 12, 10)
+                    }
+                    if to & 1 != 0 {
+                        em.cset(10, 8) // hi (unsigned >)
+                        em.rr(0xAA00_0000, 12, 12, 10)
+                    }
+                }
+                em.cmpImmX(12, 0)
+                let skip = em.newLabel()
+                em.branchCondToId(0, skip) // b.eq not fired
+                em.trapCall(pc: pc, word: word)
+                em.place(skip)
+                return .ok
+            case 46, 47: // lmw / stmw r<rt>..r31, EA captured
+                eaDisp(em, ra: ra, disp: si)
+                em.rr(0xAA00_0000, 13, 31, 14) // mov x13, x14
+                for reg in rt...31 {
+                    em.addImm(14, 13, Int64((reg - rt) * 4))
+                    em.ubfx(14, 14, 0, 32)
+                    if op == 46 {
+                        memLoad(em, size: 4, sext: false,
+                                reverse: false, rt: reg)
+                    } else {
+                        memStore(em, size: 4, reverse: false,
+                                 rt: reg)
+                    }
+                }
+                return .ok
             default:
                 return unsupported(em, Self.opName(op))
             }
@@ -884,8 +1120,8 @@ enum Arm64Backend {
             return .ok
         }
 
-        func decodeOp31(_ em: Emitter, word: UInt32, rt: Int,
-                        ra: Int, rb: Int) -> Outcome {
+        func decodeOp31(_ em: Emitter, word: UInt32, pc: UInt32,
+                        rt: Int, ra: Int, rb: Int) -> Outcome {
             let xo = Int((word >> 1) & 0x3FF)
             let rc = word & 1 != 0
             func record(_ reg: Int) {
@@ -1327,6 +1563,132 @@ enum Arm64Backend {
                     em.e(base | 13 << 16 | 20 << 5 | 8)
                 }
                 return .ok
+            case 83, 146, 114, 178, 242, 210:
+                // mfmsr/mtmsr/mfsr/mtsr/mfsrin/mtsrin: segment
+                // + MSR state in context (Translator). SR index
+                // is ra>>1, or top nibble of r[rb] for *srin.
+                if rc {
+                    return unsupported(em, Self.op31Name(xo))
+                }
+                switch xo {
+                case 83: // mfmsr
+                    em.loadCtxX(8, Arm64Backend.msrOffset)
+                    em.storeG(8, rt)
+                case 146: // mtmsr
+                    em.loadG(8, rt)
+                    em.storeCtxX(8, Arm64Backend.msrOffset)
+                case 114: // mfsr
+                    em.loadCtxW(8, Arm64Backend.srOffset
+                                + (ra >> 1) * 4)
+                    em.storeG(8, rt)
+                case 178: // mtsr
+                    em.loadG(8, rt)
+                    em.storeCtxW(8, Arm64Backend.srOffset
+                                 + (ra >> 1) * 4)
+                case 242: // mfsrin
+                    em.loadG(8, rb)
+                    em.ubfx(8, 8, 28, 4) // index
+                    em.addImm(9, 19,
+                              Int64(Arm64Backend.srOffset))
+                    em.e(0xB860_7800 | 8 << 16 | 9 << 5 | 8)
+                    // ldr w8, [x9, x8, lsl #2]
+                    em.storeG(8, rt)
+                default: // mtsrin
+                    em.loadG(8, rb)
+                    em.ubfx(8, 8, 28, 4) // index
+                    em.addImm(9, 19,
+                              Int64(Arm64Backend.srOffset))
+                    em.loadG(10, rt)
+                    em.e(0xB820_7800 | 8 << 16 | 9 << 5 | 10)
+                    // str w10, [x9, x8, lsl #2]
+                }
+                return .ok
+            case 20, 84, 52, 116:
+                // lwarx/ldarx/lbarx/lharx: load + reservation
+                // (single-thread, Translator). memLoad leaves
+                // the zero-extended value in x15.
+                let size = xo == 20 ? 4 : xo == 84 ? 8
+                    : xo == 52 ? 1 : 2
+                eaIndexed(em, ra: ra, rb: rb)
+                memLoad(em, size: size, sext: false,
+                        reverse: false, rt: rt)
+                em.storeCtxW(14, Arm64Backend.resAddrOffset)
+                em.storeCtxX(15, Arm64Backend.resValOffset)
+                em.movImm(8, 1)
+                em.storeCtxW(8, Arm64Backend.resValidOffset)
+                return .ok
+            case 150, 214, 228, 364:
+                // stwcx./stdcx./stbcx./sthcx.: store only if
+                // the reservation matches EA; always clear it;
+                // CR0 = SO | (ok ? EQ : 0). Rc is architectural
+                // here (the dot), not a guard.
+                let size = xo == 150 ? 4 : xo == 214 ? 8
+                    : xo == 228 ? 1 : 2
+                eaIndexed(em, ra: ra, rb: rb)
+                em.loadCtxW(8, Arm64Backend.resValidOffset)
+                em.cmpImmX(8, 0)
+                em.cset(10, 1) // ne = reservation valid
+                em.loadCtxW(8, Arm64Backend.resAddrOffset)
+                em.rr(0xEB00_0000, 31, 8, 14) // cmp x8, x14
+                em.cset(9, 0) // eq = address matches
+                em.rr(0x8A00_0000, 10, 10, 9) // and: ok in x10
+                em.cmpImmX(10, 0)
+                let skip = em.newLabel()
+                em.branchCondToId(0, skip) // b.eq no store
+                memStore(em, size: size, reverse: false, rt: rt)
+                em.place(skip)
+                em.movImm(8, 0)
+                em.storeCtxW(8, Arm64Backend.resValidOffset)
+                em.movImm(8, 0) // LT
+                em.movImm(9, 0) // GT; EQ = ok in x10
+                em.setCR(field: 0)
+                return .ok
+            case 4: // tw: trap helper, always (Translator)
+                em.trapCall(pc: pc, word: word)
+                return .ok
+            case 371: // mftb: host virtual counter
+                if rc {
+                    return unsupported(em, Self.op31Name(xo))
+                }
+                em.e(0xD53B_E040 | 8) // mrs x8, cntvct_el0
+                em.storeG(8, rt)
+                return .ok
+            case 597, 725: // lswi / stswi (lswx/stswx stay loud)
+                if rc {
+                    return unsupported(em, Self.op31Name(xo))
+                }
+                let count = rb == 0 ? 32 : rb
+                eaDisp(em, ra: ra, disp: 0) // ra==0 means EA 0
+                em.rr(0xAA00_0000, 13, 31, 14) // mov x13, x14
+                for i in 0..<count {
+                    let reg = (rt + i / 4) & 31
+                    let shift = 24 - 8 * (i % 4)
+                    if xo == 597 { // lswi
+                        if i % 4 == 0 {
+                            em.movImm(8, 0)
+                            em.storeG(8, reg)
+                        }
+                        em.addImm(14, 13, Int64(i))
+                        em.ubfx(14, 14, 0, 32)
+                        em.e(0x3860_6800 | 14 << 16 | 20 << 5 | 8)
+                        // ldrb w8, [x20, x14]
+                        if shift != 0 {
+                            em.movImm(9, UInt64(shift))
+                            em.rr(0x9AC0_2000, 8, 8, 9) // lslv
+                        }
+                        em.loadG(9, reg)
+                        em.rr(0xAA00_0000, 8, 9, 8) // orr
+                        em.storeG(8, reg)
+                    } else { // stswi
+                        em.loadG(8, reg)
+                        em.ubfx(8, 8, shift, 8)
+                        em.addImm(14, 13, Int64(i))
+                        em.ubfx(14, 14, 0, 32)
+                        em.e(0x3820_6800 | 14 << 16 | 20 << 5 | 8)
+                        // strb w8, [x20, x14]
+                    }
+                }
+                return .ok
             default:
                 return unsupported(em, Self.op31Name(xo))
             }
@@ -1495,10 +1857,41 @@ enum Arm64Backend {
                     em.storeCtxW(8, Arm64Backend.fpscrOffset)
                     record()
                     return .ok
-                case 711:
-                    return unsupported(em, "mtfsf")
-                case 64:
-                    return unsupported(em, "mcrfs")
+                case 711: // mtfsf: FPSCR fields selected by FM
+                    let fm = ra
+                    var mask: UInt32 = 0
+                    for i in 0..<8 where fm & (1 << (7 - i)) != 0 {
+                        mask |= UInt32(0xF) << UInt32(28 - i * 4)
+                    }
+                    em.loadF(1, rb)
+                    em.e(0x9E66_0000 | 1 << 5 | 8)
+                    // fmov x8, d1 (low 32 = FPSCR source)
+                    em.movImm(9, UInt64(mask))
+                    em.rr(0x8A00_0000, 8, 8, 9) // and
+                    em.loadCtxW(10, Arm64Backend.fpscrOffset)
+                    em.movImm(9, UInt64(~mask))
+                    em.rr(0x8A00_0000, 10, 10, 9)
+                    em.rr(0xAA00_0000, 10, 10, 8) // orr
+                    em.storeCtxW(10, Arm64Backend.fpscrOffset)
+                    record()
+                    return .ok
+                case 64: // mcrfs: FPSCR field -> CR field
+                    let bf = Int((word >> 23) & 7)
+                    let bfa = Int((word >> 18) & 7)
+                    em.loadCtxW(8, Arm64Backend.fpscrOffset)
+                    em.ubfx(9, 8, 28 - bfa * 4, 4)
+                    if bf != 7 {
+                        em.movImm(10, UInt64(28 - bf * 4))
+                        em.rr(0x9AC0_2000, 9, 9, 10) // lslv
+                    }
+                    em.loadCtxW(10, Arm64Backend.crOffset)
+                    em.movImm(11, UInt64(~(UInt32(0xF)
+                                           << UInt32(28 - bf * 4))))
+                    em.rr(0x8A00_0000, 10, 10, 11) // and
+                    em.rr(0xAA00_0000, 10, 10, 9) // orr
+                    em.storeCtxW(10, Arm64Backend.crOffset)
+                    record()
+                    return .ok
                 default:
                     break // fall through to A-form
                 }
@@ -1731,11 +2124,18 @@ enum Arm64Backend {
                 | UInt32(wreg) << 5 | UInt32(dest))
         }
 
-        /// Sized NEON base from the 8-bit-lane base
-        /// (16-bit +0x400000, 32-bit +0xA00000 size field).
+        /// Sized NEON three-same base. baseB is the
+        /// 8-bit-lane base WITHOUT bit21 (the three-same
+        /// marker, e.g. add.16b 0x4E208400 = baseB
+        /// 0x4E008400 | 0x200000); bits 23-22 are the lane
+        /// size (8b=0, 16b=1, 32b=2), so OR in bit21 plus
+        /// size<<22: 8:|0x200000, 16:|0x600000,
+        /// 32:|0xA00000. Callers must pass baseB with
+        /// bits 23-21 clear (clang-verified vs arm64.py).
         func sizedBase(_ baseB: UInt32, bits: Int) -> UInt32 {
-            bits == 16 ? baseB | 0x0040_0000
-                : bits == 32 ? baseB | 0x00A0_0000 : baseB
+            bits == 16 ? baseB | 0x0060_0000
+                : bits == 32 ? baseB | 0x00A0_0000
+                : baseB | 0x0020_0000
         }
 
         /// Saturating/max/min/avg vector op. Saturating
@@ -1833,9 +2233,9 @@ enum Arm64Backend {
             em.loadV(2, vb)
             em.movImm(8, UInt64(bits - 1))
             dupW(em, dest: 3, wreg: 8, bits: bits)
-            em.rr(0x4E00_1C00, 2, 2, 3) // and mask counts
+            em.rr(0x4E20_1C00, 2, 2, 3) // and mask counts
             if !left {
-                em.rr(0x6E00_1C00, 3, 3, 3) // eor zero
+                em.rr(0x6E20_1C00, 3, 3, 3) // eor zero
                 em.rr(sizedBase(0x6E00_8400, bits: bits), 2, 3, 2)
                 // sub counts = -counts
             }
@@ -1853,7 +2253,7 @@ enum Arm64Backend {
             em.loadV(2, vb)
             em.movImm(8, UInt64(bits - 1))
             dupW(em, dest: 3, wreg: 8, bits: bits)
-            em.rr(0x4E00_1C00, 2, 2, 3) // and mask counts
+            em.rr(0x4E20_1C00, 2, 2, 3) // and mask counts
             em.movImm(8, UInt64(bits))
             dupW(em, dest: 3, wreg: 8, bits: bits)
             em.rr(sizedBase(0x6E00_8400, bits: bits), 4, 2, 3)
@@ -1884,7 +2284,7 @@ enum Arm64Backend {
             em.loadV(2, vb)
             em.loadV(3, vc)
             em.e(0x4F00_E400 | 31 << 5 | 4) // movi v4.16b, #31
-            em.rr(0x4E00_1C00, 3, 3, 4) // and indices
+            em.rr(0x4E20_1C00, 3, 3, 4) // and indices
             em.rr(0x4E00_2000, 0, 1, 3) // tbl v0, {v1,v2}, v3
             em.storeV(0, vd)
         }
@@ -1896,6 +2296,312 @@ enum Arm64Backend {
             em.loadV(2, vb)
             em.e(0x6E00_0000 | 2 << 16 | UInt32(shb) << 11
                 | 1 << 5 | 0) // ext v0, v1, v2, #shb
+            em.storeV(0, vd)
+        }
+
+        /// vcmpbfp/vcmpbfp128 bounds compare (Translator):
+        /// lane = NaN ? 0xC0000000 : (a < -b ? 0x80000000 : 0)
+        /// | (a > b ? 0x40000000 : 0). Dotted: CR6 = all lanes
+        /// zero ? 2 : 0, no SO. Compares are raw (no FZ).
+        func vecCmpBfp(_ em: Emitter, vd: Int, va: Int,
+                       vb: Int, dotted: Bool) {
+            em.loadV(1, va)
+            em.loadV(2, vb)
+            em.e(0x6EA0_F800 | 2 << 5 | 3) // fneg v3.4s, v2.4s
+            em.rr(0x6EA0_E400, 4, 3, 1) // fcmgt v4: -b > a
+            em.rr(0x6EA0_E400, 5, 1, 2) // fcmgt v5: a > b
+            em.rr(0x4E20_E400, 6, 1, 1) // fcmeq v6: a == a
+            em.rr(0x4E20_E400, 7, 2, 2) // fcmeq v7: b == b
+            em.rr(0x4E20_1C00, 6, 6, 7) // and: neither NaN
+            em.e(0x6E20_5800 | 6 << 5 | 6) // mvn: NaN mask
+            em.movImm(8, 0x8000_0000)
+            dupW(em, dest: 3, wreg: 8, bits: 32)
+            em.rr(0x4E20_1C00, 4, 4, 3) // and below bits
+            em.movImm(8, 0x4000_0000)
+            dupW(em, dest: 3, wreg: 8, bits: 32)
+            em.rr(0x4E20_1C00, 5, 5, 3) // and above bits
+            em.movImm(8, 0xC000_0000)
+            dupW(em, dest: 3, wreg: 8, bits: 32)
+            em.rr(0x4E20_1C00, 6, 6, 3) // and NaN bits
+            em.rr(0x4EA0_1C00, 0, 4, 5) // orr
+            em.rr(0x4EA0_1C00, 0, 0, 6) // orr
+            em.storeV(0, vd)
+            if dotted {
+                em.e(0x4E00_3C00 | 8 << 16 | 0 << 5 | 8)
+                // umov x8, v0.d[0]
+                em.e(0x4E00_3C00 | 24 << 16 | 0 << 5 | 9)
+                // umov x9, v0.d[1]
+                em.rr(0xAA00_0000, 10, 8, 9) // orr
+                em.cmpImmX(10, 0)
+                em.cset(10, 0) // eq = all in bounds
+                em.movImm(8, 0)
+                em.movImm(9, 0)
+                em.movImm(11, 0)
+                em.setCRNoSO(field: 6)
+            }
+        }
+
+        /// PPC_HALF_TO_FLOAT (Xenos half: exponent 31 is
+        /// normal, denormals flush to signed zero) from
+        /// v1.h[halfLane] into v0.s[wordLane], exact bit math.
+        func emitHalfToFloat(_ em: Emitter, halfLane: Int,
+                             wordLane: Int) {
+            em.e(0x0E00_3C00 | UInt32(halfLane * 4 + 2) << 16
+                | 1 << 5 | 8) // umov w8, v1.h[lane]
+            em.ubfx(9, 8, 10, 5) // exponent
+            em.movImm(10, 0x3FF)
+            em.rr(0x8A00_0000, 10, 8, 10) // mantissa
+            em.cmpImmX(9, 0)
+            em.cset(11, 1) // ne = exponent != 0
+            em.rr(0xCB00_0000, 11, 31, 11) // sub: 0 / ~0 mask
+            em.rr(0x8A00_0000, 10, 10, 11) // flush mantissa
+            em.addImm(9, 9, 112)
+            em.rr(0x8A00_0000, 9, 9, 11) // exp field (0 if den)
+            em.ubfx(8, 8, 15, 1) // sign bit (h bit15)
+            em.movImm(12, 31)
+            em.rr(0x9AC0_2000, 8, 8, 12) // lslv sign << 31
+            em.movImm(12, 23)
+            em.rr(0x9AC0_2000, 9, 9, 12) // lslv exp << 23
+            em.rr(0xAA00_0000, 8, 8, 9) // orr
+            em.movImm(12, 13)
+            em.rr(0x9AC0_2000, 10, 10, 12) // lslv mant << 13
+            em.rr(0xAA00_0000, 8, 8, 10) // orr
+            em.e(0x4E00_1C00 | UInt32(wordLane * 8 + 4) << 16
+                | 8 << 5 | 0) // ins v0.s[lane], w8
+        }
+
+        /// (int16)v1.h[halfLane] / 32767.0f into v0.s[wordLane]
+        /// (vupkd3d128 SHORT2N/SHORT4N).
+        func emitShortNorm(_ em: Emitter, halfLane: Int,
+                           wordLane: Int) {
+            em.e(0x0E00_3C00 | UInt32(halfLane * 4 + 2) << 16
+                | 1 << 5 | 8) // umov w8, v1.h[lane]
+            em.e(0x9340_3C00 | 8 << 5 | 8) // sxth x8, w8
+            em.e(0x1E22_0000 | 8 << 5 | 4) // scvtf s4, w8
+            em.movImm(9, 0x46FF_FE00) // 32767.0f
+            em.e(0x1E27_0000 | 9 << 5 | 5) // fmov s5, w9
+            em.rr(0x1E20_1800, 4, 4, 5) // fdiv s4, s4, s5
+            em.e(0x1E26_0000 | 4 << 5 | 8) // fmov w8, s4
+            em.e(0x4E00_1C00 | UInt32(wordLane * 8 + 4) << 16
+                | 8 << 5 | 0) // ins v0.s[lane], w8
+        }
+
+        /// vupkd3d128 types 0-6 (Translator exact): source
+        /// captured in v1 first, all four lanes written.
+        func vecUnpackD3d(_ em: Emitter, vd: Int, vb: Int,
+                          type: Int) {
+            em.loadV(1, vb)
+            switch type {
+            case 3: // FLOAT16_2: h6,h7,0,1
+                emitHalfToFloat(em, halfLane: 6, wordLane: 0)
+                emitHalfToFloat(em, halfLane: 7, wordLane: 1)
+                em.movImm(8, 0)
+                em.e(0x4E00_1C00 | 20 << 16 | 8 << 5 | 0)
+                em.movImm(8, 0x3F80_0000) // 1.0f
+                em.e(0x4E00_1C00 | 28 << 16 | 8 << 5 | 0)
+            case 5: // FLOAT16_4: h4..h7
+                for i in 0..<4 {
+                    emitHalfToFloat(em, halfLane: 4 + i,
+                                    wordLane: i)
+                }
+            case 4: // SHORT2N: h6,h7,0,1
+                emitShortNorm(em, halfLane: 6, wordLane: 0)
+                emitShortNorm(em, halfLane: 7, wordLane: 1)
+                em.movImm(8, 0)
+                em.e(0x4E00_1C00 | 20 << 16 | 8 << 5 | 0)
+                em.movImm(8, 0x3F80_0000)
+                em.e(0x4E00_1C00 | 28 << 16 | 8 << 5 | 0)
+            case 6: // SHORT4N: h4..h7
+                for i in 0..<4 {
+                    emitShortNorm(em, halfLane: 4 + i,
+                                  wordLane: i)
+                }
+            case 0: // D3DCOLOR: 0x40400000 | b[12+i] << 15
+                for i in 0..<4 {
+                    em.e(0x0E00_3C00
+                        | UInt32((12 + i) * 2 + 1) << 16
+                        | 1 << 5 | 8) // umov w8, v1.b[12+i]
+                    em.movImm(9, 15)
+                    em.rr(0x9AC0_2000, 8, 8, 9) // lslv
+                    em.movImm(9, 0x4040_0000)
+                    em.rr(0xAA00_0000, 8, 8, 9) // orr
+                    em.e(0x4E00_1C00
+                        | UInt32(i * 8 + 4) << 16
+                        | 8 << 5 | 0) // ins v0.s[i], w8
+                }
+            default: // 1 UDEC3 / 2 DEC3N: fields of w[3]
+                em.e(0x0E00_3C00 | 28 << 16 | 1 << 5 | 13)
+                // umov w13, v1.s[3]
+                for i in 0..<3 {
+                    em.ubfx(9, 13, 22 - 10 * i, 10)
+                    em.movImm(10, 13)
+                    em.rr(0x9AC0_2000, 9, 9, 10) // lslv << 13
+                    em.movImm(10, 0x4040_0000)
+                    em.rr(0xAA00_0000, 9, 9, 10) // orr
+                    em.e(0x4E00_1C00
+                        | UInt32(i * 8 + 4) << 16
+                        | 9 << 5 | 0) // ins v0.s[i], w9
+                }
+                em.ubfx(9, 13, 0, 2)
+                em.movImm(10, 21)
+                em.rr(0x9AC0_2000, 9, 9, 10) // lslv << 21
+                em.movImm(10, 0x4040_0000)
+                em.rr(0xAA00_0000, 9, 9, 10) // orr
+                em.e(0x4E00_1C00 | 28 << 16 | 9 << 5 | 0)
+            }
+            em.storeV(0, vd)
+        }
+
+        /// PPC_FLOAT_TO_HALF (Xenos half: exp >= 31 saturates
+        /// to 0x7FFF, exp <= 0 flushes to signed zero, mantissa
+        /// truncated) from v1.s[wordLane] into v0.h[halfLane].
+        func emitFloatToHalf(_ em: Emitter, wordLane: Int,
+                             halfLane: Int) {
+            em.e(0x0E00_3C00 | UInt32(wordLane * 8 + 4) << 16
+                | 1 << 5 | 8) // umov w8, v1.s[lane]
+            em.ubfx(9, 8, 23, 8) // exponent raw
+            em.addImm(9, 9, -112) // exp = raw - 127 + 15
+            em.ubfx(10, 8, 31, 1) // sign
+            em.movImm(11, 15)
+            em.rr(0x9AC0_2000, 10, 10, 11) // lslv sign << 15
+            let big = em.newLabel()
+            let small = em.newLabel()
+            let done = em.newLabel()
+            em.cmpImmX(9, 31)
+            em.branchCondToId(10, big) // b.ge exp >= 31
+            em.cmpImmX(9, 0)
+            em.branchCondToId(13, small) // b.le exp <= 0
+            em.movImm(11, 10)
+            em.rr(0x9AC0_2000, 9, 9, 11) // lslv exp << 10
+            em.ubfx(12, 8, 13, 10) // mantissa >> 13
+            em.rr(0xAA00_0000, 10, 10, 9) // orr
+            em.rr(0xAA00_0000, 10, 10, 12) // orr
+            em.branchToId(done)
+            em.place(big)
+            em.movImm(11, 0x7FFF)
+            em.rr(0xAA00_0000, 10, 10, 11) // orr saturate
+            em.branchToId(done)
+            em.place(small) // x10 = sign only
+            em.place(done)
+            em.e(0x4E00_1C00 | UInt32(halfLane * 4 + 2) << 16
+                | 10 << 5 | 0) // ins v0.h[lane], w10
+        }
+
+        /// clamp(trunc(v1.f[wordLane] * scale + bias), lo, hi)
+        /// into x10, mirroring PPC_PACK_D3D's ternaries
+        /// (NaN falls through to fcvtzs = 0). Float constants
+        /// are passed as bit patterns; biasBits 0 = no bias.
+        /// Clobbers x8-x12, s4/s5; preserves x13, v0, v1.
+        func packClamp(_ em: Emitter, wordLane: Int,
+                       scaleBits: UInt32, biasBits: UInt32,
+                       lo: Int, loBits: UInt32,
+                       hi: Int, hiBits: UInt32) {
+            em.e(0x0E00_3C00 | UInt32(wordLane * 8 + 4) << 16
+                | 1 << 5 | 8) // umov w8, v1.s[lane]
+            em.e(0x1E27_0000 | 8 << 5 | 4) // fmov s4, w8
+            em.movImm(9, UInt64(scaleBits))
+            em.e(0x1E27_0000 | 9 << 5 | 5) // fmov s5, w9
+            em.rr(0x1E20_0800, 4, 4, 5) // fmul s4, s4, s5
+            if biasBits != 0 {
+                em.movImm(9, UInt64(biasBits))
+                em.e(0x1E27_0000 | 9 << 5 | 5)
+                em.rr(0x1E20_2800, 4, 4, 5) // fadd s4, s4, s5
+            }
+            let loLabel = em.newLabel()
+            let hiLabel = em.newLabel()
+            let done = em.newLabel()
+            em.movImm(9, UInt64(loBits))
+            em.e(0x1E27_0000 | 9 << 5 | 5)
+            em.e(0x1E20_2000 | 5 << 16 | 4 << 5) // fcmp s4, s5
+            em.branchCondToId(4, loLabel) // b.mi x < lo
+            em.movImm(9, UInt64(hiBits))
+            em.e(0x1E27_0000 | 9 << 5 | 5)
+            em.e(0x1E20_2000 | 5 << 16 | 4 << 5) // fcmp s4, s5
+            em.branchCondToId(12, hiLabel) // b.gt x > hi
+            em.e(0x1E38_0000 | 4 << 5 | 10) // fcvtzs w10, s4
+            em.branchToId(done)
+            em.place(loLabel)
+            em.movImm(10, UInt64(bitPattern: Int64(lo)))
+            em.branchToId(done)
+            em.place(hiLabel)
+            em.movImm(10, UInt64(hi))
+            em.place(done)
+        }
+
+        /// vpkd3d128 / PPC_PACK_D3D exact (Translator
+        /// approximation): vb and vd_old captured first;
+        /// mask 0 zeroes unwritten lanes, other masks keep
+        /// them. 64-bit types write low halfwords, 32-bit
+        /// types write word lane 3-shift.
+        func vecPackD3d(_ em: Emitter, vd: Int, vb: Int,
+                        type: Int, mask: Int, shift: Int) {
+            em.loadV(1, vb)
+            if mask == 0 {
+                em.rr(0x6E20_1C00, 0, 0, 0) // eor zero
+            } else {
+                em.loadV(0, vd)
+            }
+            if type == 3 || type == 5 { // float -> half
+                let n = type == 3 ? 2 : 4
+                for i in 0..<n {
+                    emitFloatToHalf(em, wordLane: i,
+                                    halfLane: 8 - n + i)
+                }
+            } else if type == 4 || type == 6 { // SHORTn
+                let n = type == 4 ? 2 : 4
+                for i in 0..<n {
+                    packClamp(em, wordLane: i,
+                              scaleBits: 0x46FF_FE00, // 32767
+                              biasBits: 0,
+                              lo: -32767, loBits: 0xC6FF_FE00,
+                              hi: 32767, hiBits: 0x46FF_FE00)
+                    em.e(0x4E00_1C00
+                        | UInt32((8 - n + i) * 4 + 2) << 16
+                        | 10 << 5 | 0) // ins v0.h[lane], w10
+                }
+            } else {
+                em.movImm(13, 0) // packed word accumulator
+                if type == 0 { // D3DCOLOR bytes
+                    for i in 0..<4 {
+                        packClamp(em, wordLane: i,
+                                  scaleBits: 0x437F_0000, // 255
+                                  biasBits: 0,
+                                  lo: 0, loBits: 0,
+                                  hi: 255, hiBits: 0x437F_0000)
+                        if i < 3 {
+                            em.movImm(11, UInt64(24 - 8 * i))
+                            em.rr(0x9AC0_2000, 10, 10, 11)
+                        }
+                        em.rr(0xAA00_0000, 13, 13, 10) // orr
+                    }
+                } else { // 1 UDEC3 / 2,7 DEC3N fields
+                    let scale: UInt32 = type == 1
+                        ? 0x447F_C000 : 0x43FF_8000 // 1023/511
+                    let bias: UInt32 = type == 1
+                        ? 0 : 0x43FF_8000 // 0 / 511
+                    for i in 0..<3 {
+                        packClamp(em, wordLane: i,
+                                  scaleBits: scale,
+                                  biasBits: bias,
+                                  lo: 0, loBits: 0,
+                                  hi: 1023, hiBits: 0x447F_C000)
+                        em.movImm(11, UInt64(22 - 10 * i))
+                        em.rr(0x9AC0_2000, 10, 10, 11)
+                        em.rr(0xAA00_0000, 13, 13, 10) // orr
+                    }
+                    packClamp(em, wordLane: 3,
+                              scaleBits: type == 1
+                                  ? 0x4040_0000 : 0x3F80_0000,
+                              biasBits: type == 1
+                                  ? 0 : 0x3F80_0000,
+                              lo: 0, loBits: 0,
+                              hi: 3, hiBits: 0x4040_0000)
+                    em.rr(0xAA00_0000, 13, 13, 10) // orr
+                }
+                em.e(0x4E00_1C00
+                    | UInt32((3 - shift) * 8 + 4) << 16
+                    | 13 << 5 | 0) // ins v0.s[3-shift], w13
+            }
             em.storeV(0, vd)
         }
 
@@ -1950,12 +2656,12 @@ enum Arm64Backend {
 
             switch xo {
             case 10, 74: // vaddfp / vsubfp
-                vecBin(em, base: xo == 10 ? 0x4E00_D400
+                vecBin(em, base: xo == 10 ? 0x4E20_D400
                            : 0x4EA0_D400,
                        vd: vd, va: va, vb: vb, fz: true)
                 return .ok
             case 1034, 1098: // vmaxfp / vminfp
-                vecBin(em, base: xo == 1034 ? 0x4E00_F400
+                vecBin(em, base: xo == 1034 ? 0x4E20_F400
                            : 0x4EA0_F400,
                        vd: vd, va: va, vb: vb, fz: true)
                 return .ok
@@ -1968,9 +2674,9 @@ enum Arm64Backend {
                     em.e(0x6E20_5800 | 0 << 5 | 0) // mvn
                     em.storeV(0, vd)
                 } else {
-                    let base: UInt32 = xo == 1028 ? 0x4E00_1C00
+                    let base: UInt32 = xo == 1028 ? 0x4E20_1C00
                         : xo == 1156 ? 0x4EA0_1C00
-                        : xo == 1220 ? 0x6E00_1C00 : 0x4E40_1C00
+                        : xo == 1220 ? 0x6E20_1C00 : 0x4E60_1C00
                     vecBin(em, base: base, vd: vd, va: va,
                            vb: vb, fz: false)
                 }
@@ -2057,7 +2763,7 @@ enum Arm64Backend {
                     em.e(0x6EA1_F800 | 1 << 5 | 1) // fsqrt.4s
                 }
                 em.e(0x4F03_F600 | 2) // fmov v2.4s, #1.0
-                em.rr(0x6E00_FC00, 0, 2, 1) // fdiv.4s
+                em.rr(0x6E20_FC00, 0, 2, 1) // fdiv.4s
                 fzEnd(em)
                 em.storeV(0, vd)
                 return .ok
@@ -2066,7 +2772,7 @@ enum Arm64Backend {
             case 458:
                 return unsupported(em, "vlogefp")
             case 1540: // mfvscr: VSCR into word lane 3
-                em.rr(0x6E00_1C00, 0, 0, 0) // eor zero
+                em.rr(0x6E20_1C00, 0, 0, 0) // eor zero
                 em.loadCtxW(8, Arm64Backend.vscrOffset)
                 em.e(0x4E00_1C00 | 28 << 16 | 8 << 5 | 0)
                 // ins v0.s[3], w8
@@ -2111,25 +2817,27 @@ enum Arm64Backend {
                 break
             }
             // VC compares (dotted bit10): FP + word, then
-            // byte/half. vcmpbfp stays unsupported, named.
+            // byte/half; vcmpbfp is the bounds compare.
             let vcXo = xo & ~0x400
             let dotted = xo & 0x400 != 0
             if vcXo == 966 {
-                return unsupported(em, "vcmpbfp")
+                vecCmpBfp(em, vd: vd, va: va, vb: vb,
+                          dotted: dotted)
+                return .ok
             }
             let cmpBases: [Int: UInt32] = [
-                198: 0x4E00_E400, // vcmpeqfp fcmeq.4s
-                454: 0x6E00_E400, // vcmpgefp fcmge.4s
+                198: 0x4E20_E400, // vcmpeqfp fcmeq.4s
+                454: 0x6E20_E400, // vcmpgefp fcmge.4s
                 710: 0x6EA0_E400, // vcmpgtfp fcmgt.4s
                 134: 0x6EA0_8C00, // vcmpequw cmeq.4s
                 646: 0x6EA0_3400, // vcmpgtuw cmhi.4s
                 902: 0x4EA0_3400, // vcmpgtsw cmgt.4s
-                6: 0x6E00_8C00, // vcmpequb cmeq.16b
-                70: 0x6E40_8C00, // vcmpequh cmeq.8h
-                518: 0x6E00_3400, // vcmpgtub cmhi.16b
-                582: 0x6E40_3400, // vcmpgtuh cmhi.8h
-                774: 0x4E00_3400, // vcmpgtsb cmgt.16b
-                838: 0x4E40_3400, // vcmpgtsh cmgt.8h
+                6: 0x6E20_8C00, // vcmpequb cmeq.16b
+                70: 0x6E60_8C00, // vcmpequh cmeq.8h
+                518: 0x6E20_3400, // vcmpgtub cmhi.16b
+                582: 0x6E60_3400, // vcmpgtuh cmhi.8h
+                774: 0x4E20_3400, // vcmpgtsb cmgt.16b
+                838: 0x4E60_3400, // vcmpgtsh cmgt.8h
             ]
             if let base = cmpBases[vcXo] {
                 vecCmp(em, base: base, vd: vd, va: va, vb: vb,
@@ -2145,7 +2853,7 @@ enum Arm64Backend {
                     em.loadV(1, va)
                     em.loadV(2, vc)
                     fzBegin(em)
-                    em.rr(0x4E00_CC00, 0, 1, 2) // fmla.4s
+                    em.rr(0x4E20_CC00, 0, 1, 2) // fmla.4s
                     fzEnd(em)
                     em.storeV(0, vd)
                 case 47: // vnmsubfp: vb - va*vc (fused)
@@ -2160,8 +2868,8 @@ enum Arm64Backend {
                     em.loadV(1, va)
                     em.loadV(2, vb)
                     em.loadV(3, vc)
-                    em.rr(0x4E40_1C00, 0, 1, 3) // bic
-                    em.rr(0x4E00_1C00, 4, 2, 3) // and
+                    em.rr(0x4E60_1C00, 0, 1, 3) // bic
+                    em.rr(0x4E20_1C00, 4, 2, 3) // and
                     em.rr(0x4EA0_1C00, 0, 0, 4) // orr
                     em.storeV(0, vd)
                 case 43: // vperm
@@ -2241,9 +2949,9 @@ enum Arm64Backend {
                 dupW(em, dest: 4, wreg: 8, bits: 8)
                 vecPattern(em, dest: 3)
                 if xo == 1036 {
-                    em.rr(0x4E00_8400, 3, 3, 4) // add.16b idx+sh
+                    em.rr(0x4E20_8400, 3, 3, 4) // add.16b idx+sh
                 } else {
-                    em.rr(0x6E00_8400, 3, 3, 4) // sub.16b idx-sh
+                    em.rr(0x6E20_8400, 3, 3, 4) // sub.16b idx-sh
                 }
                 em.rr(0x4E00_0000, 0, 1, 3) // tbl v0, {v1}, v3
                 em.storeV(0, vd)
@@ -2251,26 +2959,26 @@ enum Arm64Backend {
             }
             em.movImm(9, 7)
             em.rr(0x8A00_0000, 8, 8, 9) // and sh
-            em.rr(0x6E00_1C00, 5, 5, 5) // eor v5 zero
+            em.rr(0x6E20_1C00, 5, 5, 5) // eor v5 zero
             if xo == 452 { // vsl
                 dupW(em, dest: 3, wreg: 8, bits: 8)
-                em.rr(0x6E00_4400, 0, 1, 3) // ushl.16b va << sh
+                em.rr(0x6E20_4400, 0, 1, 3) // ushl.16b va << sh
                 em.e(0x6E00_0000 | 5 << 16 | 1 << 11
                     | 1 << 5 | 4) // ext v4, v1, v5, #1
                 em.addImm(9, 8, -8) // sh - 8
                 dupW(em, dest: 3, wreg: 9, bits: 8)
-                em.rr(0x6E00_4400, 4, 4, 3) // neighbour >> 8-sh
+                em.rr(0x6E20_4400, 4, 4, 3) // neighbour >> 8-sh
                 em.rr(0x4EA0_1C00, 0, 0, 4) // orr
             } else { // vsr
                 em.rr(0xCB00_0000, 9, 31, 8) // sub x9, xzr, x8
                 dupW(em, dest: 3, wreg: 9, bits: 8)
-                em.rr(0x6E00_4400, 0, 1, 3) // ushl.16b va >> sh
+                em.rr(0x6E20_4400, 0, 1, 3) // ushl.16b va >> sh
                 em.e(0x6E00_0000 | 1 << 16 | 15 << 11
                     | 5 << 5 | 4) // ext v4, v5, v1, #15
                 em.movImm(9, 8)
                 em.rr(0xCB00_0000, 9, 9, 8) // 8 - sh
                 dupW(em, dest: 3, wreg: 9, bits: 8)
-                em.rr(0x6E00_4400, 4, 4, 3) // neighbour << 8-sh
+                em.rr(0x6E20_4400, 4, 4, 3) // neighbour << 8-sh
                 em.rr(0x4EA0_1C00, 0, 0, 4) // orr
             }
             em.storeV(0, vd)
@@ -2304,7 +3012,7 @@ enum Arm64Backend {
                 }
                 dupW(em, dest: 1, wreg: 8, bits: 8)
                 vecPattern(em, dest: 0)
-                em.rr(0x4E00_8400, 0, 0, 1) // add.16b pattern+sh
+                em.rr(0x4E20_8400, 0, 0, 1) // add.16b pattern+sh
                 em.storeV(0, vd)
             case "lvewx128", "stvewx128":
                 // Word lane (EA>>2)&3 at EA & ~3, big-endian.
@@ -2355,7 +3063,7 @@ enum Arm64Backend {
                 em.movImm(16, UInt64(bitPattern: Int64(-16)))
                 em.rr(0x8A00_0000, 13, 14, 16) // block base
                 if isLoad {
-                    em.rr(0x6E00_1C00, 0, 0, 0) // eor zero
+                    em.rr(0x6E20_1C00, 0, 0, 0) // eor zero
                 } else {
                     em.loadV(0, vd)
                 }
@@ -2391,9 +3099,9 @@ enum Arm64Backend {
         }
 
         /// VMX128 op5/op6 forms, mirroring lift.py
-        /// _decode_vmx128 (vslo128/vsro128/vupkd3d128/
-        /// vexptefp128/vlogefp128/vcmpbfp128 unsupported,
-        /// named; vrlw128 from Translator).
+        /// _decode_vmx128 (vexptefp128/vlogefp128 unsupported,
+        /// named; vrlw128/vcmpbfp128/vrlimi128/vupkd3d128/
+        /// vpkd3d128/vslo128/vsro128 from Translator).
         func decodeVmx128(_ em: Emitter, word: UInt32, op: Int,
                           ra: Int, vd: Int, va: Int,
                           vb: Int) -> Outcome {
@@ -2402,8 +3110,8 @@ enum Arm64Backend {
             if op == 5 && marker == 1 {
                 switch code4 {
                 case 0, 1, 2: // vaddfp128/vsubfp128/vmulfp128
-                    let base: UInt32 = code4 == 0 ? 0x4E00_D400
-                        : code4 == 1 ? 0x4EA0_D400 : 0x6E00_DC00
+                    let base: UInt32 = code4 == 0 ? 0x4E20_D400
+                        : code4 == 1 ? 0x4EA0_D400 : 0x6E20_DC00
                     vecBin(em, base: base, vd: vd, va: va,
                            vb: vb, fz: true)
                     return .ok
@@ -2414,7 +3122,7 @@ enum Arm64Backend {
                     em.loadV(1, va)
                     em.loadV(2, vb)
                     fzBegin(em)
-                    em.rr(code4 == 5 ? 0x4EA0_CC00 : 0x4E00_CC00,
+                    em.rr(code4 == 5 ? 0x4EA0_CC00 : 0x4E20_CC00,
                           0, 1, 2)
                     fzEnd(em)
                     em.storeV(0, vd)
@@ -2424,7 +3132,7 @@ enum Arm64Backend {
                     em.loadV(1, va)
                     em.loadV(2, vb)
                     fzBegin(em)
-                    em.rr(0x6E00_DC00, 0, 1, 2) // fmul.4s
+                    em.rr(0x6E20_DC00, 0, 1, 2) // fmul.4s
                     for i in 0..<n {
                         em.e(0x0E00_3C00
                             | UInt32(i * 8 + 4) << 16
@@ -2454,10 +3162,10 @@ enum Arm64Backend {
                         em.storeV(0, vd)
                     } else {
                         let base: UInt32 = code4 == 8
-                            ? 0x4E00_1C00
-                            : code4 == 9 ? 0x4E40_1C00
+                            ? 0x4E20_1C00
+                            : code4 == 9 ? 0x4E60_1C00
                             : code4 == 11 ? 0x4EA0_1C00
-                            : 0x6E00_1C00
+                            : 0x6E20_1C00
                         vecBin(em, base: base, vd: vd, va: va,
                                vb: vb, fz: false)
                     }
@@ -2470,8 +3178,10 @@ enum Arm64Backend {
                     em.rr(0x6EA0_1C00, 0, 2, 1)
                     em.storeV(0, vd)
                     return .ok
-                case 14:
-                    return unsupported(em, "vslo128")
+                case 14: // vslo128: whole-vector shift left
+                    vecWholeShift(em, xo: 1036, vd: vd, va: va,
+                                  vb: vb)
+                    return .ok
                 default:
                     return unsupported(em, "vmx128")
                 }
@@ -2505,7 +3215,7 @@ enum Arm64Backend {
                         em.e(0x6EA1_F800 | 1 << 5 | 1)
                     }
                     em.e(0x4F03_F600 | 2) // fmov v2.4s, #1.0
-                    em.rr(0x6E00_FC00, 0, 2, 1) // fdiv.4s
+                    em.rr(0x6E20_FC00, 0, 2, 1) // fdiv.4s
                     fzEnd(em)
                     em.storeV(0, vd)
                     return .ok
@@ -2569,13 +3279,46 @@ enum Arm64Backend {
                     | 1 << 5 | 0) // dup v0.4s, v1.s[idx]
                 em.storeV(0, vd)
                 return .ok
-            case 0x7F:
-                return unsupported(em, "vupkd3d128")
+            case 0x7F: // vupkd3d128, type in ra (0-6)
+                if ra > 6 {
+                    return unsupported(em, "vupkd3d128")
+                }
+                vecUnpackD3d(em, vd: vd, vb: vb, type: ra)
+                return .ok
             case 114, 118, 122, 126:
                 // vrlimi128: guard before the marker-0 compare
                 // path, which would otherwise misdecode it as
-                // vmrghw128 (Translator note).
-                return unsupported(em, "vrlimi128")
+                // vmrghw128 (Translator note). Rotate vb word
+                // lanes left by ra&31; maskBit (code7 bit3)
+                // selects full replace vs low-half merge into
+                // vd_old (captured before the store).
+                let rot = ra & 31
+                let maskBit = (code7 >> 3) & 1
+                em.loadV(0, vd)
+                em.loadV(1, vb)
+                if rot == 0 {
+                    em.rr(0x4EA0_1C00, 2, 1, 1) // orr mov v2, v1
+                } else {
+                    em.e(0x4F00_5400 | UInt32(32 + rot) << 16
+                        | 1 << 5 | 2) // shl v2.4s, v1.4s, #rot
+                    em.e(0x6F00_0400 | UInt32(32 + rot) << 16
+                        | 1 << 5 | 3)
+                    // ushr v3.4s, v1.4s, #(32-rot)
+                    em.rr(0x4EA0_1C00, 2, 2, 3) // orr rotate
+                }
+                if maskBit != 0 {
+                    em.storeV(2, vd)
+                } else {
+                    em.movImm(8, 0xFFFF_0000)
+                    dupW(em, dest: 3, wreg: 8, bits: 32)
+                    em.rr(0x4E20_1C00, 0, 0, 3) // and vd_old hi
+                    em.movImm(8, 0xFFFF)
+                    dupW(em, dest: 3, wreg: 8, bits: 32)
+                    em.rr(0x4E20_1C00, 2, 2, 3) // and rotated lo
+                    em.rr(0x4EA0_1C00, 0, 0, 2) // orr merge
+                    em.storeV(0, vd)
+                }
+                return .ok
             default:
                 break
             }
@@ -2587,21 +3330,23 @@ enum Arm64Backend {
                     // vcmpeqfp128/vcmpgefp128/vcmpgtfp128/
                     // vcmpequw128
                     let base: UInt32 = cmpCode == 0
-                        ? 0x4E00_E400
-                        : cmpCode == 1 ? 0x6E00_E400
+                        ? 0x4E20_E400
+                        : cmpCode == 1 ? 0x6E20_E400
                         : cmpCode == 2 ? 0x6EA0_E400
                         : 0x6EA0_8C00
                     vecCmp(em, base: base, vd: vd, va: va,
                            vb: vb, dotted: dotted)
                     return .ok
-                case 3:
-                    return unsupported(em, "vcmpbfp128")
+                case 3: // vcmpbfp128 bounds compare
+                    vecCmpBfp(em, vd: vd, va: va, vb: vb,
+                              dotted: dotted)
+                    return .ok
                 default:
                     break
                 }
                 switch code4 {
                 case 10, 11: // vmaxfp128 / vminfp128
-                    vecBin(em, base: code4 == 10 ? 0x4E00_F400
+                    vecBin(em, base: code4 == 10 ? 0x4E20_F400
                                : 0x4EA0_F400,
                            vd: vd, va: va, vb: vb, fz: true)
                     return .ok
@@ -2642,10 +3387,19 @@ enum Arm64Backend {
             case 14: // vrlw128 (Translator)
                 vecRotate(em, bits: 32, vd: vd, va: va, vb: vb)
                 return .ok
-            case 15:
-                return unsupported(em, "vsro128")
+            case 15: // vsro128: whole-vector shift right
+                vecWholeShift(em, xo: 1100, vd: vd, va: va,
+                              vb: vb)
+                return .ok
             case 12, 13:
-                return unsupported(em, "vpkd3d128")
+                // vpkd3d128 (bit5=0): type = ra>>2, mask =
+                // ra&3, shift = code4&1 (Translator).
+                if (word >> 5) & 1 != 0 {
+                    return unsupported(em, "vmx128")
+                }
+                vecPackD3d(em, vd: vd, vb: vb, type: ra >> 2,
+                           mask: ra & 3, shift: code4 & 1)
+                return .ok
             default:
                 return unsupported(em, "vmx128")
             }
@@ -2679,14 +3433,18 @@ enum Arm64Backend {
                 631: "lfdux", 663: "stfsx", 695: "stfsux",
                 727: "stfdx", 759: "stfdux", 983: "stfiwx",
                 20: "lwarx", 150: "stwcx", 84: "ldarx",
-                182: "stdcx", 52: "lbarx", 116: "lharx",
+                214: "stdcx", 52: "lbarx", 116: "lharx",
                 228: "stbcx", 364: "sthcx",
                 103: "lvx", 231: "stvx", 359: "lvxl",
                 487: "stvxl", 7: "lvebx", 39: "lvehx",
                 71: "lvewx", 135: "stvebx", 167: "stvehx",
                 199: "stvewx", 6: "lvsl", 38: "lvsr",
                 519: "lvlx", 551: "lvrx", 647: "stvlx",
-                679: "stvrx", 83: "mfmsr", 4: "tw",
+                679: "stvrx", 83: "mfmsr", 146: "mtmsr",
+                114: "mfsr", 178: "mtsr", 242: "mfsrin",
+                210: "mtsrin", 4: "tw", 371: "mftb",
+                597: "lswi", 725: "stswi",
+                533: "lswx", 661: "stswx",
                 339: "mfspr", 467: "mtspr",
             ]
             return names[xo] ?? "op31-xo\(xo)"
@@ -2760,7 +3518,8 @@ enum Arm64Backend {
 
     /// MH_OBJECT arm64: one __TEXT,__text section, LC_BUILD_VERSION
     /// (iOS 17), LC_SYMTAB + LC_DYSYMTAB. Defined _sub_ symbols
-    /// (extdef), undefined _ppc_call_indirect + external _sub_
+    /// (extdef), undefined _ppc_call_indirect/_ppc_trap +
+    /// external _sub_
     /// reloc targets with no definition. Every call/tail is an
     /// ARM64_RELOC_BRANCH26, pcrel, length 2, extern.
     private static func machObject(_ compiler: Compiler) -> Data {
@@ -2772,7 +3531,7 @@ enum Arm64Backend {
                 external.insert(address)
             }
         }
-        let undefNames = ["_ppc_call_indirect"]
+        let undefNames = ["_ppc_call_indirect", "_ppc_trap"]
             + external.sorted().map {
                 "_sub_" + String(format: "%08x", $0)
             }

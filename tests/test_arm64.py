@@ -225,19 +225,22 @@ class TestCompileFunction(unittest.TestCase):
         code = words_of(result.code)
         offset = result.relocations[0][0]
         self.assertEqual(code[offset // 4], 0x14000000)
-        # Epilogue immediately precedes the tail branch (no ret).
-        self.assertEqual(code[offset // 4 - 2:offset // 4],
+        # Epilogue, then x2 = target, then the tail branch (no ret).
+        self.assertEqual(code[offset // 4 - 3:offset // 4 - 1],
                          list(arm64.EPILOGUE))
+        self.assertEqual(code[offset // 4 - 1],
+                         arm64.a64_movz(2, 0x1200))
 
     def test_unsupported_vmx_fpu_counted_and_brk(self):
-        # lvx + fadd are supported now; vexptefp + mtfsf stay loud.
+        # lvx + fadd + mtfsf are supported now; vexptefp + lswx stay loud.
         lvx = x_form(31, 3, 4, 5, 103)           # lvx (VMX load)
         fadd = 63 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | 21 << 1
-        ok = compile_function([lvx, fadd, BLR], 0x1000)
+        mtfsf = 63 << 26 | 0xFF << 16 | 3 << 11 | 711 << 1
+        ok = compile_function([lvx, fadd, mtfsf, BLR], 0x1000)
         self.assertEqual(ok.unsupported, [])
         vexptefp = 4 << 26 | 1 << 21 | 0 << 16 | 2 << 11 | 394
-        mtfsf = 63 << 26 | 711 << 1
-        words = [d_form(14, 3, 0, 1), vexptefp, mtfsf, BLR]
+        lswx = x_form(31, 3, 4, 5, 533)
+        words = [d_form(14, 3, 0, 1), vexptefp, lswx, BLR]
         result = compile_function(words, 0x1000)
         self.assertEqual(result.supported, 2)
         self.assertEqual(len(result.unsupported), 2)
@@ -245,7 +248,7 @@ class TestCompileFunction(unittest.TestCase):
         self.assertEqual([u[0] for u in result.unsupported],
                          [0x1004, 0x1008])
         self.assertIn("vexptefp", result.unsupported[0][2])
-        self.assertIn("mtfsf", result.unsupported[1][2])
+        self.assertIn("lswx", result.unsupported[1][2])
         code = words_of(result.code)
         self.assertEqual(code.count(arm64.a64_brk()), 2)
 
@@ -286,12 +289,37 @@ class TestCompileFunction(unittest.TestCase):
         self.assertEqual(result.supported, 2)
         self.assertEqual(result.unsupported, [])
 
-    def test_intra_bl_needs_known_entry(self):
+    def test_intra_bl_entry_wrapper(self):
         words = [b_form(8, lk=1), BLR, BLR]      # bl into own body
         result = compile_function(words, 0x1000)
-        self.assertEqual(len(result.unsupported), 1)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual(result.relocations[0][1], "_sub_00001008")
+        # One wrapper symbol, defined after the body epilogue+ret:
+        # movz x2, #0x1008; b _sub_00001000 (reloc).
+        self.assertEqual(len(result.extra_symbols), 1)
+        name, off = result.extra_symbols[0]
+        self.assertEqual(name, "_sub_00001008")
+        code = words_of(result.code)
+        self.assertEqual(code[off // 4], arm64.a64_movz(2, 0x1008))
+        self.assertEqual(code[off // 4 + 1], 0x14000000)   # b placeholder
+        self.assertEqual(result.relocations[-1],
+                         (off + 4, "_sub_00001000"))
+        # Dispatch right after the prologue: materialize x8, target;
+        # cmp x2, x8; b.eq <interior label>.
+        self.assertEqual(code[5], arm64.a64_movz(8, 0x1008))
+        self.assertEqual(code[6], arm64.a64_cmp_reg(2, 8))
+        self.assertEqual(code[7] & 0xFF00001F, 0x54000000)  # b.eq
+        imm19 = struct.unpack("<i", struct.pack(
+            "<I", ((code[7] >> 5) & 0x7FFFF) << 13))[0] >> 13
+        label_off = 4 * 7 + 4 * imm19
+        # Interior label is the third guest word's host sequence,
+        # after the first blr's epilogue+ret.
+        self.assertGreater(label_off, 4 * 7)
+        self.assertLess(label_off, off)
+        # Known entry: no wrapper, plain BL reloc to the known symbol.
         known = compile_function(words, 0x1000, known_entries={0x1008})
         self.assertEqual(known.unsupported, [])
+        self.assertEqual(known.extra_symbols, [])
         self.assertEqual(known.relocations[0][1], "_sub_00001008")
 
     def test_oe_form_unsupported(self):
@@ -474,7 +502,7 @@ class TestFpVmxCoverage(unittest.TestCase):
             for xo_a in (18, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31):
                 words.append(a_form(op, 1, 2, 3, 4, xo_a, rc=xo_a & 1))
         for xo_x in (0, 32, 12, 14, 15, 40, 72, 136, 264, 814, 815,
-                     846, 583, 38, 70, 134):
+                     846, 583, 38, 70, 134, 711, 64):
             words.append(63 << 26 | 1 << 21 | 2 << 16 | 3 << 11
                          | xo_x << 1 | 1)
         self.assert_supported(words)
@@ -518,7 +546,7 @@ class TestFpVmxCoverage(unittest.TestCase):
                260, 324, 388, 516, 580, 644, 772, 836, 900,
                452, 708, 1036, 1100, 526, 590, 654, 718]
         words = [vmx_form(1, 2, 3, xo) for xo in xos]
-        for vc_xo in (198, 454, 710, 134, 646, 902,
+        for vc_xo in (198, 454, 710, 134, 646, 902, 966,
                       6, 70, 518, 582, 774, 838):
             words.append(vmx_form(1, 2, 3, vc_xo))
             words.append(vmx_form(1, 2, 3, vc_xo | 0x400))   # dotted
@@ -528,7 +556,7 @@ class TestFpVmxCoverage(unittest.TestCase):
 
     def test_vmx128_coverage(self):
         words = [vmx128_form(5, 100, 70, 33, code << 6 | 1 << 4)
-                 for code in range(14)]                       # op5 marker1
+                 for code in range(15)]                       # op5 marker1
         words.append(vmx128_form(5, 1, 2, 3, 3 << 6))         # vperm128
         words += [vmx128_form(5, 1, 2, 3, code << 6)
                   for code in range(8, 16)]                   # packs128
@@ -539,10 +567,23 @@ class TestFpVmxCoverage(unittest.TestCase):
                   for code7 in (0x23, 0x27, 0x2B, 0x2F)]      # conv128
         words.append(vmx128_form(6, 1, 31, 3, 0x77 << 4))     # vspltisw128
         words.append(vmx128_form(6, 1, 2, 3, 0x73 << 4))      # vspltw128
-        for cmp_code in (0, 1, 2, 4):
+        for cmp_code in (0, 1, 2, 3, 4):
             words.append(vmx128_form(6, 1, 2, 3, cmp_code << 7))
             words.append(vmx128_form(6, 1, 2, 3,
                                      cmp_code << 7 | 1 << 6))  # dotted
+        # vrlimi128 all code7 variants; vupkd3d128 types 0-6;
+        # vpkd3d128 type/mask/shift combos; vsro128.
+        words += [vmx128_form(6, 1, 13, 3, code7 << 4)
+                  for code7 in (114, 122, 118, 126)]
+        words += [vmx128_form(6, 1, type_, 3, 0x7F << 4)
+                  for type_ in range(7)]
+        for type_ in range(8):
+            for mask in range(4):
+                for shift in range(2):
+                    words.append(vmx128_form(
+                        6, 1, type_ << 2 | mask, 3,
+                        1 << 10 | (12 + shift) << 6 | 1 << 4))
+        words.append(vmx128_form(6, 1, 1, 3, 15 << 6 | 1 << 5 | 1 << 4))
         words += [vmx128_form(6, 1, 2, 3, code << 6)
                   for code in (10, 11, 12, 13)]               # max/min/mrg
         words.append(vmx128_form(6, 1, 21, 3,
@@ -576,6 +617,35 @@ class TestFpVmxCoverage(unittest.TestCase):
         for xo_mds in (8, 9):
             words.append(30 << 26 | 3 << 21 | 4 << 16 | 5 << 11
                          | 10 << 6 | xo_mds << 2 | 1)
+        # v3: reservations (store-cond with the "." bit set),
+        # segment/MSR, tw/mftb, lswi/stswi (incl. count 0 = 32).
+        words += [x_form(31, 3, 4, 5, xo) for xo in (20, 84, 52, 116)]
+        words += [x_form(31, 3, 4, 5, xo, rc=1)
+                  for xo in (150, 214, 228, 364)]
+        words += [x_form(31, 3, 6, 5, xo)
+                  for xo in (83, 146, 114, 178, 242, 210)]
+        words += [x_form(31, 31, 3, 4, 4),        # tw 31, r3, r4
+                  x_form(31, 3, 0, 0, 371),       # mftb r3
+                  x_form(31, 3, 4, 0, 597),       # lswi r3, r4, 32
+                  x_form(31, 30, 0, 5, 597),      # lswi wrap, ra=0
+                  x_form(31, 3, 4, 7, 725)]       # stswi r3, r4, 7
+        # CR logical ops, mcrf, isync.
+        words += [19 << 26 | 5 << 21 | 6 << 16 | 7 << 11 | xo << 1
+                  for xo in (257, 129, 289, 225, 33, 449, 417, 193)]
+        words.append(19 << 26 | 2 << 23 | 5 << 18)          # mcrf cr2, cr5
+        words.append(19 << 26 | 150 << 1)                   # isync
+        # mtfsf (FM variants, incl. 0 and Rc) + mcrfs.
+        words += [63 << 26 | fm << 16 | 3 << 11 | 711 << 1 | (fm & 1)
+                  for fm in (0, 0xFF, 0xA5)]
+        words.append(63 << 26 | 2 << 23 | 5 << 18 | 64 << 1 | 1)
+        # lmw/stmw (incl. rt=31 single, ra=0 literal) + traps.
+        words += [d_form(46, 28, 4, 16), d_form(47, 31, 0, -4),
+                  d_form(46, 0, 0, 0)]
+        words += [3 << 26 | to << 21 | 3 << 16 | (-5 & 0xFFFF)
+                  for to in (0, 16, 8, 4, 2, 1, 31)]       # twi
+        words += [2 << 26 | to << 21 | 3 << 16 | 7
+                  for to in (0, 31)]                        # tdi
+        words.append(17 << 26)                              # sc
         self.assert_supported(words)
 
     def test_cr6_fz_qc_presence(self):
@@ -609,20 +679,17 @@ class TestFpVmxCoverage(unittest.TestCase):
         cases = {
             "vexptefp": vmx_form(1, 0, 3, 394),
             "vlogefp": vmx_form(1, 0, 3, 458),
-            "vcmpbfp": vmx_form(1, 2, 3, 966),
-            "mtfsf": 63 << 26 | 711 << 1,
-            "mcrfs": 63 << 26 | 64 << 1,
             "vexptefp128": vmx128_form(6, 1, 0, 3, 0x6B << 4),
             "vlogefp128": vmx128_form(6, 1, 0, 3, 0x6F << 4),
-            "vcmpbfp128": vmx128_form(6, 1, 2, 3, 3 << 7),
-            "vupkd3d128": vmx128_form(6, 1, 3, 3, 0x7F << 4),
-            "vpkd3d128": vmx128_form(6, 1, 2, 3,
-                                     1 << 10 | 12 << 6 | 1 << 4),
-            "vrlimi128": vmx128_form(6, 1, 2, 3, 114 << 4),
-            "vslo128": vmx128_form(5, 1, 2, 3, 14 << 6 | 1 << 4),
-            "vsro128": vmx128_form(6, 1, 1, 3, 15 << 6 | 1 << 5 | 1 << 4),
+            "vupkd3d128-type7": vmx128_form(6, 1, 7, 3, 0x7F << 4),
+            "vupkd3d128-type31": vmx128_form(6, 1, 31, 3, 0x7F << 4),
             "add with OE": x_form(31, 3, 4, 5, 266 + 512),
             "addc with OE": x_form(31, 3, 4, 5, 10 + 512),
+            "lswx": x_form(31, 3, 4, 5, 533),
+            "stswx": x_form(31, 3, 4, 5, 661),
+            "rfi": x_form(31, 0, 0, 0, 50),
+            "tlbie": x_form(31, 0, 0, 5, 306),
+            "eciwx": x_form(31, 3, 4, 5, 310),
             "rld-invalid": 30 << 26 | 3 << 21 | 4 << 16 | 5 << 3,
         }
         for name, word in cases.items():
@@ -632,6 +699,212 @@ class TestFpVmxCoverage(unittest.TestCase):
                 self.assertIn(name, result.unsupported[0][2])
                 self.assertEqual(
                     words_of(result.code).count(arm64.a64_brk()), 1)
+
+
+class TestV3(unittest.TestCase):
+    """beta-77 top-unsupported categories + broad Translator parity."""
+
+    def test_v3_encodings(self):
+        # Vectors verified against clang -target arm64-apple-ios17.0.
+        a = arm64
+        self.assertEqual(a.a64_fp3(0x6EA0E400, 2, 1, 4), 0x6EA2E424)
+        self.assertEqual(a.a64_fp3(0x6EA0E400, 1, 3, 5), 0x6EA1E465)
+        self.assertEqual(a.a64_fp2(0x6EA0F800, 2, 3), 0x6EA0F843)
+        self.assertEqual(a.a64_fp3(0x4E601C00, 4, 7, 7), 0x4E641CE7)
+        self.assertEqual(a.a64_shl_imm_s(0, 2, 13), 0x4F2D5440)
+        self.assertEqual(a.a64_shl_imm_s(0, 2, 0), 0x4F205440)
+        self.assertEqual(a.a64_ushr_imm_s(3, 2, 19), 0x6F2D0443)
+        self.assertEqual(a.a64_ushr_imm_s(0, 2, 31), 0x6F210440)
+        self.assertEqual(a.a64_csel(11, 12, 11, a.COND_LE), 0x9A8BD18B)
+        self.assertEqual(a.a64_csel(11, 10, 11, a.COND_GE), 0x9A8BA14B)
+        self.assertEqual(a.a64_csel(8, 9, 8, a.COND_GT), 0x9A88C128)
+        self.assertEqual(a.a64_csel(8, 10, 8, a.COND_LT), 0x9A88B148)
+        self.assertEqual(a.a64_mrs_cntvct(8), 0xD53BE048)
+        self.assertEqual(a.a64_cmp_reg(2, 8), 0xEB08005F)
+        self.assertEqual(a.a64_movz(2, 0x1008), 0xD2820102)
+        self.assertEqual(a.a64_movk(2, 0x1234, hw=1), 0xF2A24682)
+        self.assertEqual(a.a64_umov(8, 2, "h", 3), 0x0E0E3C48)
+        self.assertEqual(a.a64_umov(8, 2, "b", 5), 0x0E0B3C48)
+        self.assertEqual(a.a64_ins_gpr(0, 3, 8, "h"), 0x4E0E1D00)
+        self.assertEqual(a.a64_ins_gpr(0, 5, 8, "b"), 0x4E0B1D00)
+        self.assertEqual(a.a64_dup_gpr(4, 8, "h"), 0x4E020D04)
+        # Scalar FP lane helpers (fmul/fadd/fdiv/fcvtzs/scvtf/fmov).
+        self.assertEqual(a.a64_fp3(0x1E200800, 5, 4, 4), 0x1E250884)
+        self.assertEqual(a.a64_fp3(0x1E202800, 6, 4, 4), 0x1E262884)
+        self.assertEqual(a.a64_fp3(0x1E201800, 5, 4, 4), 0x1E251884)
+        self.assertEqual(a.a64_fp2(0x1E380000, 4, 8), 0x1E380088)
+        self.assertEqual(a.a64_fp2(0x1E220000, 8, 4), 0x1E220104)
+        self.assertEqual(a.a64_fp2(0x1E270000, 9, 5), 0x1E270125)
+        self.assertEqual(a.a64_fp2(0x1E260000, 4, 8), 0x1E260088)
+
+    def assert_x2_before_reloc(self, result, symbol, target):
+        """movz x2, #target immediately precedes the BL/B placeholder."""
+        code = words_of(result.code)
+        off = next(o for o, s in result.relocations if s == symbol)
+        self.assertIn(code[off // 4], (0x94000000, 0x14000000))
+        self.assertEqual(code[off // 4 - 1],
+                         arm64.a64_movz(2, target & 0xFFFF))
+
+    def test_x2_target_at_call_and_tail_sites(self):
+        # bl external, b tail, bcl external, bc tail: x2 = target.
+        cases = [
+            ([b_form(0x100, lk=1), BLR], "_sub_00001100", 0x1100),
+            ([b_form(0x200)], "_sub_00001200", 0x1200),
+            ([bc_form(12, 2, 0x100, lk=1), BLR], "_sub_00001100", 0x1100),
+            ([bc_form(12, 2, 0x200), BLR], "_sub_00001200", 0x1200),
+        ]
+        for words, symbol, target in cases:
+            with self.subTest(symbol=symbol, words=words):
+                result = compile_function(words, 0x1000)
+                self.assertEqual(result.unsupported, [])
+                self.assert_x2_before_reloc(result, symbol, target)
+        # Indirect keeps target in x2 from CTR (no overwrite), trap
+        # sets x2 = pc, wrapper B keeps x2 = interior target.
+        bctrl = 19 << 26 | 20 << 21 | 528 << 1 | 1
+        result = compile_function([bctrl, BLR], 0x1000)
+        code = words_of(result.code)
+        off = result.relocations[0][0]
+        self.assertEqual(code[off // 4 - 1], arm64.a64_mov_reg(1, 20))
+        self.assertIn(arm64.a64_ldr_imm(2, 19, arm64.CTX_CTR), code)
+
+    def test_wrapper_variants(self):
+        # Conditional intra call, end-of-function target, two targets
+        # (sorted, one wrapper each), self-call needs no wrapper.
+        words = [bc_form(12, 2, 8, lk=1), BLR, BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual([n for n, _o in result.extra_symbols],
+                         ["_sub_00001008"])
+        words = [b_form(8, lk=1), BLR]          # bl to pc+4*len (end)
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual([n for n, _o in result.extra_symbols],
+                         ["_sub_00001008"])
+        words = [b_form(12, lk=1), b_form(12, lk=1), BLR, BLR, BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual([n for n, _o in result.extra_symbols],
+                         ["_sub_0000100c", "_sub_00001010"])
+        code = words_of(result.code)
+        # Two dispatch compares, in sorted target order.
+        self.assertEqual(code[5], arm64.a64_movz(8, 0x100C))
+        self.assertEqual(code[8], arm64.a64_movz(8, 0x1010))
+        result = compile_function([b_form(0, lk=1), BLR], 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual(result.extra_symbols, [])
+        self.assert_x2_before_reloc(result, "_sub_00001000", 0x1000)
+
+    def test_traps(self):
+        twi = 3 << 26 | 31 << 21 | 3 << 16 | 5
+        result = compile_function([twi, BLR], 0x1000)
+        self.assertEqual(result.unsupported, [])
+        self.assertEqual([s for _o, s in result.relocations],
+                         ["_ppc_trap"])
+        code = words_of(result.code)
+        # x2 = pc, x3 = word materialized before the BL.
+        self.assertIn(arm64.a64_movz(2, 0x1000), code)
+        self.assertIn(arm64.a64_movz(3, twi & 0xFFFF), code)
+        self.assertIn(arm64.a64_movk(3, twi >> 16, hw=1), code)
+        # TO=0 never traps: no reloc.  sc/tw always trap.
+        for word in (3 << 26 | 3 << 16 | 5, 2 << 26 | 3 << 16 | 5):
+            result = compile_function([word, BLR], 0x1000)
+            self.assertEqual(result.relocations, [])
+        for word in (17 << 26, x_form(31, 31, 3, 4, 4)):
+            result = compile_function([word, BLR], 0x1000)
+            self.assertEqual([s for _o, s in result.relocations],
+                             ["_ppc_trap"])
+
+    def test_reservations_and_msr_structure(self):
+        words = [x_form(31, 3, 4, 5, 20),               # lwarx
+                 x_form(31, 3, 4, 5, 150, rc=1),        # stwcx.
+                 x_form(31, 3, 0, 0, 83),               # mfmsr
+                 x_form(31, 3, 30, 0, 114),             # mfsr r3, 15
+                 x_form(31, 3, 0, 5, 242),              # mfsrin
+                 BLR]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.unsupported, [])
+        code = words_of(result.code)
+        a = arm64
+        self.assertIn(a.a64_str_imm(15, 19, a.CTX_RES_ADDR, size=4), code)
+        self.assertIn(a.a64_str_imm(8, 19, a.CTX_RES_VAL), code)
+        self.assertIn(a.a64_str_imm(9, 19, a.CTX_RES_VALID, size=4), code)
+        self.assertIn(a.a64_ldr_imm(9, 19, a.CTX_RES_VALID, size=4), code)
+        self.assertIn(a.a64_ldr_imm(8, 19, a.CTX_MSR), code)
+        self.assertIn(a.a64_ldr_imm(8, 19, a.CTX_SR + 15 * 4, size=4),
+                      code)
+        # mfsrin dynamic: idx byte offset + CTX_SR, reg-offset load.
+        self.assertIn(a.a64_add_imm(9, 9, a.CTX_SR), code)
+        self.assertIn(a.a64_ldr_reg(8, 19, 9, 4), code)
+        # Rc/reserved bit set on mfmsr / lwarx stays unsupported.
+        for word in (x_form(31, 3, 0, 0, 83, rc=1),
+                     x_form(31, 3, 4, 5, 20, rc=1),
+                     x_form(31, 3, 4, 5, 178, rc=1)):
+            result = compile_function([word, BLR], 0x1000)
+            self.assertEqual(len(result.unsupported), 1)
+            self.assertEqual(words_of(result.code).count(a.a64_brk()), 1)
+
+    def test_d3d_and_bounds_structure(self):
+        a = arm64
+        # vcmpbfp: fneg + two fcmgt + splat constants; dotted -> CR6.
+        word = vmx_form(1, 2, 3, 966 | 0x400)
+        result = compile_function([word, BLR], 0x1000)
+        self.assertEqual(result.unsupported, [])
+        code = words_of(result.code)
+        self.assertIn(a.a64_fp2(0x6EA0F800, 2, 3), code)     # fneg
+        self.assertIn(a.a64_fp3(0x6EA0E400, 2, 1, 4), code)  # a > b
+        self.assertIn(a.a64_fp3(0x6EA0E400, 1, 3, 5), code)  # -b > a
+        self.assertIn(a.a64_str_imm(16, 19, a.CTX_CR, size=4), code)
+        # vrlimi128 mask_bit=0 captures vd_old (load vr1) and merges;
+        # mask_bit=1 does not load vd.
+        merge = vmx128_form(6, 1, 5, 3, 114 << 4)
+        code = words_of(compile_function([merge, BLR], 0x1000).code)
+        self.assertIn(a.a64_shl_imm_s(0, 2, 5), code)
+        self.assertIn(a.a64_ushr_imm_s(3, 2, 27), code)
+        self.assertIn(a.a64_ldr_fp_imm(1, 19, a.CTX_VR + 16, "q"), code)
+        plain = vmx128_form(6, 1, 5, 3, 122 << 4)
+        code = words_of(compile_function([plain, BLR], 0x1000).code)
+        self.assertNotIn(a.a64_ldr_fp_imm(1, 19, a.CTX_VR + 16, "q"),
+                         code)
+        # vupkd3d128 type 3 reads h[6]/h[7]; vd == vb still loads
+        # source first (vr2 load precedes vr0 store to same reg).
+        word = vmx128_form(6, 3, 3, 3, 0x7F << 4)
+        result = compile_function([word, BLR], 0x1000)
+        self.assertEqual(result.unsupported, [])
+        code = words_of(result.code)
+        self.assertIn(a.a64_umov(8, 2, "h", 6), code)
+        self.assertIn(a.a64_umov(8, 2, "h", 7), code)
+        # vpkd3d128 type 5 mask 0 zeroes output first; mask != 0
+        # captures vd_old.  Half sign comes from float bit 31.
+        word = vmx128_form(6, 1, 5 << 2, 3, 1 << 10 | 12 << 6 | 1 << 4)
+        code = words_of(compile_function([word, BLR], 0x1000).code)
+        self.assertIn(a.a64_movi_zero(1), code)
+        self.assertIn(a.a64_ubfx(12, 8, 31, 1), code)
+        word = vmx128_form(6, 1, 5 << 2 | 1, 3,
+                           1 << 10 | 12 << 6 | 1 << 4)
+        code = words_of(compile_function([word, BLR], 0x1000).code)
+        self.assertIn(a.a64_ldr_fp_imm(1, 19, a.CTX_VR + 16, "q"), code)
+
+    def test_beta77_top_categories_supported(self):
+        """One word per beta-77 top unsupported category: all native."""
+        words = [
+            b_form(8, lk=1),                              # bl-intra
+            x_form(31, 3, 4, 5, 178),                     # mtsr xo178
+            3 << 26 | 31 << 21 | 3 << 16 | 5,             # twi
+            x_form(31, 3, 4, 5, 150, rc=1),               # stwcx.
+            x_form(31, 3, 0, 0, 83),                      # mfmsr
+            x_form(31, 3, 4, 5, 20),                      # lwarx
+            vmx128_form(6, 1, 2, 3, 3 << 7),              # vcmpbfp128
+            vmx128_form(6, 1, 5 << 2, 3,
+                        1 << 10 | 12 << 6 | 1 << 4),      # vpkd3d128
+            vmx128_form(6, 1, 5, 3, 114 << 4),            # vrlimi128
+            vmx128_form(6, 1, 5, 3, 0x7F << 4),           # vupkd3d128
+            2 << 26 | 31 << 21 | 3 << 16 | 5,             # tdi
+            x_form(31, 3, 4, 5, 214, rc=1),               # stdcx. xo214
+            BLR, BLR,
+        ]
+        result = compile_function(words, 0x1000)
+        self.assertEqual(result.unsupported, [],
+                         [u[2] for u in result.unsupported])
+        self.assertTrue(result.complete)
 
 
 def parse_macho(data):
@@ -727,6 +1000,27 @@ class TestMachO(unittest.TestCase):
                                      text_off + r_address)[0]
         self.assertEqual(bl_word, 0x94000000)
 
+    def test_wrapper_defined_symbols(self):
+        # Interior bl target becomes a defined wrapper symbol; the
+        # BL reloc resolves to it, not to an undefined symbol.
+        obj, stats = write_macho_object(
+            {0x1000: [b_form(8, lk=1), BLR, BLR]})
+        self.assertEqual(stats["defined_symbols"],
+                         ["_sub_00001000", "_sub_00001008"])
+        self.assertEqual(stats["undefined_symbols"], [])
+        self.assertTrue(stats["complete"])
+        # Overlapping functions sharing an interior target define the
+        # wrapper once (duplicate guard).
+        _obj, stats = write_macho_object({
+            0x1000: [b_form(8, lk=1), BLR, BLR],
+            0x1004: [b_form(4, lk=1), BLR],
+        })
+        self.assertEqual(stats["defined_symbols"].count("_sub_00001008"),
+                         1)
+        # Trap hook is an undefined runtime symbol.
+        _obj, stats = write_macho_object({0x1000: [17 << 26, BLR]})
+        self.assertEqual(stats["undefined_symbols"], ["_ppc_trap"])
+
     def test_undefined_symbols_and_stats(self):
         obj, stats = write_macho_object(
             {0x1000: [b_form(0x400, lk=1),
@@ -780,6 +1074,50 @@ class TestMachO(unittest.TestCase):
             magic = struct.unpack_from(
                 "<I", (tmp / "guest_exe").read_bytes(), 0)[0]
             self.assertEqual(magic, 0xFEEDFACF)
+
+    @unittest.skipUnless(shutil.which("clang") and shutil.which("ld.lld"),
+                         "clang/ld.lld not available")
+    def test_link_proof_wrapper_and_trap(self):
+        # Interior-entry wrapper is a defined symbol the stub can
+        # call directly; _ppc_trap resolves from the stub runtime.
+        obj, stats = write_macho_object({0x1000: [
+            b_form(12, lk=1),          # bl 0x100c (interior)
+            17 << 26,                  # sc -> _ppc_trap
+            BLR,
+            BLR,                       # 0x100c interior entry
+        ]})
+        self.assertEqual(stats["defined_symbols"],
+                         ["_sub_00001000", "_sub_0000100c"])
+        self.assertEqual(stats["undefined_symbols"], ["_ppc_trap"])
+        stub = """
+            extern void sub_00001000(void *ctx, unsigned char *base,
+                                     unsigned entry);
+            extern void sub_0000100c(void *ctx, unsigned char *base);
+            void ppc_trap(void *ctx, unsigned char *base,
+                          unsigned pc, unsigned word) {}
+            static char ctx[8192];
+            static unsigned char base[65536];
+            int main(void) {
+                sub_00001000(ctx, base, 0x1000);
+                sub_0000100c(ctx, base);
+                return 0;
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "stub.c").write_text(stub)
+            (tmp / "guest.o").write_bytes(obj)
+            subprocess.run(
+                ["clang", "-target", "arm64-apple-ios17.0", "-c",
+                 str(tmp / "stub.c"), "-o", str(tmp / "stub.o")],
+                capture_output=True, text=True, check=True)
+            proc = subprocess.run(
+                ["ld.lld", "-flavor", "darwin", "-arch", "arm64",
+                 "-platform_version", "ios", "17.0", "17.0",
+                 "-e", "_main", str(tmp / "stub.o"), str(tmp / "guest.o"),
+                 "-o", str(tmp / "guest_exe")],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

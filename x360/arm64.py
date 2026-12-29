@@ -5,31 +5,54 @@ hoping a compiler exists on iOS, guest functions are translated straight
 to AArch64 instruction words and wrapped in a Mach-O relocatable object
 (``MH_OBJECT``, arm64) that a linker can combine with the guest runtime.
 
-Coverage: the integer core plus scalar FPU (op48-55/59/63, FP indexed
-loads/stores), VMX128/AltiVec (op4/5/6, vector loads/stores incl.
-partial lvlx/lvrx forms), carry arithmetic, ``rld*`` rotates, cache
-ops as host-coherent nops (``dcbz`` zeroes), indexed update forms and
-a few more op31 extras.  Semantics mirror ``x360/lift.py`` and the
+Coverage (v3): the integer core plus scalar FPU (op48-55/59/63, FP
+indexed loads/stores), VMX128/AltiVec (op4/5/6, vector loads/stores
+incl. partial lvlx/lvrx forms), carry arithmetic, ``rld*`` rotates,
+cache ops as host-coherent nops (``dcbz`` zeroes), indexed update
+forms, intra-function ``bl``/``bcl`` to non-entry targets (entry
+wrappers + ``x2`` dispatch, no code duplication), segment/MSR state
+(``mfmsr/mtmsr/mfsr/mtsr/mfsrin/mtsrin``), single-thread reservations
+(``lwarx/stwcx.`` family), traps (``twi/tdi/tw/sc`` via the runtime
+``_ppc_trap`` log-and-continue hook), ``vcmpbfp`` (+128),
+``vrlimi128``, ``vupkd3d128`` types 0-6, ``vpkd3d128``,
+``vslo128``/``vsro128``, CR logical ops / ``mcrf`` / ``isync``,
+``mtfsf``/``mcrfs``, ``lmw/stmw``, ``lswi/stswi`` and ``mftb``
+(host ``cntvct_el0``).  Semantics mirror ``x360/lift.py`` and the
 Swift ``Translator.swift`` where it has corrections/extras (VMX128
 store XOs, saturating/pack/merge/shift families, CR6 dotted compares,
-VSCR saturation bit).  VMX FP arithmetic runs under FPCR.FZ so
-denormal inputs/results flush like ``PPC_FLUSHF``; scalar FPU does
-not flush.  FPSCR arithmetic exception bits are not modelled (Rc
-copies FPSCR[28:31] into CR1, exactly like lift.py).
+VSCR saturation bit, D3D pack/unpack approximations).  VMX FP
+arithmetic runs under FPCR.FZ so denormal inputs/results flush like
+``PPC_FLUSHF``; scalar FPU does not flush.  FPSCR arithmetic
+exception bits are not modelled (Rc copies FPSCR[28:31] into CR1,
+exactly like lift.py).
 
 Honesty contract (same as the rest of AppleX360): anything outside the
-implemented subset -- OE overflow recording, reservations,
-``vexptefp``/``vlogefp``, ``vcmpbfp``, ``vupkd3d128``/``vpkd3d128``,
-``vslo128``/``vsro128``, ``mtfsf``/``mcrfs``, most SPRs, ... -- is
-counted in ``unsupported`` (named where known) and emitted as a
-``BRK`` trap.  Nothing is silently approximated into a fake
-"complete" build; the Compile stage stays orange until a title
-reports zero unsupported instructions *and* the runtime/HLE is linked
-into the guest.
+implemented subset -- OE overflow recording, ``vexptefp``/``vlogefp``
+(+128), ``lswx/stswx``, privileged ``rfi``/tlb/``eciwx`` family, most
+SPRs, ``vupkd3d128`` types above 6, ... -- is counted in
+``unsupported`` (named where known) and emitted as a ``BRK`` trap.
+Nothing is silently approximated into a fake "complete" build; the
+Compile stage stays orange (and packages stay ``playable: false``)
+until a title reports zero unsupported instructions *and* the
+runtime/HLE is linked into the guest.
 
-ABI (identical to the C translator in ``x360/lift.py``)::
+ABI (identical to the C translator in ``x360/lift.py``, plus the
+entry selector in ``x2``)::
 
-    void sub_XXXXXXXX(PPCContext *ctx /* x0 */, uint8_t *base /* x1 */)
+    void sub_XXXXXXXX(PPCContext *ctx /* x0 */, uint8_t *base /* x1 */,
+                      uint32_t entry /* x2, interior-entry dispatch */)
+
+A direct call to ``sub_<pc>`` falls through the dispatch to the
+function start (call sites emitted here set ``x2`` to the exact call
+target, so a stale ``x2`` cannot misdispatch; a runtime calling
+``sub_<pc>`` directly should likewise pass ``entry = pc``).  Each
+interior ``bl``/``bcl`` target gets a defined wrapper symbol
+``_sub_<target>`` after the body: it loads ``x2 = target`` and tail
+branches (``B`` relocation) to ``_sub_<pc>``, whose dispatch jumps to
+the interior label.  Guest traps call the runtime hook
+``_ppc_trap(ctx, base, pc, word)`` (x0-x3), the log-and-continue
+equivalent of Translator's ``PPC_TRAP``; indirect calls keep using
+``_ppc_call_indirect(ctx, base, target)``.
 
 Guest registers are memory-resident in ``PPCContext`` (offsets below,
 matching the Swift preamble).  The prologue pins ``x19 = ctx`` and
@@ -58,11 +81,11 @@ CTX_CR = 2576        # uint32; CR0 LT is bit 31
 CTX_XER = 2580       # uint32; SO=bit31, OV=bit30, CA=bit29
 CTX_FPSCR = 2584
 CTX_VSCR = 2588
-CTX_SR = 2592        # sr[8] x uint64
-CTX_MSR = 2656
-CTX_RES_ADDR = 2664
-CTX_RES_VAL = 2672
-CTX_RES_VALID = 2680
+CTX_SR = 2592        # sr[16] x uint32 (segment registers)
+CTX_MSR = 2656       # uint64
+CTX_RES_ADDR = 2664  # uint32 reservation address
+CTX_RES_VAL = 2672   # uint64 reservation value
+CTX_RES_VALID = 2680  # int reservation-valid flag
 
 XER_CA_BIT = 29
 XER_SO_BIT = 31
@@ -77,7 +100,7 @@ XZR = 31
 # AArch64 condition codes.
 COND_EQ, COND_NE, COND_CS, COND_CC = 0, 1, 2, 3
 COND_MI, COND_VS, COND_GE = 4, 6, 10
-COND_HI, COND_LS, COND_LT, COND_GT = 8, 9, 11, 12
+COND_HI, COND_LS, COND_LT, COND_GT, COND_LE = 8, 9, 11, 12, 13
 
 
 def _sign(value: int, bits: int) -> int:
@@ -345,6 +368,28 @@ def a64_tst_qc(rn):
     return 0xF2650000 | rn << 5 | 31
 
 
+def a64_csel(rd, rn, rm, cond):
+    """csel rd, rn, rm, cond (64-bit)."""
+    return 0x9A800000 | rm << 16 | cond << 12 | rn << 5 | rd
+
+
+def a64_mrs_cntvct(rt):
+    """mrs rt, cntvct_el0 -- host virtual counter for mftb."""
+    return 0xD53BE040 | rt
+
+
+def a64_shl_imm_s(rd, rn, shift):
+    """shl rd.4s, rn.4s, #shift (0..31)."""
+    assert 0 <= shift <= 31
+    return 0x4F205400 | shift << 16 | rn << 5 | rd
+
+
+def a64_ushr_imm_s(rd, rn, shift):
+    """ushr rd.4s, rn.4s, #shift (1..31)."""
+    assert 1 <= shift <= 31
+    return 0x6F200400 | (32 - shift) << 16 | rn << 5 | rd
+
+
 A64_NOP = 0xD503201F
 A64_RET = 0xD65F03C0
 
@@ -380,6 +425,9 @@ class CompileResult:
     supported: int = 0
     padding: int = 0           # zero words skipped as padding
     pc: int = 0
+    # [(symbol, byte_offset)] interior-entry wrappers defined in code,
+    # after the body epilogue+ret (see compile_function).
+    extra_symbols: list = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
@@ -575,11 +623,29 @@ class _Emitter:
         self.emit(a64_mov_reg(0, CTX_REG))
         self.emit(a64_mov_reg(1, BASE_REG))
 
-    def bl_reloc(self, symbol):
+    def trap_call(self, pc, word):
+        """BL _ppc_trap(ctx, base, pc, word): runtime log-and-continue,
+        the PPC_TRAP equivalent.  Clobbers caller-saved x0-x3 (x2 is
+        only live during entry dispatch, already done by then)."""
+        self.call_args()
+        self.materialize(2, pc & 0xFFFFFFFF)
+        self.materialize(3, word & 0xFFFFFFFF)
+        self.bl_reloc("_ppc_trap")
+
+    def bl_reloc(self, symbol, target=None):
+        if target is not None:
+            # _sub_ call: x2 = exact entry target, so the callee's
+            # interior-entry dispatch cannot false-match a stale x2
+            # left by a prior wrapper call (direct sub_<pc> entry
+            # selects the function start).  _ppc_call_indirect
+            # already carries its target in x2; _ppc_trap sets x2=pc.
+            self.materialize(2, target & 0xFFFFFFFF)
         idx = self.emit(0x94000000)                      # bl <reloc>
         self.relocations.append((4 * idx, symbol))
 
-    def b_reloc(self, symbol):
+    def b_reloc(self, symbol, target=None):
+        if target is not None:
+            self.materialize(2, target & 0xFFFFFFFF)     # as bl_reloc
         idx = self.emit(0x14000000)                      # b <reloc>
         self.relocations.append((4 * idx, symbol))
 
@@ -747,7 +813,24 @@ _OP31 = {
     278: "dcbt", 246: "dcbtst", 982: "icbi", 470: "dcbi",
     1014: "dcbz",
     19: "mfcr", 144: "mtcrf", 339: "mfspr", 467: "mtspr",
+    # segment / MSR state in context (Translator.swift)
+    83: "mfmsr", 146: "mtmsr", 114: "mfsr", 178: "mtsr",
+    242: "mfsrin", 210: "mtsrin",
+    # single-thread reservations (Translator.swift model)
+    20: "lwarx", 84: "ldarx", 52: "lbarx", 116: "lharx",
+    150: "stwcx", 214: "stdcx", 228: "stbcx", 364: "sthcx",
+    4: "tw", 371: "mftb", 597: "lswi", 725: "stswi",
 }
+# Known op31 forms deliberately left unsupported (named, BRK-trapped).
+_OP31_UNSUPPORTED = {
+    50: "rfi", 306: "tlbie", 370: "tlbia", 434: "slbie",
+    512: "mcrxr", 310: "eciwx", 438: "ecowx",
+    533: "lswx", 661: "stswx",
+}
+# Store-conditional forms: bit0 is part of the encoding (the "."), not
+# an Rc recording bit; CR0 is always written.  Either bit0 value is
+# accepted, matching Translator.swift's decode.
+_STORE_COND = {"stwcx", "stdcx", "stbcx", "sthcx"}
 # XO forms whose OE variant (xo + 512) records overflow: unsupported.
 _OE_FORMS = {"add", "subf", "neg", "mullw", "mulld",
              "divw", "divwu", "divd", "divdu",
@@ -771,8 +854,10 @@ def _compile_op31(e, word, pc, rt, ra, rb):
         base = _OP31.get(xo - 512)
         if base in _OE_FORMS:
             return f"{base} with OE (overflow recording) not implemented"
-        return f"op31 xo={xo} not implemented"
-    if rc and name not in _RC_FORMS:
+        if xo in _OP31_UNSUPPORTED:
+            return f"{_OP31_UNSUPPORTED[xo]} not implemented"
+        return f"op31-xo{xo} not implemented"
+    if rc and name not in _RC_FORMS and name not in _STORE_COND:
         return f"{name} with Rc/reserved bit set not implemented"
     # Validate update forms before emitting anything (BRK invariant).
     if name in ("lwzux", "lbzux", "stwux", "stbux", "lhzux", "sthux",
@@ -993,6 +1078,110 @@ def _compile_op31(e, word, pc, rt, ra, rb):
     elif name in ("sync", "eieio", "dcbf", "dcbst", "dcbt", "dcbtst",
                   "icbi", "dcbi"):
         e.emit(A64_NOP)                                  # host-coherent
+    elif name in ("mfmsr", "mtmsr", "mfsr", "mtsr",
+                  "mfsrin", "mtsrin"):
+        # Segment/MSR state lives in the context (Translator.swift):
+        # msr is u64 @2656, sr[16] is u32 @2592.  mfsr/mtsr index is
+        # ra>>1; *srin index is the top nibble of r[rb] (dynamic).
+        if name == "mfmsr":
+            e.load_ctx64(8, CTX_MSR)
+            e.store_gpr(8, rt)
+        elif name == "mtmsr":
+            e.load_gpr(8, rt)
+            e.store_ctx64(8, CTX_MSR)
+        elif name == "mfsr":
+            e.load_ctx32(8, CTX_SR + (ra >> 1) * 4)
+            e.store_gpr(8, rt)
+        elif name == "mtsr":
+            e.load_gpr(8, rt)
+            e.store_ctx32(8, CTX_SR + (ra >> 1) * 4)   # low 32 bits
+        else:
+            e.load_gpr(9, rb)                          # before rt load
+            e.emit(a64_ubfx(9, 9, 28, 4))              # idx & 15
+            e.emit(a64_lsl_imm(9, 9, 2))               # byte offset
+            e.emit(a64_add_imm(9, 9, CTX_SR))          # ctx offset
+            if name == "mfsrin":
+                e.emit(a64_ldr_reg(8, CTX_REG, 9, 4))
+                e.store_gpr(8, rt)
+            else:                                      # mtsrin
+                e.load_gpr(8, rt)
+                e.emit(a64_str_reg(8, CTX_REG, 9, 4))
+    elif name in ("lwarx", "ldarx", "lbarx", "lharx"):
+        # Reservation load: BE load, then res_addr/res_val/res_valid.
+        size = {"lwarx": 4, "ldarx": 8, "lbarx": 1, "lharx": 2}[name]
+        _ea_indexed(e, ra, rb)                         # x14 host, x15 EA32
+        _do_load(e, rt, size, False, False, False, ra)  # value left in x8
+        e.store_ctx32(15, CTX_RES_ADDR)
+        e.store_ctx64(8, CTX_RES_VAL)
+        e.emit(a64_movz(9, 1))
+        e.store_ctx32(9, CTX_RES_VALID)
+    elif name in _STORE_COND:
+        # ok = res_valid && res_addr == EA32; store only if ok;
+        # res_valid = 0 either way; CR0 = SO | (ok ? 2 : 0), exactly
+        # Translator's PPC_SET_CR(0,0,0) with EQ cleared when !ok.
+        size = {"stwcx": 4, "stdcx": 8, "stbcx": 1, "sthcx": 2}[name]
+        _ea_indexed(e, ra, rb)
+        e.load_ctx32(9, CTX_RES_VALID)
+        e.load_ctx32(10, CTX_RES_ADDR)
+        e.emit(a64_cmp_reg(10, 15))
+        e.emit(a64_cset(11, COND_EQ))                  # addr matches
+        e.emit(a64_cmp_imm(9, 0))
+        e.emit(a64_cset(12, COND_NE))                  # valid
+        e.emit(a64_reg(0x8A000000, 12, 11, 11))        # ok in x11
+        e.emit(a64_cmp_imm(11, 0))
+        skip = e.emit(A64_NOP)                         # b.eq past store
+        _do_store(e, rt, size, False, False, ra)       # clobbers x8 only
+        e.patch_skip(skip)
+        e.emit(a64_movz(9, 0))
+        e.store_ctx32(9, CTX_RES_VALID)
+        e.load_ctx32(12, CTX_XER)
+        e.emit(a64_ubfx(12, 12, XER_SO_BIT, 1))        # SO
+        e.emit(a64_lsl_imm(11, 11, 1))                 # ok -> EQ bit
+        e.emit(a64_reg(0xAA000000, 12, 11, 11))
+        e.insert_cr_field(0)                           # bits in x11
+    elif name == "tw":
+        # Translator traps unconditionally (TO not evaluated for tw).
+        e.trap_call(pc, word)
+    elif name == "mftb":
+        # Host virtual counter.  Translator's PPC_TIMEBASE is a
+        # synthetic +=1000 counter; cntvct_el0 is monotonic with a
+        # different rate/origin -- documented divergence.
+        e.emit(a64_mrs_cntvct(8))
+        e.store_gpr(8, rt)
+    elif name in ("lswi", "stswi"):
+        # count = rb ? rb : 32 bytes, BE, regs wrap &31.  EA is
+        # ra==0 ? 0 : r[ra] (Translator ea(ra, 0)), captured in x15
+        # before any guest register write; each byte address wraps
+        # at 32 bits like the C uint32_t ea + i.
+        count = rb if rb else 32
+        if ra == 0:
+            e.emit(a64_movz(15, 0))
+        else:
+            e.load_gpr(15, ra)
+            e.emit(a64_ubfx(15, 15, 0, 32))
+        for i in range(count):
+            reg = (rt + i // 4) & 31
+            shift = 24 - 8 * (i % 4)
+            if i:
+                e.emit(a64_add_imm(13, 15, i))
+                e.emit(a64_ubfx(13, 13, 0, 32))
+            else:
+                e.emit(a64_mov_reg(13, 15))
+            e.emit(a64_reg(0x8B000000, 13, BASE_REG, 13))  # host addr
+            if name == "lswi":
+                if i % 4 == 0:
+                    e.store_gpr(XZR, reg)              # zero first
+                e.emit(a64_ldr_reg(8, 13, XZR, 1))
+                e.load_gpr(9, reg)
+                if shift:
+                    e.emit(a64_lsl_imm(8, 8, shift))
+                e.emit(a64_reg(0xAA000000, 8, 9, 9))
+                e.store_gpr(9, reg)
+            else:
+                e.load_gpr(9, reg)
+                if shift:
+                    e.emit(a64_lsr_imm(9, 9, shift))
+                e.emit(a64_str_reg(9, 13, XZR, 1))
     elif name == "mfcr":
         e.load_ctx32(8, CTX_CR)
         e.store_gpr(8, rt)
@@ -1099,8 +1288,35 @@ def _compile_fp(e, word, op, frt, fra, frb):
     # X-form first: fneg xo_x=40 has xo_a=20, colliding with fsub.
     if op == 63 and xo_x in _FP_X:
         name = _FP_X[xo_x]
-        if name in ("mtfsf", "mcrfs"):
-            return f"{name} not implemented (FPSCR field move)"
+        if name == "mtfsf":
+            # FM is the fra field; selected FPSCR fields take the
+            # corresponding nibbles of frb's low 32 bits (Translator).
+            mask = 0
+            for i in range(8):
+                if fra & (1 << (7 - i)):
+                    mask |= 0xF << (28 - i * 4)
+            e.load_f(2, frb)
+            e.emit(a64_fp2(0x9E660000, 2, 8))            # fmov x8, d2
+            e.load_ctx32(9, CTX_FPSCR)
+            e.materialize(10, mask)
+            e.emit(a64_reg(0x8A000000, 10, 8, 8, sf=0))  # and w8
+            e.emit(a64_reg(0x8A200000, 10, 9, 9, sf=0))  # bic w9
+            e.emit(a64_reg(0xAA000000, 8, 9, 9, sf=0))   # orr w9
+            e.store_ctx32(9, CTX_FPSCR)
+            if rc:
+                e.cr1_from_fpscr()
+            return None
+        if name == "mcrfs":
+            # CR[bf] = FPSCR[bfa] (Translator does not clear FPSCR
+            # exception bits despite the comment there).
+            bf = (word >> 23) & 7
+            bfa = (word >> 18) & 7
+            e.load_ctx32(11, CTX_FPSCR)
+            e.emit(a64_ubfx(11, 11, 28 - bfa * 4, 4))
+            e.insert_cr_field(bf)                        # bits in x11
+            if rc:
+                e.cr1_from_fpscr()
+            return None
         if name in ("fcmpu", "fcmpo"):
             bf = (word >> 23) & 7
             e.load_f(1, fra)
@@ -1533,6 +1749,226 @@ def _vec_whole_shift(e, name, vd, va, vb):
     e.store_vr(0, vd)
 
 
+def _splat32(e, rd, value):
+    """rd.4s = splat of a 32-bit constant (via GPR dup)."""
+    e.materialize(8, value)
+    e.emit(a64_dup_gpr(rd, 8, "s"))
+
+
+def _vec_cmpbfp(e, vd, va, vb, dotted):
+    """vcmpbfp/vcmpbfp128 bounds compare (Translator lane formula):
+    m = NaN ? 0xC0000000 : (a < -b ? 0x80000000 : 0) |
+    (a > b ? 0x40000000 : 0).  Compares run unflushed, like the
+    other vector compares.  Dotted CR6 = all lanes m==0 ? 2 : 0,
+    which is exactly cr6_from_v0 here (m is never all-ones)."""
+    e.load_vr(1, va)
+    e.load_vr(2, vb)
+    e.emit(a64_fp2(0x6EA0F800, 2, 3))                    # fneg v3, v2
+    e.emit(a64_fp3(0x6EA0E400, 2, 1, 4))                 # fcmgt a > b
+    e.emit(a64_fp3(0x6EA0E400, 1, 3, 5))                 # fcmgt -b > a
+    _splat32(e, 7, 0x40000000)
+    e.emit(a64_fp3(0x4E201C00, 7, 4, 4))                 # and above bits
+    _splat32(e, 7, 0x80000000)
+    e.emit(a64_fp3(0x4E201C00, 7, 5, 5))                 # and below bits
+    e.emit(a64_fp3(0x4EA01C00, 5, 4, 0))                 # orr -> v0
+    e.emit(a64_fp3(0x4E20E400, 1, 1, 4))                 # fcmeq a == a
+    e.emit(a64_fp3(0x4E20E400, 2, 2, 5))                 # fcmeq b == b
+    e.emit(a64_fp3(0x4E201C00, 5, 4, 4))                 # valid (no NaN)
+    _splat32(e, 7, 0xC0000000)
+    e.emit(a64_fp3(0x4E601C00, 4, 7, 7))                 # bic: NaN bits
+    e.emit(a64_fp3(0x4E201C00, 4, 0, 0))                 # and: valid m
+    e.emit(a64_fp3(0x4EA01C00, 7, 0, 0))                 # orr
+    e.store_vr(0, vd)
+    if dotted:
+        e.cr6_from_v0()
+
+
+def _vec_rlimi128(e, vd, vb, rot, mask_bit):
+    """vrlimi128: r = rotl32(vb lanes, rot); mask_bit ? vd = r :
+    vd = (vd & 0xFFFF0000) | (r & 0xFFFF).  vd_old is captured in v1
+    before the store, so vd == vb is safe."""
+    e.load_vr(2, vb)
+    if not mask_bit:
+        e.load_vr(1, vd)
+    if rot == 0:
+        e.emit(a64_fp3(0x4EA01C00, 2, 2, 0))             # mov v0, v2
+    else:
+        e.emit(a64_shl_imm_s(0, 2, rot))
+        e.emit(a64_ushr_imm_s(3, 2, 32 - rot))
+        e.emit(a64_fp3(0x4EA01C00, 3, 0, 0))             # orr rotate
+    if not mask_bit:
+        _splat32(e, 4, 0xFFFF0000)
+        e.emit(a64_fp3(0x4E201C00, 4, 1, 1))             # vd_old high
+        _splat32(e, 4, 0x0000FFFF)
+        e.emit(a64_fp3(0x4E201C00, 4, 0, 0))             # r low
+        e.emit(a64_fp3(0x4EA01C00, 1, 0, 0))             # merge
+    e.store_vr(0, vd)
+
+
+def _half_to_float_lane(e, src_half, dst_lane):
+    """v0.s[dst] = PPC_HALF_TO_FLOAT(v2.h[src]) exactly: exponent 0
+    flushes mantissa (sign only), exponent 31 is a normal exponent.
+    Clobbers x8-x11; source vector v2 is preserved."""
+    e.emit(a64_umov(8, 2, "h", src_half))
+    e.emit(a64_ubfx(9, 8, 10, 5))                        # exponent
+    e.emit(a64_cmp_imm(9, 0))
+    e.emit(a64_cset(10, COND_NE))                        # exp != 0
+    e.emit(a64_reg(0xCB000000, 10, XZR, 10))             # mask -1 / 0
+    e.emit(a64_add_imm(9, 9, 112))                       # exp + 112
+    e.emit(a64_lsl_imm(9, 9, 23))
+    e.emit(a64_ubfx(11, 8, 0, 10))                       # mantissa
+    e.emit(a64_lsl_imm(11, 11, 13))
+    e.emit(a64_reg(0xAA000000, 9, 11, 11))               # exp|mant
+    e.emit(a64_reg(0x8A000000, 10, 11, 11))              # flush if exp0
+    e.emit(a64_ubfx(9, 8, 15, 1))                        # sign
+    e.emit(a64_lsl_imm(9, 9, 31))
+    e.emit(a64_reg(0xAA000000, 9, 11, 8))                # bits in w8
+    e.emit(a64_ins_gpr(0, dst_lane, 8, "s"))
+
+
+def _shortn_to_float_lane(e, src_half, dst_lane):
+    """v0.s[dst] = (int16)v2.h[src] / 32767.0f (float division).
+    Scalar scratch s4/s5 so v0 (result) and v2 (source) survive."""
+    e.emit(a64_umov(8, 2, "h", src_half))
+    e.emit(0x93403C00 | 8 << 5 | 8)                      # sxth x8, w8
+    e.emit(a64_fp2(0x1E220000, 8, 4))                    # scvtf s4, w8
+    e.materialize(9, 0x46FFFE00)                         # 32767.0f bits
+    e.emit(a64_fp2(0x1E270000, 9, 5))                    # fmov s5, w9
+    e.emit(a64_fp3(0x1E201800, 5, 4, 4))                 # fdiv s4, s4, s5
+    e.emit(a64_fp2(0x1E260000, 4, 8))                    # fmov w8, s4
+    e.emit(a64_ins_gpr(0, dst_lane, 8, "s"))
+
+
+def _vec_upkd3d128(e, vd, vb, type_):
+    """vupkd3d128 types 0-6 (Translator.swift).  Source captured in
+    v2 before building v0, so vd == vb is safe.  Caller validates
+    type_ <= 6 before emitting (BRK invariant)."""
+    e.load_vr(2, vb)
+    e.emit(a64_movi_zero(0))
+    if type_ in (3, 5):
+        src = (6, 7) if type_ == 3 else (4, 5, 6, 7)
+        for lane, half in enumerate(src):
+            _half_to_float_lane(e, half, lane)
+    elif type_ in (4, 6):
+        src = (6, 7) if type_ == 4 else (4, 5, 6, 7)
+        for lane, half in enumerate(src):
+            _shortn_to_float_lane(e, half, lane)
+    elif type_ == 0:
+        # D3DCOLOR: w[i] = 0x40400000 | (b[12+i] << 15)
+        for lane in range(4):
+            e.emit(a64_umov(8, 2, "b", 12 + lane))
+            e.emit(a64_lsl_imm(8, 8, 15))
+            e.materialize(9, 0x40400000)
+            e.emit(a64_reg(0xAA000000, 9, 8, 8, sf=0))
+            e.emit(a64_ins_gpr(0, lane, 8, "s"))
+    else:
+        # UDEC3/DEC3N: fields of w[3] in the 3.0f mantissa.
+        e.emit(a64_umov(10, 2, "s", 3))                  # w in x10
+        for lane, (shift, width, place) in enumerate(
+                ((22, 10, 13), (12, 10, 13), (2, 10, 13), (0, 2, 21))):
+            e.emit(a64_ubfx(8, 10, shift, width))
+            e.emit(a64_lsl_imm(8, 8, place))
+            e.materialize(9, 0x40400000)
+            e.emit(a64_reg(0xAA000000, 9, 8, 8, sf=0))
+            e.emit(a64_ins_gpr(0, lane, 8, "s"))
+    if type_ in (3, 4):
+        e.materialize(8, 0x3F800000)                     # f[3] = 1.0f
+        e.emit(a64_ins_gpr(0, 3, 8, "s"))                # f[2] stays 0
+    e.store_vr(0, vd)
+
+
+def _float_to_half_lane(e, src_lane, dst_half):
+    """v1.h[dst] = PPC_FLOAT_TO_HALF(v2.f[src]) exactly: exp >= 31
+    saturates to sign|0x7FFF, exp <= 0 flushes to sign, mantissa
+    truncates.  Clobbers x8-x12; v1 (output) / v2 (source) survive."""
+    e.emit(a64_umov(8, 2, "s", src_lane))                # float bits
+    e.emit(a64_ubfx(12, 8, 31, 1))                       # sign bit...
+    e.emit(a64_lsl_imm(12, 12, 15))                      # ...at bit15
+    e.emit(a64_ubfx(9, 8, 23, 8))                        # exp field
+    e.emit(a64_add_imm(9, 9, 112, sub=True))             # exp - 112
+    e.emit(a64_ubfx(10, 8, 0, 23))                       # mantissa
+    e.emit(a64_lsr_imm(10, 10, 13))
+    e.emit(a64_lsl_imm(11, 9, 10))                       # normal cand.
+    e.emit(a64_reg(0xAA000000, 10, 11, 11))
+    e.emit(a64_reg(0xAA000000, 12, 11, 11))
+    e.emit(a64_cmp_imm(9, 0))
+    e.emit(a64_csel(11, 12, 11, COND_LE))                # exp<=0: sign
+    e.materialize(10, 0x7FFF)
+    e.emit(a64_reg(0xAA000000, 12, 10, 10))              # sign|0x7FFF
+    e.emit(a64_cmp_imm(9, 31))
+    e.emit(a64_csel(11, 10, 11, COND_GE))                # exp>=31: sat
+    e.emit(a64_ins_gpr(1, dst_half, 11, "h"))
+
+
+def _pack_float_lane(e, src_lane, scale_bits, bias_bits, lo, hi):
+    """x8 = clamp(trunc(v2.f[src] * scale + bias), lo, hi), the
+    PPC_PACK_D3D lane formula.  ARM fcvtzs saturates on overflow
+    and maps NaN to 0 where the C cast is UB -- documented
+    divergence, same as fctiw.  Scalar scratch s4-s6; clobbers
+    x8-x11 (x12 accumulator is preserved)."""
+    e.emit(a64_umov(8, 2, "s", src_lane))
+    e.emit(a64_fp2(0x1E270000, 8, 4))                    # fmov s4, w8
+    e.materialize(9, scale_bits)
+    e.emit(a64_fp2(0x1E270000, 9, 5))                    # fmov s5, w9
+    e.emit(a64_fp3(0x1E200800, 5, 4, 4))                 # fmul s4, s4, s5
+    if bias_bits:
+        e.materialize(9, bias_bits)
+        e.emit(a64_fp2(0x1E270000, 9, 6))                # fmov s6, w9
+        e.emit(a64_fp3(0x1E202800, 6, 4, 4))             # fadd s4, s4, s6
+    e.emit(a64_fp2(0x1E380000, 4, 8))                    # fcvtzs w8, s4
+    e.emit(0x93407C00 | 8 << 5 | 8)                      # sxtw x8, w8
+    e.materialize(9, hi)
+    e.emit(a64_cmp_reg(8, 9))
+    e.emit(a64_csel(8, 9, 8, COND_GT))                   # min(x, hi)
+    e.materialize(10, lo)
+    e.emit(a64_cmp_reg(8, 10))
+    e.emit(a64_csel(8, 10, 8, COND_LT))                  # max(x, lo)
+
+
+def _vec_pkd3d128(e, vd, vb, type_, mask, shift):
+    """vpkd3d128 / PPC_PACK_D3D exactly as Translator.swift: output
+    starts zeroed (mask 0) or as vd_old (other masks); 64-bit types
+    write low halfwords h[8-n..], 32-bit types write w[3-shift].
+    vb (v2) and vd_old (v1) are captured before the store, so
+    vd == vb is safe."""
+    e.load_vr(2, vb)
+    if mask == 0:
+        e.emit(a64_movi_zero(1))
+    else:
+        e.load_vr(1, vd)
+    if type_ in (3, 5):
+        n = 2 if type_ == 3 else 4
+        for i in range(n):
+            _float_to_half_lane(e, i, 8 - n + i)
+    elif type_ in (4, 6):
+        n = 2 if type_ == 4 else 4
+        for i in range(n):
+            _pack_float_lane(e, i, 0x46FFFE00, 0, -32767, 32767)
+            e.emit(a64_ins_gpr(1, 8 - n + i, 8, "h"))
+    else:
+        e.emit(a64_movz(12, 0))                          # packed word
+        if type_ == 0:
+            for i in range(4):
+                _pack_float_lane(e, i, 0x437F0000, 0, 0, 255)
+                if 24 - 8 * i:
+                    e.emit(a64_lsl_imm(8, 8, 24 - 8 * i))
+                e.emit(a64_reg(0xAA000000, 8, 12, 12, sf=0))
+        else:
+            # UDEC3 (1) / DEC3N (2 and the Translator else-branch 7)
+            scale = 0x447FC000 if type_ == 1 else 0x43FF8000   # 1023/511
+            bias = 0 if type_ == 1 else 0x43FF8000             # 0/511
+            for i in range(3):
+                _pack_float_lane(e, i, scale, bias, 0, 1023)
+                e.emit(a64_lsl_imm(8, 8, 22 - 10 * i))
+                e.emit(a64_reg(0xAA000000, 8, 12, 12, sf=0))
+            _pack_float_lane(e, 3,
+                             0x40400000 if type_ == 1 else 0x3F800000,
+                             0 if type_ == 1 else 0x3F800000, 0, 3)
+            e.emit(a64_reg(0xAA000000, 8, 12, 12, sf=0))
+        e.emit(a64_ins_gpr(1, 3 - shift, 12, "s"))
+    e.store_vr(1, vd)
+
+
 def _compile_vmx(e, word, op, rt, ra, rb):
     vd128 = rt | (((word >> 2) & 3) << 5)
     va128 = ra | (((word >> 10) & 1) << 6) | (((word >> 5) & 1) << 5)
@@ -1632,8 +2068,9 @@ def _compile_vmx(e, word, op, rt, ra, rb):
         _vec_unary_fp(e, unary[xo], vd, vb)
         return None
     vc_xo = xo & ~0x400
-    if vc_xo == 966:
-        return "vcmpbfp not implemented"
+    if vc_xo == 966:                             # vcmpbfp / vcmpbfp.
+        _vec_cmpbfp(e, vd, va, vb, dotted=bool(xo & 0x400))
+        return None
     cmp_word = {198: 0x4E20E400, 454: 0x6E20E400, 710: 0x6EA0E400,
                 134: 0x6E208C00, 646: 0x6E203400, 902: 0x4E203400}
     if vc_xo in cmp_word:                        # FP + word compares
@@ -1756,7 +2193,8 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
         if name is None:
             return f"vmx128-op5-code{code4} not implemented"
         if name == "vslo128":
-            return "vslo128 not implemented"
+            _vec_whole_shift(e, "vslo", vd, va, vb)
+            return None
         if name in ("vaddfp128", "vsubfp128", "vmulfp128"):
             base = {"vaddfp128": 0x4E20D400, "vsubfp128": 0x4EA0D400,
                     "vmulfp128": 0x6E20DC00}[name]
@@ -1849,7 +2287,10 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
     if code7 in conv:
         name = conv[code7]
         if name == "vupkd3d128":
-            return "vupkd3d128 not implemented"
+            if ra > 6:
+                return f"vupkd3d128-type{ra} not implemented"
+            _vec_upkd3d128(e, vd, vb, ra)
+            return None
         if name == "vspltisw128":
             e.materialize(8, _sign(ra, 5))
             e.emit(a64_dup_gpr(0, 8, "s"))
@@ -1864,7 +2305,8 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
     if code7 in (114, 122, 118, 126):
         # vrlimi128: guard before the marker0 compare/merge decode,
         # which would otherwise misdecode it as vmrghw128 etc.
-        return "vrlimi128 not implemented"
+        _vec_rlimi128(e, vd, vb, ra & 31, (code7 >> 3) & 1)
+        return None
     if marker == 0:
         cmp_code = (word >> 7) & 7
         cmp_names = {0: "vcmpeqfp128", 1: "vcmpgefp128",
@@ -1873,7 +2315,9 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
         if cmp_code in cmp_names:
             name = cmp_names[cmp_code]
             if name == "vcmpbfp128":
-                return "vcmpbfp128 not implemented"
+                _vec_cmpbfp(e, vd, va, vb,
+                            dotted=bool((word >> 6) & 1))
+                return None
             base = {"vcmpeqfp128": 0x4E20E400, "vcmpgefp128": 0x6E20E400,
                     "vcmpgtfp128": 0x6EA0E400,
                     "vcmpequw128": 0x6E208C00}[name]
@@ -1908,12 +2352,15 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
         e.store_vr(0, vd)
         return None
     if code4 in (12, 13) and ((word >> 5) & 1) == 0:
-        return "vpkd3d128 not implemented"
+        # vpkd3d128: type = ra>>2, mask = ra&3, shift = code4&1.
+        _vec_pkd3d128(e, vd, vb, ra >> 2, ra & 3, code4 & 1)
+        return None
     shift_names = {3: "vslw128", 5: "vsraw128", 7: "vsrw128",
                    15: "vsro128", 14: "vrlw128"}
     name = shift_names.get(code4)
     if name == "vsro128":
-        return "vsro128 not implemented"
+        _vec_whole_shift(e, "vsro", vd, va, vb)
+        return None
     if name == "vrlw128":
         _vec_rotate(e, vd, va, vb, "w")
         return None
@@ -2075,7 +2522,7 @@ def _compile_word(e: _Emitter, word: int, pc: int):
                  (62, 1): ("stdu", 8, False, True, False)}
         entry = table.get((op, xo))
         if entry is None:
-            return "DS-form variant not in integer-core v1"
+            return "DS-form variant not implemented"
         _name, size, is_load, update, sext = entry
         if update and ra == 0:
             return "update-form load/store with RA=0 is invalid"
@@ -2125,18 +2572,17 @@ def _compile_word(e: _Emitter, word: int, pc: int):
         target = (li & 0xFFFFFFFF) if aa else (pc + li) & 0xFFFFFFFF
         intra = target in e.pc_map
         if lk:
-            if intra and target not in e.known_entries:
-                return ("intra-function bl to non-entry target "
-                        "not supported (no host frame to return to)")
+            # Intra-function non-entry targets resolve to the entry
+            # wrapper defined after this body (compile_function).
             e.set_lr(pc)
             e.call_args()
-            e.bl_reloc(f"_sub_{target:08x}")
+            e.bl_reloc(f"_sub_{target:08x}", target)
         elif intra:
             e.branch_patch("b", target)
         else:                                            # tail call
             e.call_args()
             e.emit_all(EPILOGUE)
-            e.b_reloc(f"_sub_{target:08x}")
+            e.b_reloc(f"_sub_{target:08x}", target)
         return None
     if op == 16:                                         # bc / bcl (+aa)
         bo, bi = rt, ra
@@ -2145,15 +2591,12 @@ def _compile_word(e: _Emitter, word: int, pc: int):
         lk = word & 1
         target = (bd & 0xFFFFFFFF) if aa else (pc + bd) & 0xFFFFFFFF
         intra = target in e.pc_map
-        if lk and intra and target not in e.known_entries:
-            return ("intra-function conditional call to non-entry target "
-                    "not supported")
         e.eval_bo(bo, bi)
         if lk:                                           # conditional call
             skip = e.skip_if_x8_zero()
             e.set_lr(pc)
             e.call_args()
-            e.bl_reloc(f"_sub_{target:08x}")
+            e.bl_reloc(f"_sub_{target:08x}", target)
             e.patch_skip(skip)
         elif intra:
             e.emit(a64_cmp_imm(8, 0))
@@ -2162,7 +2605,7 @@ def _compile_word(e: _Emitter, word: int, pc: int):
             skip = e.skip_if_x8_zero()
             e.call_args()
             e.emit_all(EPILOGUE)
-            e.b_reloc(f"_sub_{target:08x}")
+            e.b_reloc(f"_sub_{target:08x}", target)
             e.patch_skip(skip)
         return None
     if op == 19:
@@ -2197,7 +2640,95 @@ def _compile_word(e: _Emitter, word: int, pc: int):
                 e.emit(A64_RET)
             e.patch_skip(skip)
             return None
-        return f"op19 xo={xo} not in integer-core v1"
+        if xo == 150:                                    # isync
+            e.emit(A64_NOP)                              # host barrier nop
+            return None
+        cr_ops = {257: "crand", 129: "crandc", 289: "creqv",
+                  225: "crnand", 33: "crnor", 449: "cror",
+                  417: "crorc", 193: "crxor"}
+        if xo in cr_ops:
+            # bt = rt, a = CR bit 31-ra, b = CR bit 31-rb (Translator).
+            name = cr_ops[xo]
+            e.load_ctx32(9, CTX_CR)
+            e.emit(a64_ubfx(10, 9, 31 - ra, 1))
+            e.emit(a64_ubfx(11, 9, 31 - rb, 1))
+            base = {"crand": 0x8A000000, "crandc": 0x8A200000,
+                    "creqv": 0xCA000000, "crnand": 0x8A000000,
+                    "crnor": 0xAA000000, "cror": 0xAA000000,
+                    "crorc": 0xAA200000, "crxor": 0xCA000000}[name]
+            e.emit(a64_reg(base, 11, 10, 12))
+            if name in ("creqv", "crnand", "crnor"):
+                e.emit(a64_reg(0xAA200000, 12, XZR, 12))  # mvn x12
+            e.materialize(13, (~(1 << (31 - rt))) & 0xFFFFFFFF)
+            e.emit(a64_reg(0x8A000000, 13, 9, 9, sf=0))   # clear bt
+            e.emit(a64_ubfx(12, 12, 0, 1))
+            if rt != 31:
+                e.emit(a64_lsl_imm(12, 12, 31 - rt))
+            e.emit(a64_reg(0xAA000000, 12, 9, 9, sf=0))   # set bt
+            e.store_ctx32(9, CTX_CR)
+            return None
+        if xo == 0:                                      # mcrf
+            bf = (word >> 23) & 7
+            bfa = (word >> 18) & 7
+            e.load_ctx32(11, CTX_CR)
+            e.emit(a64_ubfx(11, 11, 28 - bfa * 4, 4))
+            e.insert_cr_field(bf)                        # bits in x11
+            return None
+        return f"op19-xo{xo} not implemented"
+
+    # --- traps: twi / tdi / sc (runtime _ppc_trap, log-and-continue) ---
+    if op in (2, 3):
+        # TO bits (Translator): 16 signed <, 8 signed >, 4 eq -- all
+        # vs sign-extended SI, lhs int32 (twi) / int64 (tdi); 2/1
+        # unsigned </> of the full 64-bit r[ra] vs zero-extended SI.
+        to = rt
+        if to == 0:
+            e.emit(A64_NOP)                              # never traps
+            return None
+        e.emit(a64_movz(8, 0))                           # any fired?
+        e.load_gpr(9, ra)
+        conds = [(16, COND_LT, si, op == 3),
+                 (8, COND_GT, si, op == 3),
+                 (4, COND_EQ, si, op == 3),
+                 (2, COND_CC, ui, False),
+                 (1, COND_HI, ui, False)]
+        for bit, cond, rhs, is32 in conds:
+            if not to & bit:
+                continue
+            e.materialize(10, rhs)
+            e.emit(a64_cmp_reg(9, 10, sf=0 if is32 else 1))
+            e.emit(a64_cset(11, cond))
+            e.emit(a64_reg(0xAA000000, 11, 8, 8))        # orr x8
+        skip = e.skip_if_x8_zero()
+        e.trap_call(pc, word)
+        e.patch_skip(skip)
+        return None
+    if op == 17:                                         # sc
+        e.trap_call(pc, word)
+        return None
+
+    # --- lmw / stmw: r[rt..31] BE32 at EA + offset, unrolled ---
+    if op in (46, 47):
+        # EA from ra+si with ra==0 meaning literal si (Translator
+        # ea()); captured in x15, each access wraps at 32 bits.
+        _ea_dform(e, ra, si)
+        for reg in range(rt, 32):
+            off = (reg - rt) * 4
+            if off:
+                e.emit(a64_add_imm(13, 15, off))
+                e.emit(a64_ubfx(13, 13, 0, 32))
+                e.emit(a64_reg(0x8B000000, 13, BASE_REG, 13))
+            else:
+                e.emit(a64_mov_reg(13, 14))              # host EA
+            if op == 46:
+                e.emit(a64_ldr_reg(8, 13, XZR, 4))
+                e.emit(0x5AC00800 | 8 << 5 | 8)          # rev w8, w8
+                e.store_gpr(8, reg)
+            else:
+                e.load_gpr(8, reg)
+                e.emit(0x5AC00800 | 8 << 5 | 8)          # rev w8, w8
+                e.emit(a64_str_reg(8, 13, XZR, 4))
+        return None
 
     # --- FP loads/stores (D-form) ---
     if op in _FP_D_FORM:
@@ -2225,9 +2756,23 @@ def _compile_word(e: _Emitter, word: int, pc: int):
         return _compile_op31(e, word, pc, rt, ra, rb)
 
     # --- everything else is honestly unsupported ---
-    if op == 17:
-        return "sc (syscall) not implemented; HLE dispatch is runtime work"
-    return f"primary opcode {op} not implemented"
+    return f"op{op} not implemented"
+
+
+def _call_target(word: int, pc: int):
+    """Guest target of an op18/op16 lk=1 word, else None."""
+    if not word & 1:
+        return None
+    op = word >> 26
+    if op == 18:
+        li = _sign(word & 0x03FFFFFC, 26)
+        return (li & 0xFFFFFFFF) if (word >> 1) & 1 \
+            else (pc + li) & 0xFFFFFFFF
+    if op == 16:
+        bd = _sign(word & 0xFFFC, 16)
+        return (bd & 0xFFFFFFFF) if (word >> 1) & 1 \
+            else (pc + bd) & 0xFFFFFFFF
+    return None
 
 
 def compile_function(words, pc: int, known_entries=None) -> CompileResult:
@@ -2235,13 +2780,30 @@ def compile_function(words, pc: int, known_entries=None) -> CompileResult:
 
     ``words`` are big-endian-decoded PPC instruction words at guest
     address ``pc``.  ``known_entries`` is the set of guest addresses that
-    exist as ``_sub_XXXXXXXX`` symbols elsewhere (used to allow a call
-    whose target lies inside this word range, e.g. self-recursion);
-    calls to any other address still emit a ``BL`` relocation against
-    ``_sub_XXXXXXXX`` for the linker/runtime to resolve.
+    exist as ``_sub_XXXXXXXX`` symbols elsewhere (e.g. self-recursion
+    or another function's start inside this range); calls to any other
+    address still emit a ``BL`` relocation against ``_sub_XXXXXXXX``
+    for the linker/runtime to resolve.
+
+    Interior ``bl``/``bcl`` targets (inside ``[pc, pc + 4*len]``,
+    not ``pc`` itself, not a known entry) get an entry wrapper: the
+    body dispatches on ``x2`` right after the prologue (default
+    fallthrough is the function start), and one wrapper per interior
+    target is appended after the epilogue+ret -- ``mov x2, target``
+    then a ``B`` relocation to ``_sub_<pc>`` -- defined as
+    ``_sub_<target>`` in ``result.extra_symbols``.  No guest code is
+    duplicated.
     """
     words = [w & 0xFFFFFFFF for w in words]
     known = set(known_entries or ())
+    end = (pc + 4 * len(words)) & 0xFFFFFFFF
+    interior = sorted({
+        target for i, word in enumerate(words)
+        if (target := _call_target(word, (pc + 4 * i) & 0xFFFFFFFF))
+        is not None
+        and pc <= target <= end and target != pc
+        and target not in known and (target - pc) % 4 == 0
+    })
     # Pass 1: emit with placeholders.  Sequence lengths depend only on the
     # word itself, so guest-pc -> host-offset is exact after one pass;
     # pass 2 (Emitter.finish) patches intra-function branch offsets.
@@ -2251,6 +2813,10 @@ def compile_function(words, pc: int, known_entries=None) -> CompileResult:
                               for i in range(len(words) + 1)}
     emitter = _Emitter(pc_map, known)
     emitter.emit_all(PROLOGUE)
+    for target in interior:
+        emitter.materialize(8, target)
+        emitter.emit(a64_cmp_reg(2, 8))                  # cmp x2, x8
+        emitter.branch_patch(("cond", COND_EQ), target)
     result = CompileResult(code=b"", instructions=len(words), pc=pc)
     for i, word in enumerate(words):
         guest_pc = (pc + 4 * i) & 0xFFFFFFFF
@@ -2265,9 +2831,18 @@ def compile_function(words, pc: int, known_entries=None) -> CompileResult:
             # emitting anything, so the BRK is the whole translation.
             result.unsupported.append((guest_pc, word, status))
             emitter.emit(a64_brk())
-    pc_map[(pc + 4 * len(words)) & 0xFFFFFFFF] = emitter.offset
+    pc_map[end] = emitter.offset
     emitter.emit_all(EPILOGUE)
     emitter.emit(A64_RET)
+    for target in interior:
+        result.extra_symbols.append(
+            (f"_sub_{target:08x}", emitter.offset))
+        emitter.emit(a64_movz(2, target & 0xFFFF))
+        if target >> 16:
+            emitter.emit(a64_movk(2, target >> 16, hw=1))
+        # No target arg: x2 already holds the interior entry, and
+        # must not be overwritten with pc before dispatch.
+        emitter.b_reloc(f"_sub_{pc:08x}")
     result.code = emitter.finish()
     result.relocations = list(emitter.relocations)
     return result
@@ -2300,9 +2875,11 @@ def write_macho_object(functions: dict, known_entries=None):
     """Build a Mach-O object from ``{guest_pc: [words]}``.
 
     Returns ``(object_bytes, stats)``.  Each function becomes a defined
-    external symbol ``_sub_XXXXXXXX``; relocation targets that are not
-    defined here (including ``_ppc_call_indirect``) become undefined
-    external symbols for the guest runtime/HLE to provide.
+    external symbol ``_sub_XXXXXXXX``, as does each interior-entry
+    wrapper (``CompileResult.extra_symbols``); relocation targets that
+    are not defined here (including ``_ppc_call_indirect`` and
+    ``_ppc_trap``) become undefined external symbols for the guest
+    runtime/HLE to provide.
     """
     known = set(known_entries or ()) | set(functions)
     compiled = {}
@@ -2319,6 +2896,12 @@ def write_macho_object(functions: dict, known_entries=None):
     defined = [(f"_sub_{guest_pc:08x}", offsets[guest_pc])
                for guest_pc in sorted(compiled)]
     defined_names = {name for name, _ in defined}
+    for guest_pc in sorted(compiled):
+        for name, wrapper_off in compiled[guest_pc].extra_symbols:
+            if name in defined_names:
+                continue        # wrapper target is also a function
+            defined.append((name, offsets[guest_pc] + wrapper_off))
+            defined_names.add(name)
     reloc_syms = []
     for guest_pc in sorted(compiled):
         for _off, sym in compiled[guest_pc].relocations:

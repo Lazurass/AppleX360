@@ -8,10 +8,23 @@ This backend skips C entirely: guest PPC words are translated directly
 to AArch64 machine code and wrapped in a Mach-O relocatable object
 (`MH_OBJECT`, arm64) that can be linked with the guest runtime.
 
-It is **v2: integer core + scalar FPU + VMX128/AltiVec** (Swift mirror in `Arm64Backend.swift`, same scope). It does not make any title playable by
-itself, and it must never be reported as a complete compile. The
-Compile stage stays orange until a title reports **zero unsupported
-instructions** *and* the runtime/HLE is linked into the guest.
+It is **v3: integer core + scalar FPU + VMX128/AltiVec + the beta-77
+top-unsupported categories** (Swift mirror in `Arm64Backend.swift`,
+same scope). It does not make any title playable by itself, and it
+must never be reported as a complete compile. The Compile stage stays
+orange (and packages stay `playable: false`) until a title reports
+**zero unsupported instructions** *and* the runtime/HLE is linked
+into the guest.
+
+Deadpool beta-77 (v2) was 3,919,229/3,925,394 native (99%),
+6,165 unsupported. The top categories — `bl-intra` 3436,
+`op31-xo178` (mtsr) 585, `twi` 556, `stwcx` 278, `mfmsr` 259,
+`lwarx` 239, `vcmpbfp128` 238, `vpkd3d128` 164, `vrlimi128` 124,
+`vupkd3d128` 89, `tdi` 71, `op31-xo214` (stdcx) 47 — sum to 6,086
+of the 6,165, and v3 implements every one of them. The exact v3
+percentage is whatever the next on-device log reports — not claimed
+here (the remaining 79 "other" plus any still-unsupported
+sub-variants, e.g. `vupkd3d128` types above 6, will still count).
 
 ## API
 
@@ -26,24 +39,30 @@ result = compile_function(words, pc, known_entries={...})
 # result.supported     translated words
 # result.padding       zero words skipped
 # result.complete      True only if unsupported is empty
+# result.extra_symbols [(symbol, byte_offset)]  interior-entry wrappers
 
 obj_bytes, stats = write_macho_object({guest_pc: words, ...})
 ```
 
 `known_entries` lists guest addresses that exist as `_sub_XXXXXXXX`
-symbols elsewhere. It only matters for a call whose target lies inside
-the word range being compiled (e.g. self-recursion): without it that
-call is unsupported, because there is no host frame at an intra-function
-label to return to. Calls to any other address always emit a `BL`
-relocation against `_sub_XXXXXXXX`. `write_macho_object` automatically
-treats every function it is given as a known entry.
+symbols elsewhere. A call whose target lies inside the word range
+being compiled and is a known entry is a plain `BL` relocation to
+that symbol. Any other interior `bl`/`bcl` target gets an entry
+wrapper (below), so it is supported too. Calls to any other address
+always emit a `BL` relocation against `_sub_XXXXXXXX`.
+`write_macho_object` automatically treats every function it is given
+as a known entry, and defines wrapper symbols alongside the function
+symbols (duplicate-guarded if a wrapper target is also a function).
 
 ## ABI
 
-Identical to the C translator:
+Identical to the C translator, plus the entry selector in `x2`:
 
 ```c
-void sub_XXXXXXXX(PPCContext *ctx /* x0 */, uint8_t *base /* x1 */);
+void sub_XXXXXXXX(PPCContext *ctx /* x0 */, uint8_t *base /* x1 */,
+                  uint32_t entry /* x2 */);
+void ppc_call_indirect(PPCContext *ctx, uint8_t *base, uint32_t target);
+void ppc_trap(PPCContext *ctx, uint8_t *base, uint32_t pc, uint32_t word);
 ```
 
 - Prologue: `stp x29,x30,[sp,#-32]!; mov x29,sp; stp x19,x20,[sp,#16];
@@ -51,17 +70,38 @@ void sub_XXXXXXXX(PPCContext *ctx /* x0 */, uint8_t *base /* x1 */);
   `ret`.
 - `x19 = ctx`, `x20 = base` for the whole function (callee-saved, so
   they survive calls). `x8`–`x17` are scratch.
+- **Interior entries**: if the function contains `bl`/`bcl` targets
+  inside `[pc, pc + 4*len]` that are neither `pc` itself nor known
+  entries, the body dispatches on `x2` right after the prologue
+  (`cmp x2, target; b.eq label` per interior target, sorted; default
+  fallthrough is the function start), and one wrapper per target is
+  appended after the epilogue+`ret`: `mov x2, target; b _sub_<pc>`
+  (relocation), defined as `_sub_<target>`. No guest code is
+  duplicated; a wrapper call returns straight to its caller.
+- **Every direct call/tail site sets `x2 = target`** immediately
+  before its `BL`/`B` relocation to `_sub_<target>`, so a stale `x2`
+  left by a prior wrapper call can never false-match the callee's
+  interior dispatch on a direct entry call. A runtime calling
+  `sub_<pc>` directly should likewise pass `entry = pc`.
+  `_ppc_call_indirect` already carries its target in `x2`;
+  `_ppc_trap` takes `x2 = pc`, `x3 = word`.
+- **Traps**: `twi`/`tdi` evaluate their TO conditions and call
+  `_ppc_trap` only when one fires (TO=0 never); `tw` and `sc` call it
+  unconditionally — all mirroring Translator.swift's `PPC_TRAP`
+  log-and-continue. The guest trap handler is not modelled; the
+  runtime hook must log and return.
 - Guest registers are **memory-resident** in `PPCContext`; every guest
   instruction loads operands from the context and stores results back.
   No register allocation, no optimisation — literal translation.
 - `PPCContext` offsets (Swift preamble): `r[i]=i*8`, `f=256`, `vr=512`,
   `lr=2560`, `ctr=2568`, `cr=2576`, `xer=2580`, `fpscr=2584`,
-  `vscr=2588`, `sr=2592`, `msr=2656`, `res_addr=2664`, `res_val=2672`,
-  `res_valid=2680`.
+  `vscr=2588`, `sr=2592` (`uint32[16]`), `msr=2656` (`uint64`),
+  `res_addr=2664`, `res_val=2672`, `res_valid=2680`.
 
 ## Semantics
 
-Deliberately mirrors `x360/lift.py`, including its conventions:
+Deliberately mirrors `x360/lift.py` / `Translator.swift`, including
+their conventions and documented approximations:
 
 - Rc recording compares the **low 32 bits** of the result, signed,
   against 0 into CR0. CR field writes copy SO from XER.
@@ -71,6 +111,7 @@ Deliberately mirrors `x360/lift.py`, including its conventions:
 - Effective addresses are truncated to 32 bits; guest memory is
   big-endian (`rev`/`rev16` on load/store), except the byte-reversed
   `lwbrx/lhbrx/stwbrx/sthbrx` forms which are little-endian.
+  `lmw/stmw`/`lswi/stswi` wrap each access address at 32 bits.
 - Update forms write the EA back after the access (EA wins if the
   load target is also RA).
 - `bc` BO semantics: BO&16 ignores CR, BO&8 is the expected CR bit
@@ -78,8 +119,23 @@ Deliberately mirrors `x360/lift.py`, including its conventions:
   becomes 0 (otherwise when non-zero). The CTR decrement is
   unconditional when BO&4 is clear.
 - Divide by zero yields 0 (AArch64 behaviour, matching lift.py's guard).
+- Reservations are the single-thread Translator model:
+  `lwarx/ldarx/lbarx/lharx` load BE, set `res_addr`/`res_val`/
+  `res_valid=1`; `stwcx./stdcx./stbcx./sthcx.` store only if
+  `res_valid && res_addr == EA`, always clear `res_valid`, and write
+  CR0 = SO | (ok ? EQ : 0). No cross-thread atomicity is claimed.
+- `mfmsr/mtmsr` move the context `msr`; `mfsr/mtsr` index `sr[ra>>1]`,
+  `mfsrin/mtsrin` index `sr[(r[rb]>>28)&15]`.
+- `mftb` reads host `cntvct_el0` (monotonic; different rate/origin
+  from Translator's synthetic `PPC_TIMEBASE` counter).
+- D3D pack/unpack mirrors Translator's `PPC_HALF_TO_FLOAT` /
+  `PPC_FLOAT_TO_HALF` / `PPC_PACK_D3D` exactly, including Xenos half
+  exponent-31-as-normal, denormal flush to sign, pack mask/shift
+  placement, and the mantissa-trick unpack types. The one divergence:
+  pack lanes use ARM `fcvtzs` (saturates, NaN→0) where the C cast is
+  UB for NaN/out-of-range — same documented divergence as `fctiw`.
 
-## Supported (v2)
+## Supported (v3)
 
 - Integer core v1 (immediate/logic/compare, D/DS/indexed loads-stores,
   rlw*, branches incl. CTR/CR, op31 integer, mfcr, mflr/mtlr/mfctr/mtctr)
@@ -87,7 +143,8 @@ Deliberately mirrors `x360/lift.py`, including its conventions:
   A-form (add/sub/mul/div/sqrt/sel/recip-estimate-as-exact/madd family,
   single via S regs, fused madd), X-form `fcmpu/fcmpo` (CR field
   LT/GT/EQ/FU, no SO), `frsp`, `fctiw(z)/fctid(z)/fcfid` (saturating
-  `fcvtz`), `fneg/fmr/fnabs/fabs`, `mffs/mtfsb0/mtfsb1/mtfsfi`.
+  `fcvtz`), `fneg/fmr/fnabs/fabs`, `mffs/mtfsb0/mtfsb1/mtfsfi`,
+  `mtfsf` (FM-selected FPSCR fields from frb low32), `mcrfs`.
   Rc copies FPSCR top nibble to CR1 only; FPSCR arithmetic/exception
   bits are not modelled (same as `lift.py`). Scalar denormals kept.
 - VMX128/AltiVec: op4 ld/st128 + standard op31 `lvx/stvx/lve*/lvsl/lvsr/
@@ -104,29 +161,31 @@ Deliberately mirrors `x360/lift.py`, including its conventions:
   non-OE), `rld*`, cache ops (host-coherent nops, `dcbz` zeroes),
   indexed-update loads/stores, `ldx/stdx/lwax/ldbrx/stdbrx`, `mtcrf`,
   `mulhd/mulhdu`, `sld/srd/srad/sradi`, `cntlzd`, XER/VRSAVE SPRs.
-
-Deadpool beta-76 (v1) was 3,474,186/3,925,394 native (88%),
-451,208 unsupported (FPU/lfs/stfs/VMX128/lfd/stfd/rld/subfe/dcbt/
-bl-intra/lfsx/addze). v2 implements every one of those categories
-except intra-function `bl` to a non-entry target; the exact v2
-percentage is whatever the next on-device log reports — not claimed
-here.
+- v3 additions: interior `bl`/`bcl` entry wrappers + `x2` dispatch
+  (x2=target at every direct call/tail site), `mfmsr/mtmsr/mfsr/mtsr/
+  mfsrin/mtsrin`, reservations (`lwarx/ldarx/lbarx/lharx`,
+  `stwcx./stdcx./stbcx./sthcx.`), traps (`twi/tdi` TO-evaluated,
+  `tw`/`sc` unconditional, via `_ppc_trap`), `vcmpbfp`/`vcmpbfp128`
+  (dotted CR6 = all-in-bounds ? 2 : 0), `vrlimi128` (all code7
+  variants), `vupkd3d128` types 0–6, `vpkd3d128` (all type/mask/shift
+  combos), `vslo128`/`vsro128`, CR logical ops
+  (`crand/crandc/creqv/crnand/crnor/cror/crorc/crxor`), `mcrf`,
+  `isync` (nop), `lmw/stmw`, `lswi/stswi` (count 0 = 32, regs wrap),
+  `mftb` (`cntvct_el0`).
 
 ## Unsupported — counted + `BRK #0x360` trap, never faked
 
-- `vexptefp/vlogefp` (+128), `vcmpbfp` (+128), `vupkd3d128`,
-  `vpkd3d128`, `vrlimi128`, `vslo128/vsro128`, `mtfsf`, `mcrfs`
+- `vexptefp/vlogefp` (+128), `vupkd3d128` types above 6
 - OE overflow-recording forms — XER OV/SO not modelled
-- Reservations (`lwarx/stwcx.` …), CR logical ops, `tw/twi`, `sc`,
-  privileged/SPRs other than LR/CTR/XER/VRSAVE
-- Intra-function calls to non-entry targets (see `known_entries`)
-- **HLE / runtime**: `_ppc_call_indirect`, import thunks, XAM/kernel
-  services, GPU/D3D, audio — none of that is in this backend. The
-  object only *references* `_ppc_call_indirect` and `_sub_*` symbols;
-  something else must provide them.
+- `lswx/stswx`, privileged `rfi`/tlb/`eciwx`/`ecowx`/`slbie`/`mcrxr`,
+  SPRs other than LR/CTR/XER/VRSAVE (all named where known)
+- **HLE / runtime**: `_ppc_call_indirect`, `_ppc_trap`, import thunks,
+  XAM/kernel services, GPU/D3D, audio — none of that is in this
+  backend. The object only *references* `_ppc_call_indirect`,
+  `_ppc_trap` and `_sub_*` symbols; something else must provide them.
 - **Entry wrappers**: no `_main`/guest-shell entry, no context setup,
   no memory mapping. Linking this object into the guest app and
-  calling the entry `sub_*` is separate work.
+  calling the entry `sub_*` (with `x2 = entry`) is separate work.
 
 ## Mach-O object
 
@@ -137,20 +196,22 @@ here.
   segment name empty, as clang emits for objects)
 - `LC_BUILD_VERSION` iOS 17.0
 - `LC_SYMTAB` / `LC_DYSYMTAB`: defined external `_sub_XXXXXXXX`
-  symbols first, then undefined relocation targets
+  symbols first (functions, then interior-entry wrappers), then
+  undefined relocation targets
 - Relocations: `ARM64_RELOC_BRANCH26` (type 2), `pcrel=1`,
   `length=2`, `extern=1` for every `BL`/`B` site
 
 Tests parse the object back and, when clang + lld are present, link it
-with a stub runtime (`ppc_call_indirect` + `main` referencing a `sub_*`)
-for `arm64-apple-ios17.0` as a link proof. There is no execution test:
+with a stub runtime (`ppc_call_indirect` / `ppc_trap` + `main`
+referencing a `sub_*` and an interior wrapper) for
+`arm64-apple-ios17.0` as a link proof. There is no execution test:
 the code only runs on Apple silicon.
 
 ## Next steps
 
-1. On-device v2 log: exact native % + top unsupported for Deadpool.
-2. Remaining named gaps (exp/log estimates, `vcmpbfp`, D3D pack/unpack,
-   `vrlimi128`, OE, reservations) as counts demand.
+1. On-device v3 log: exact native % + top unsupported for Deadpool.
+2. Remaining named gaps (exp/log estimates, OE, `lswx/stswx`,
+   privileged/SPRs) as counts demand.
 3. Link the object into the guest shell with the HLE/runtime and an
    entry wrapper; only then can Compile go green, and only for titles
    with zero unsupported instructions.
