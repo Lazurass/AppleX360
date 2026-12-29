@@ -783,6 +783,15 @@ struct ContentView: View {
                             // boot-proven, playable:false until a
                             // signed guest boots to its first
                             // stub/crash-diag line.
+                            // Link expectation (beta-100): at
+                            // unsupported == 0 the package MUST
+                            // contain GuestCode.dylib + imports;
+                            // a link/import failure stops the
+                            // package instead of silently
+                            // downgrading to export-only.
+                            var linkExpected = false
+                            var guestCodeLinked = false
+                            var importsWritten = false
                             GuestLinker.clearStaleOutputs()
                             if entryPoint == 0 {
                                 entryPoint = UInt32(
@@ -804,6 +813,7 @@ struct ContentView: View {
                                 if !arm64.topUnsupported.isEmpty {
                                     await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                                 }
+                                linkExpected = arm64.unsupported == 0
                                 await uiLog("[link] proof: \(arm64.relocations) relocs, \(arm64.resolvedRelocations) resolved internal, \(arm64.externalSubSymbols) external sub symbols, \(arm64.runtimeHookRelocations) runtime-hook relocs, text \(arm64.textBytes) bytes, max branch delta \(arm64.maxBranchDelta) bytes, out-of-range \(arm64.outOfRangeRelocations) (docs/LINK.md)")
                                 if arm64.unsupported > 0 {
                                     await uiLog("[link] SKIPPED: \(arm64.unsupported) unsupported instructions — GuestCode.dylib not linked, BRK traps must not ship as linked code; package will be export-only")
@@ -813,7 +823,8 @@ struct ContentView: View {
                                         entry: entryPoint,
                                         imageBase: imageBase) {
                                     case .linked(let linked):
-                                        await uiLog("[link] GuestCode.dylib linked: \(linked.dylibBytes) bytes, dispatch \(linked.dispatchCount), external stubs \(linked.externalStubs), relocs patched \(linked.relocsPatched), max branch delta \(linked.maxBranchDelta) — zero undefined symbols, parse-back verified")
+                                        guestCodeLinked = true
+                                        await uiLog("[link] GuestCode.dylib linked: \(linked.dylibBytes) bytes, dispatch \(linked.dispatchCount), external stubs \(linked.externalStubs), relocs patched \(linked.relocsPatched), trampolines \(linked.trampolines) in \(linked.trampolineIslands) islands, max branch delta \(linked.maxBranchDelta) — zero undefined symbols, parse-back verified")
                                         await uiLog("[compile] Compile stays orange: linked but not boot-proven — playable:false until the signed guest boots to its first stub/crash-diag line. No fake green.")
                                     case .failed(let reason):
                                         await uiLog("[link] FAILED: \(reason) — no GuestCode.dylib, package will be export-only")
@@ -843,6 +854,7 @@ struct ContentView: View {
                                 }
                                 if let count = GuestLinker
                                     .writeImportsBin(records: records) {
+                                    importsWritten = true
                                     await uiLog("[link] imports.bin: \(count) imports (\(hle.functionImports) functions, \(hle.variableImports) variables) -> Documents/imports.bin")
                                 } else {
                                     await uiLog("[link] imports.bin write FAILED — package will have no import table")
@@ -870,6 +882,12 @@ struct ContentView: View {
                             // orange (linked != boot-proven); IPA
                             // is stamped playable:false,
                             // adhoc-export.
+                            if linkExpected
+                                && (!guestCodeLinked
+                                    || !importsWritten) {
+                                await uiStage(6, "stop")
+                                await uiLog("[package] STOP: link expected (unsupported == 0) but GuestCode.dylib linked=\(guestCodeLinked) importsWritten=\(importsWritten) — refusing to package an IPA missing guest code. Fix the [link] failure above; no export-only downgrade.")
+                            } else {
                             await uiLog("[package] starting on-device packaging (\(result.files) extracted game files, \(result.bytes) bytes)…")
                             switch OnDevicePackage.package(
                                 profile: profile, titleID: titleIDHex,
@@ -899,6 +917,7 @@ struct ContentView: View {
                             case .failed(let reason):
                                 await uiStage(6, "stop")
                                 await uiLog("[package] STOP: on-device packaging failed (\(reason)). No fake build.")
+                            }
                             }
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")

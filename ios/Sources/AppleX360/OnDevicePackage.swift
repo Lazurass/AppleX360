@@ -154,6 +154,32 @@ enum OnDevicePackage {
         let dylibBytes = fileSize(dylibSource)
         let linked = dylibBytes > 0
         let importsBytes = fileSize(importsSource)
+        if linked {
+            // A linked package without imports.bin STOPs in the
+            // guest by construction; refuse here instead.
+            guard importsBytes > 0 else {
+                return .failed("GuestCode.dylib present but "
+                               + "imports.bin missing — refusing "
+                               + "to package unbootable guest code")
+            }
+            // Mach-O gate: MH_MAGIC_64 + arm64 + MH_DYLIB, so a
+            // corrupt/truncated file never packages as linked.
+            let header = (try? FileHandle(
+                forReadingFrom: dylibSource))?.readData(ofLength: 16)
+            func le32(_ data: Data, _ at: Int) -> UInt32 {
+                UInt32(data[at]) | UInt32(data[at + 1]) << 8
+                    | UInt32(data[at + 2]) << 16
+                    | UInt32(data[at + 3]) << 24
+            }
+            guard let header, header.count == 16,
+                  le32(header, 0) == 0xFEED_FACF,
+                  le32(header, 4) == 0x0100_000C,
+                  le32(header, 12) == 6 else {
+                return .failed("GuestCode.dylib is not a valid "
+                               + "arm64 MH_DYLIB (\(dylibBytes) "
+                               + "bytes) — refusing to package")
+            }
+        }
 
         // Game data, enumerated (not copied) from
         // Documents/extracted/game/: ZipWriter streams these
@@ -399,6 +425,12 @@ enum OnDevicePackage {
             // ZipWriter (gameExtras), never copied into staging.
             // Clear any GameData the template shipped so nothing
             // stale can shadow an extracted game file.
+            // A template must never ship guest code: clear any
+            // stale Frameworks/GuestCode.dylib so export-only
+            // packages cannot boot a wrong-title dylib and linked
+            // injection cannot collide.
+            try? fm.removeItem(at: app.appendingPathComponent(
+                "Frameworks/GuestCode.dylib"))
             let gameData = app.appendingPathComponent("GameData")
             try? fm.removeItem(at: gameData)
             try fm.createDirectory(at: gameData,

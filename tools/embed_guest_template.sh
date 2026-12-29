@@ -96,7 +96,8 @@ for junk in ("_CodeSignature", "embedded.mobileprovision"):
 # Taint guard: template ships in every builder IPA.
 for root, dirs, files in os.walk(app):
     for name in dirs + files:
-        if name in ("GameData", "basefile.pe", "default.xex") or \
+        if name in ("GameData", "basefile.pe", "default.xex",
+                     "GuestCode.dylib", "imports.bin") or \
                 (name.startswith("lifted-") and name.endswith(".c")):
             stop("game code/data inside template: " +
                  os.path.join(root, name))
