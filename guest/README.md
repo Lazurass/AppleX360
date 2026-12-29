@@ -153,9 +153,16 @@ modelled.
 
 Also in the template:
 
+- Play start screen — title, honest boot status, big Play button
+  (boots bring-up code; status pill + Play again on STOP), Edit
+  layout and Settings. Boot status refreshes while boot runs.
 - Touch controls overlay — Xbox 360 layout (A/B/X/Y, LB/RB, LT/RT,
-  sticks, D-pad, Back/Start/Guide), customizable opacity, edit mode
-  with drag-to-move buttons, layout persisted per game.
+  sticks, D-pad, Back/Start/Guide), customizable opacity, layout
+  editor with drag-to-move every control (sticks/triggers too,
+  offsets accumulate across drags, Reset/Done), layout persisted
+  per game. The flat-image loader copies a section's present raw
+  prefix and zero-fills a truncated tail (Deadpool .reloc runs
+  past EOF in basefile.pe; rejecting it was boot code -5).
 - Graphics settings — resolution scale, FPS cap, MSAA, texture
   filtering; persisted per game (`GameSettings`, UserDefaults JSON).
 - Controller support — GameController framework (MFi / Xbox /

@@ -179,9 +179,28 @@ enum GuestRuntime {
                 if (span == 0) continue;
                 applex360_commit(base, s->va, span);
                 if (s->raw_size == 0) continue;
-                if ((size_t)s->raw_offset + s->raw_size > image_size)
-                    applex360_fatal("section past end of image", s->va);
-                memcpy(base + s->va, image + s->raw_offset, s->raw_size);
+                /* basefile.pe is the XEX-loaded flat image: a
+                 * section (Deadpool .reloc) can start inside it
+                 * while its declared raw size runs past EOF.
+                 * Copy the present prefix; the committed tail
+                 * stays zero. Raw data starting entirely past
+                 * EOF is still fatal. */
+                if ((size_t)s->raw_offset > image_size)
+                    applex360_fatal("section raw data past end of image",
+                                    s->va);
+                {
+                    size_t copy_size = s->raw_size;
+                    if ((size_t)s->raw_offset + copy_size > image_size)
+                        copy_size = image_size - s->raw_offset;
+                    memcpy(base + s->va, image + s->raw_offset,
+                           copy_size);
+                    if (copy_size < s->raw_size)
+                        fprintf(stderr, "[applex360] section %s raw "
+                                        "data truncated in flat image: "
+                                        "copied %zu of %u bytes, tail "
+                                        "zero-filled\\n",
+                                s->name, copy_size, s->raw_size);
+                }
             }
         }
 

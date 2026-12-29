@@ -14,6 +14,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -134,3 +135,124 @@ class RuntimeContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FlatImageBoot(unittest.TestCase):
+    """Deadpool beta-80 boot -5 regression.
+
+    basefile.pe is the XEX-loaded flat image. Its .reloc section
+    starts inside the 24,477,696-byte image while the declared raw
+    size runs past EOF; the guest runtime rejected the whole PE
+    (AX360RT_ERR_IMAGE=-5) before dispatching any guest code. The
+    loader must copy the present raw prefix and zero-fill the tail.
+    """
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_truncated_reloc_section_boots(self):
+        image_base = 0x82000000
+        entry_rva = 0x1000
+        # Flat image: headers + .text at RVA 0x1000, .reloc raw data
+        # starts at RVA/file offset 0x2000 but only 0x800 of its
+        # declared 0x10000 raw bytes are present before EOF.
+        image = bytearray(0x2800)
+        image[0:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, 0x80)
+        pe = 0x80
+        image[pe:pe + 4] = b"PE\0\0"
+        struct.pack_into("<HH", image, pe + 4, 0x01F2, 2)
+        struct.pack_into("<H", image, pe + 20, 224)
+        opt = pe + 24
+        struct.pack_into("<H", image, opt, 0x10B)
+        struct.pack_into("<I", image, opt + 16, entry_rva)
+        struct.pack_into("<I", image, opt + 28, image_base)
+        struct.pack_into("<I", image, opt + 60, 0x1000)
+        sections = [
+            (b".text", 0x100, 0x1000, 0x100, 0x1000),
+            (b".reloc", 0x10000, 0x2000, 0x10000, 0x2000),
+        ]
+        for i, (name, vsize, va, raw_size, raw_ptr) in enumerate(sections):
+            off = opt + 224 + i * 40
+            image[off:off + len(name)] = name
+            struct.pack_into("<IIII", image, off + 8,
+                             vsize, va, raw_size, raw_ptr)
+        image[0x2000] = 0xA5       # present .reloc prefix byte
+        image[0x27FF] = 0x5A       # last byte before EOF
+
+        guest_code = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
+    (void)target;
+    ctx->r[3] = (base[0x82002000] == 0xA5
+                 && base[0x820027FF] == 0x5A
+                 && base[0x82002800] == 0
+                 && base[0x8200FFFF] == 0) ? 42 : 7;
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 1, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[1] = {
+    { 0x82001000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    (void)h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase)
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry
+                       - (uintptr_t)info.dli_fbase);
+}
+"""
+        harness = r"""
+#include "ax360rt.h"
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "rb");
+    static uint8_t image[65536];
+    size_t size;
+    int rc;
+    if (!f) return 90;
+    size = fread(image, 1, sizeof(image), f);
+    fclose(f);
+    rc = ax360rt_boot(image, size, argv[2], argv[3]);
+    printf("BOOT_RC=%d ERROR=%s\n", rc, ax360rt_last_error());
+    return rc == 0 ? 0 : 1;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "basefile.pe").write_bytes(image)
+            (td / "imports.bin").write_bytes(
+                struct.pack("<4s7I", b"AXIM", 1, 0, 32, 32, 0, 0, 0))
+            (td / "guest.c").write_text(guest_code)
+            (td / "main.c").write_text(harness)
+            dylib = td / "GuestCode.dylib"
+            proc = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-shared",
+                 "-fPIC", "-I", str(RUNTIME_DIR),
+                 str(td / "guest.c"), "-o", str(dylib), "-ldl"],
+                capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr[-2000:]
+            exe = td / "boot-test"
+            proc = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra",
+                 "-I", str(RUNTIME_DIR), str(td / "main.c"),
+                 str(RUNTIME_DIR / "ax360rt_runtime.c"),
+                 str(RUNTIME_DIR / "ax360rt_hle.c"),
+                 "-o", str(exe), "-ldl", "-lpthread", "-lm"],
+                capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stderr[-3000:]
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30)
+            assert proc.returncode == 0, proc.stdout + proc.stderr[-3000:]
+            assert "BOOT_RC=0" in proc.stdout, proc.stdout
+            assert "guest entry returned r3=0x0000002a" \
+                in proc.stderr, proc.stderr[-3000:]
+            assert "section .reloc raw data truncated" in proc.stderr

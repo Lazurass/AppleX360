@@ -46,6 +46,7 @@ typedef struct {
     uint32_t span;       /* max(virtualSize, rawSize) */
     uint32_t raw_offset;
     uint32_t raw_size;
+    uint32_t copy_size; /* raw bytes actually present in image */
 } Ax360Section;
 static Ax360Section ax360rt_sections[AX360RT_MAX_SECTIONS];
 static size_t ax360rt_section_count;
@@ -384,9 +385,19 @@ static int ax360rt_parse_pe(const uint8_t *image, size_t size,
         d->span = vsize > d->raw_size ? vsize : d->raw_size;
         if (d->span && (uint64_t)d->va + d->span > 0x100000000ull)
             return -1;
-        if (d->raw_size
-            && (uint64_t)d->raw_offset + d->raw_size > size)
-            return -1;
+        /* basefile.pe is the XEX-loaded flat image, not a
+         * file-layout PE: Deadpool's .reloc section starts inside
+         * the 24,477,696-byte image but its declared raw size runs
+         * well past EOF (relocations are not part of the loaded
+         * image tail). Rejecting that made boot fail -5 before any
+         * guest code ran. Copy the raw prefix that is present and
+         * leave the rest of the committed span zero, exactly like
+         * a virtual-size/BSS tail. A section whose raw data starts
+         * entirely past EOF is still malformed and fails loudly. */
+        if (d->raw_size && d->raw_offset > size) return -1;
+        d->copy_size = d->raw_size;
+        if ((uint64_t)d->raw_offset + d->copy_size > size)
+            d->copy_size = (uint32_t)(size - d->raw_offset);
     }
     return 0;
 }
@@ -419,8 +430,14 @@ static int ax360rt_load_image(uint8_t *base, const uint8_t *image,
         const Ax360Section *s = &ax360rt_sections[i];
         if (s->span == 0) continue;
         if (ax360rt_commit(base, s->va, s->span) != 0) return -1;
-        if (s->raw_size)
-            memcpy(base + s->va, image + s->raw_offset, s->raw_size);
+        if (s->copy_size)
+            memcpy(base + s->va, image + s->raw_offset,
+                   s->copy_size);
+        if (s->copy_size < s->raw_size)
+            fprintf(stderr, "[applex360] boot: section %s raw data "
+                            "truncated in flat image: copied %u of "
+                            "%u bytes, tail zero-filled\n",
+                    s->name, s->copy_size, s->raw_size);
     }
     return 0;
 }

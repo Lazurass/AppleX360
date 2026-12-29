@@ -134,6 +134,9 @@ enum GuestBoot {
             let dylibPath = dylibURL.path
             let importsPath = imports.path
             lock.lock(); started = true; lock.unlock()
+            record("Booting guest via GuestCode.dylib (bring-up) — "
+                   + "crash diag / loud stub is the expected first "
+                   + "evidence. playable:false")
             Thread.detachNewThread {
                 let code = image.withUnsafeBytes { raw -> Int32 in
                     guard let base = raw.baseAddress?
@@ -150,6 +153,7 @@ enum GuestBoot {
                     record("Guest entry returned (boot code 0) — "
                            + "bring-up only, playable:false")
                 } else {
+                    lock.lock(); started = false; lock.unlock()
                     let detail = ax360rtLastError()
                         .map { String(cString: $0) } ?? ""
                     record("STOP: ax360rt_boot code \(code)"
@@ -163,12 +167,17 @@ enum GuestBoot {
 
         if let macBoot = macBootSymbol {
             lock.lock(); started = true; lock.unlock()
+            record("Booting Mac-linked guest (bring-up) — crash "
+                   + "diag / loud stub is the expected first evidence.")
             Thread.detachNewThread {
                 let code = image.withUnsafeBytes { raw -> Int32 in
                     guard let base = raw.baseAddress?
                         .assumingMemoryBound(to: UInt8.self)
                     else { return -8 }
                     return macBoot(base, image.count)
+                }
+                if code != 0 {
+                    lock.lock(); started = false; lock.unlock()
                 }
                 record("Mac-route guest boot returned code \(code) "
                        + "— bring-up only, playable:false")
