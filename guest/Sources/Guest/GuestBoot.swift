@@ -247,3 +247,5 @@ enum GuestBoot {
             + "No fake boot."
     }
 }
+
+// SIGTRAP/BRK crash recovery: see ax360rt_runtime.c.
