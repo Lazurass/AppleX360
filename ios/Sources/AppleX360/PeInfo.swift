@@ -31,9 +31,13 @@ enum PeInfo {
             let o = optional + optionalSize + i * 40
             guard o + 40 <= b.count else { break }
             let name = String(bytes: b[o..<(o + 8)].filter { $0 != 0 }, encoding: .ascii) ?? "?"
+            // basefile.pe is the XEX memory image: a section's
+            // bytes sit at its virtual address. The header's raw
+            // pointer is the old file layout (Deadpool .text is off
+            // by 0x5C00), so it must not be used.
             sections.append(Section(name: name, virtualSize: le32(o + 8),
                                     virtualAddress: le32(o + 12), rawSize: le32(o + 16),
-                                    rawPointer: le32(o + 20), characteristics: le32(o + 36)))
+                                    rawPointer: le32(o + 12), characteristics: le32(o + 36)))
         }
         return Info(machine: machine, sectionCount: count, entryRVA: entry,
                     imageBase: base, sections: sections)

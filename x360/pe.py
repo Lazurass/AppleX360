@@ -6,6 +6,11 @@ guest code) with little-endian PE headers, typically loaded at
 0x82000000.  Section ``virtual_address`` values are RVAs; guest
 addresses are ``image_base + rva``.
 
+``basefile.pe`` is the XEX-loaded flat memory image, not the PE's
+original file layout: a section's bytes sit at its RVA.  The header's
+PointerToRawData is stale file-layout metadata (Deadpool ``.text`` is
+off by 0x5C00) and must never be used to locate section bytes.
+
 Function boundaries come from ``.pdata``: an array of 8-byte
 IMAGE_CE_RUNTIME_FUNCTION entries, both words big-endian (guest order,
 unlike the PE headers):
@@ -42,6 +47,8 @@ class Section:
     virtual_size: int
     virtual_address: int  # RVA
     raw_size: int
+    # Offset of the section bytes inside flat basefile.pe.  This is
+    # always virtual_address, NOT the header PointerToRawData.
     raw_pointer: int
     characteristics: int
 
@@ -246,10 +253,12 @@ def parse_pe(data: bytes) -> PeImage:
         if off + 40 > len(data):
             raise PeError("truncated section table")
         name = data[off:off + 8].split(b"\0")[0].decode("ascii", "replace")
-        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from(
+        vsize, vaddr, raw_size, _file_raw_ptr = struct.unpack_from(
             "<IIII", data, off + 8)
         (characteristics,) = struct.unpack_from("<I", data, off + 36)
-        sections.append(Section(name, vsize, vaddr, raw_size, raw_ptr,
+        # Flat XEX image: bytes sit at the RVA.  _file_raw_ptr is
+        # the old file layout and points at the wrong bytes.
+        sections.append(Section(name, vsize, vaddr, raw_size, vaddr,
                                 characteristics))
     return PeImage(data=data, machine=machine, image_base=image_base,
                    entry_rva=entry_rva, size_of_image=size_of_image,

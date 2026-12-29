@@ -189,8 +189,8 @@ class FlatImageBoot(unittest.TestCase):
         struct.pack_into("<I", image, opt + 28, image_base)
         struct.pack_into("<I", image, opt + 60, 0x1000)
         sections = [
-            (b".text", 0x100, 0x1000, 0x100, 0x1000),
-            (b".reloc", 0x10000, 0x2000, 0x10000, 0x2000),
+            (b".text", 0x100, 0x1000, 0x100, 0x400),  # raw_ptr stale
+            (b".reloc", 0x10000, 0x2000, 0x10000, 0x600),  # raw_ptr stale
         ]
         for i, (name, vsize, va, raw_size, raw_ptr) in enumerate(sections):
             off = opt + 224 + i * 40
@@ -296,8 +296,8 @@ def _flat_image():
     struct.pack_into("<I", image, opt + 28, 0x82000000)
     struct.pack_into("<I", image, opt + 60, 0x1000)
     for i, (name, vsize, va, raw_size, raw_ptr) in enumerate([
-            (b".text", 0x100, 0x1000, 0x100, 0x1000),
-            (b".reloc", 0x10000, 0x2000, 0x10000, 0x2000)]):
+            (b".text", 0x100, 0x1000, 0x100, 0x400),  # raw_ptr stale
+            (b".reloc", 0x10000, 0x2000, 0x10000, 0x600)]):  # raw_ptr stale
         off = opt + 224 + i * 40
         image[off:off + len(name)] = name
         struct.pack_into("<IIII", image, off + 8,

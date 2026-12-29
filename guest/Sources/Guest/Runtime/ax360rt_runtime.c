@@ -1012,7 +1012,9 @@ static int ax360rt_parse_pe(const uint8_t *image, size_t size,
         d->name[8] = '\0';
         d->va = out->image_base + ax360rt_le32(s + 12);
         d->raw_size = ax360rt_le32(s + 16);
-        d->raw_offset = ax360rt_le32(s + 20);
+        /* Flat XEX image: bytes sit at the RVA, not at the
+         * header's file-layout raw pointer. */
+        d->raw_offset = ax360rt_le32(s + 12);
         d->span = vsize > d->raw_size ? vsize : d->raw_size;
         if (d->span && (uint64_t)d->va + d->span > 0x100000000ull)
             return -1;

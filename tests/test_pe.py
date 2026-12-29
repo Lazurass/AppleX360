@@ -38,8 +38,12 @@ def build_pe(text_words=TEXT_WORDS, pdata_entries=None):
 
     pe_off = 0x80
     optional_size = 224
-    header_size = 0x200
-    data = bytearray(0x600)
+    # Flat XEX-loaded image: section bytes live at their RVA
+    # (.text 0x1000, .pdata 0x2000).  The header PointerToRawData
+    # values below (0x200/0x400) are deliberately the stale file
+    # layout, like Deadpool's 0x5C00-off .text; parsers must
+    # ignore them or every function reads the wrong bytes.
+    data = bytearray(0x3000)
     data[0:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, pe_off)
     data[pe_off:pe_off + 4] = b"PE\0\0"
@@ -59,8 +63,8 @@ def build_pe(text_words=TEXT_WORDS, pdata_entries=None):
         data[off:off + len(name)] = name
         struct.pack_into("<IIII", data, off + 8, vsize, vaddr, raw, raw_ptr)
         struct.pack_into("<I", data, off + 36, chars)
-    data[0x200:0x200 + len(text)] = text
-    data[0x400:0x400 + len(pdata)] = pdata
+    data[TEXT_RVA:TEXT_RVA + len(text)] = text
+    data[PDATA_RVA:PDATA_RVA + len(pdata)] = pdata
     return bytes(data)
 
 
@@ -74,6 +78,10 @@ class PeParseTests(unittest.TestCase):
                          [".text", ".pdata"])
         self.assertTrue(image.section(".text").is_code)
         self.assertFalse(image.section(".pdata").is_code)
+        # Flat image: raw_pointer is the RVA, never the header's
+        # stale file-layout PointerToRawData (0x200/0x400 here).
+        self.assertEqual(image.section(".text").raw_pointer, TEXT_RVA)
+        self.assertEqual(image.section(".pdata").raw_pointer, PDATA_RVA)
 
     def test_rejects_non_pe(self):
         with self.assertRaises(PeError):
