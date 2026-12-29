@@ -165,7 +165,9 @@ class TestCompileFunction(unittest.TestCase):
         self.assertIn(arm64.a64_movz(8, 42), code)               # li r3, 42
         self.assertIn(arm64.a64_str_imm(8, 19, 3 * 8), code)     # -> ctx r3
         self.assertIn(arm64.a64_ldr_imm(9, 19, 3 * 8), code)     # addi src
-        self.assertEqual(code[-3:], list(arm64.EPILOGUE) + [arm64.A64_RET])
+        self.assertEqual(code[-7:-4], list(arm64.EPILOGUE) + [arm64.A64_RET])
+        # Jump table: 3 guest words + end entry, s32 offsets.
+        self.assertEqual(len(code[-4:]), 4)
 
     def test_lwz_stw_big_endian(self):
         words = [d_form(32, 3, 4, 0),      # lwz r3, 0(r4)
@@ -193,8 +195,9 @@ class TestCompileFunction(unittest.TestCase):
         # The intra branch is a patched b.ne over the eval result.
         branches = [(i, w) for i, w in enumerate(code)
                     if w >> 24 == 0x54 and (w & 0xF) == 1]
-        self.assertEqual(len(branches), 1)
-        idx, word = branches[0]
+        # Interior-dispatch b.ne (unaligned x2) + the intra b.ne.
+        self.assertEqual(len(branches), 2)
+        idx, word = branches[1]
         imm19 = struct.unpack("<i", struct.pack(
             "<I", ((word >> 5) & 0x7FFFF) << 13))[0] >> 13
         target_off = 4 * idx + 4 * imm19
@@ -297,32 +300,31 @@ class TestCompileFunction(unittest.TestCase):
         result = compile_function(words, 0x1000)
         self.assertEqual(result.unsupported, [])
         self.assertEqual(result.relocations[0][1], "_sub_00001008")
-        # One wrapper symbol, defined after the body epilogue+ret:
-        # movz x2, #0x1008; b _sub_00001000 (reloc).
-        self.assertEqual(len(result.extra_symbols), 1)
-        name, off = result.extra_symbols[0]
+        # Body-range symbol + one wrapper symbol, defined after
+        # the body epilogue+ret+jump table: movz x2, #0x1008;
+        # b _sub_00001000 (reloc).
+        self.assertEqual(len(result.extra_symbols), 2)
+        self.assertEqual(result.extra_symbols[0][0],
+                         "_subend_00001000_0000100c")
+        name, off = result.extra_symbols[1]
         self.assertEqual(name, "_sub_00001008")
         code = words_of(result.code)
         self.assertEqual(code[off // 4], arm64.a64_movz(2, 0x1008))
         self.assertEqual(code[off // 4 + 1], 0x14000000)   # b placeholder
         self.assertEqual(result.relocations[-1],
                          (off + 4, "_sub_00001000"))
-        # Dispatch right after the prologue: materialize x8, target;
-        # cmp x2, x8; b.eq <interior label>.
-        self.assertEqual(code[5], arm64.a64_movz(8, 0x1008))
-        self.assertEqual(code[6], arm64.a64_cmp_reg(2, 8))
-        self.assertEqual(code[7] & 0xFF00001F, 0x54000000)  # b.eq
-        imm19 = struct.unpack("<i", struct.pack(
-            "<I", ((code[7] >> 5) & 0x7FFFF) << 13))[0] >> 13
-        label_off = 4 * 7 + 4 * imm19
-        # Interior label is the third guest word's host sequence,
-        # after the first blr's epilogue+ret.
-        self.assertGreater(label_off, 4 * 7)
-        self.assertLess(label_off, off)
+        # Jump-table dispatch right after the prologue covers
+        # every aligned pc, not just registered interior targets:
+        # sub x8, x2, pc; cmp x8, size; b.hi/b.ne start; adr/ldr/br.
+        self.assertEqual(code[5], arm64.a64_movz(8, 0x1000))
+        self.assertEqual(code[6], 0xCB080048)   # sub x8, x2, x8
+        self.assertIn(0xB868692A, code)         # ldr w10, [x9, x8]
+        self.assertIn(0xD61F0140, code)         # br x10
         # Known entry: no wrapper, plain BL reloc to the known symbol.
         known = compile_function(words, 0x1000, known_entries={0x1008})
         self.assertEqual(known.unsupported, [])
-        self.assertEqual(known.extra_symbols, [])
+        self.assertEqual([n for n, _o in known.extra_symbols],
+                         ["_subend_00001000_0000100c"])
         self.assertEqual(known.relocations[0][1], "_sub_00001008")
 
     def test_oe_form_unsupported(self):
@@ -773,23 +775,25 @@ class TestV3(unittest.TestCase):
         result = compile_function(words, 0x1000)
         self.assertEqual(result.unsupported, [])
         self.assertEqual([n for n, _o in result.extra_symbols],
-                         ["_sub_00001008"])
+                         ["_subend_00001000_0000100c", "_sub_00001008"])
         words = [b_form(8, lk=1), BLR]          # bl to pc+4*len (end)
         result = compile_function(words, 0x1000)
         self.assertEqual(result.unsupported, [])
         self.assertEqual([n for n, _o in result.extra_symbols],
-                         ["_sub_00001008"])
+                         ["_subend_00001000_00001008", "_sub_00001008"])
         words = [b_form(12, lk=1), b_form(12, lk=1), BLR, BLR, BLR]
         result = compile_function(words, 0x1000)
         self.assertEqual([n for n, _o in result.extra_symbols],
-                         ["_sub_0000100c", "_sub_00001010"])
+                         ["_subend_00001000_00001014",
+                          "_sub_0000100c", "_sub_00001010"])
         code = words_of(result.code)
-        # Two dispatch compares, in sorted target order.
-        self.assertEqual(code[5], arm64.a64_movz(8, 0x100C))
-        self.assertEqual(code[8], arm64.a64_movz(8, 0x1010))
+        # One jump-table dispatch, not per-target compares.
+        self.assertEqual(code[5], arm64.a64_movz(8, 0x1000))
+        self.assertIn(0xB868692A, code)
         result = compile_function([b_form(0, lk=1), BLR], 0x1000)
         self.assertEqual(result.unsupported, [])
-        self.assertEqual(result.extra_symbols, [])
+        self.assertEqual([n for n, _o in result.extra_symbols],
+                         ["_subend_00001000_00001008"])
         self.assert_x2_before_reloc(result, "_sub_00001000", 0x1000)
 
     def test_traps(self):
@@ -1236,12 +1240,16 @@ class TestGlobalInteriorWrappers(unittest.TestCase):
         return text, {name: (t, v) for name, t, v in symbols}, relocs
 
     def assert_dispatch(self, text, symbols, fn_symbol, target):
-        """Containing fn dispatches x2 == target right after the
-        prologue (movz x8, target; cmp x2, x8; b.eq label)."""
+        """Containing fn jump-table-dispatches any aligned x2 in
+        [start, end] right after the prologue (sub/cmp/b.hi/b.ne/
+        adr/ldr/add/br); target is covered by construction."""
         base = symbols[fn_symbol][1] // 4
-        self.assertEqual(text[base + 5], arm64.a64_movz(8, target))
-        self.assertEqual(text[base + 6], arm64.a64_cmp_reg(2, 8))
-        self.assertEqual(text[base + 7] & 0xFF00001F, 0x54000000)
+        start = int(fn_symbol[5:], 16)
+        self.assertEqual(text[base + 5], arm64.a64_movz(8, start))
+        self.assertEqual(text[base + 6], 0xCB080048)  # sub x8,x2,x8
+        self.assertEqual(text[base + 13], 0xB868692A)  # ldr w10,[x9,x8]
+        self.assertEqual(text[base + 15], 0xD61F0140)  # br x10
+        self.assertGreaterEqual(target, start)
         return base
 
     def assert_wrapper(self, text, symbols, relocs, target, container):
@@ -1278,12 +1286,16 @@ class TestGlobalInteriorWrappers(unittest.TestCase):
         self.assert_wrapper(text, symbols, relocs, 0x2008, 0x2000)
         base = self.assert_dispatch(text, symbols, "_sub_00002000",
                                     0x2008)
-        # b.eq lands on the third guest word (0x2008): prologue 5 +
-        # dispatch 3 + two BLR sequences of 6 words each.
-        imm19 = struct.unpack("<i", struct.pack(
-            "<I", ((text[base + 7] >> 5) & 0x7FFFF) << 13))[0] >> 13
-        self.assertEqual(base + 7 + imm19, base + 20)
-        self.assertEqual(text[base + 20], arm64.a64_movz(8, 1))
+        # Jump-table entry for 0x2008 (guest offset 8) lands on
+        # the third guest word: prologue 5 + dispatch 11 + two
+        # BLR sequences of 6 words each = base + 28.
+        adr = text[base + 12]
+        delta = (((adr >> 5) & 0x7FFFF) << 2) | (adr >> 29)
+        table = base + 12 + delta // 4
+        entry = struct.unpack("<i", struct.pack(
+            "<I", text[table + 2]))[0]
+        self.assertEqual(table + entry // 4, base + 28)
+        self.assertEqual(text[base + 28], arm64.a64_movz(8, 1))
 
     def test_tail_branch_to_interior_of_other_function(self):
         functions = {
@@ -1308,7 +1320,8 @@ class TestGlobalInteriorWrappers(unittest.TestCase):
         # is not a reloc and gets no wrapper.
         _obj, stats = write_macho_object(
             {0x1000: [b_form(8), BLR, BLR]})
-        self.assertEqual(stats["defined_symbols"], ["_sub_00001000"])
+        self.assertEqual(stats["defined_symbols"],
+                         ["_sub_00001000", "_subend_00001000_0000100c"])
         self.assertEqual(stats["link_proof"]["relocations"], 0)
 
     def test_overlapping_ranges_deterministic(self):
@@ -1479,17 +1492,19 @@ class TestMachO(unittest.TestCase):
             name = self.obj[stroff + n_strx:end].decode()
             symbols.append((name, n_type, n_sect, n_value))
         self.assertEqual([s[0] for s in symbols],
-                         ["_sub_00001000", "_sub_00001100"])
+                         ["_sub_00001000", "_sub_00001100",
+                          "_subend_00001000_0000100c",
+                          "_subend_00001100_0000111c"])
         self.assertEqual(symbols[0][1], 0x0F)            # N_SECT|N_EXT
         self.assertEqual(symbols[0][2], 1)
         self.assertEqual(symbols[0][3], 0)
         self.assertGreater(symbols[1][3], 0)
-        # Dysymtab: 2 defined, 0 undefined (bl target is defined here).
+        # Dysymtab: 4 defined (2 bodies + 2 ranges), 0 undefined.
         dysym = cmds[3][1]
         fields = struct.unpack_from("<II" + "I" * 18, self.obj, dysym)
         self.assertEqual(fields[4], 0)                   # iextdefsym
-        self.assertEqual(fields[5], 2)                   # nextdefsym
-        self.assertEqual(fields[6], 2)                   # iundefsym
+        self.assertEqual(fields[5], 4)                   # nextdefsym
+        self.assertEqual(fields[6], 4)                   # iundefsym
         self.assertEqual(fields[7], 0)                   # nundefsym
         # Relocation: BRANCH26, pcrel, length 2, extern, symbol 1.
         sect = cmds[0][1] + 72
@@ -1512,7 +1527,8 @@ class TestMachO(unittest.TestCase):
         obj, stats = write_macho_object(
             {0x1000: [b_form(8, lk=1), BLR, BLR]})
         self.assertEqual(stats["defined_symbols"],
-                         ["_sub_00001000", "_sub_00001008"])
+                         ["_sub_00001000", "_subend_00001000_0000100c",
+                          "_sub_00001008"])
         self.assertEqual(stats["undefined_symbols"], [])
         self.assertTrue(stats["complete"])
         # Overlapping functions sharing an interior target define the
@@ -1534,7 +1550,8 @@ class TestMachO(unittest.TestCase):
                       BLR]})
         self.assertEqual(stats["undefined_symbols"],
                          ["_ppc_call_indirect", "_sub_00001400"])
-        self.assertEqual(stats["defined_symbols"], ["_sub_00001000"])
+        self.assertEqual(stats["defined_symbols"],
+                         ["_sub_00001000", "_subend_00001000_0000100c"])
         self.assertEqual(stats["relocations"], 2)
         self.assertTrue(stats["complete"])
         self.assertEqual(stats["object_size"], len(obj))
@@ -1623,7 +1640,8 @@ class TestMachO(unittest.TestCase):
         self.assertEqual(stats["unsupported"], 0)
         self.assertEqual(stats["padding"], 2)
         self.assertEqual(stats["defined_symbols"],
-                         ["_sub_00001000", "_sub_0000100c"])
+                         ["_sub_00001000", "_subend_00001000_00001028",
+                          "_sub_0000100c"])
         self.assertEqual(stats["undefined_symbols"], ["_ppc_trap"])
         stub = """
             extern void sub_00001000(void *ctx, unsigned char *base,

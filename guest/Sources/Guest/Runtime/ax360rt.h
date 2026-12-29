@@ -166,7 +166,7 @@ typedef struct {
 
 typedef struct {
     uint32_t guestAddr;
-    uint32_t reserved;
+    uint32_t endGuestAddr;  /* body end for range dispatch, 0=wrapper */
     uint64_t textOffset;    /* from dylib mach-header base */
 } AppleX360DispatchEntry;
 

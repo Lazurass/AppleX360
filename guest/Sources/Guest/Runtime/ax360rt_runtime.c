@@ -56,6 +56,7 @@ static uint32_t ax360rt_image_base;
 static uint32_t ax360rt_entry;
 static const AppleX360DispatchEntry *ax360rt_dispatch;
 static uint32_t ax360rt_dispatch_count;
+static uint32_t ax360rt_max_body_size;
 static uintptr_t ax360rt_dylib_base;
 static int ax360rt_boot_state; /* 0 idle, 1 booting/booted/poisoned */
 static char ax360rt_error[1024];
@@ -903,6 +904,51 @@ void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
         fn(ctx, base, target);
         return;
     }
+    /* Range dispatch (beta-99): a computed/runtime-built
+     * function pointer can land inside a translated body
+     * (base+0x1c alternate entry) without ever being a static
+     * discovery candidate, so it has no exact dispatch row.
+     * Bodies dispatch on x2 via a jump table covering every
+     * aligned pc in [guestAddr, endGuestAddr]; route the miss
+     * to the smallest containing body. Anything else stays a
+     * loud fatal -- never a nearest-entry guess. */
+    if ((target & 3) == 0 && ax360rt_dispatch_count) {
+        size_t lo = 0, hi = ax360rt_dispatch_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (ax360rt_dispatch[mid].guestAddr <= target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        /* Walk back over entries that could contain target;
+         * bounded so a pathological table cannot spin here.
+         * Bodies are <= 64KiB clusters / .pdata ranges, but a
+         * large .pdata body can span many wrapper rows. */
+        size_t best = (size_t)-1;
+        uint32_t best_size = 0xFFFFFFFFu;
+        size_t i = lo;
+        while (i > 0) {
+            const AppleX360DispatchEntry *e =
+                &ax360rt_dispatch[--i];
+            /* No earlier body can reach target once starts are
+             * more than the largest body size below it. */
+            if (target - e->guestAddr > ax360rt_max_body_size)
+                break;
+            if (e->endGuestAddr > e->guestAddr
+                && target <= e->endGuestAddr
+                && e->endGuestAddr - e->guestAddr < best_size) {
+                best = i;
+                best_size = e->endGuestAddr - e->guestAddr;
+            }
+        }
+        if (best != (size_t)-1) {
+            fn = (AppleX360NativeSub)(ax360rt_dylib_base
+                 + (uintptr_t)ax360rt_dispatch[best].textOffset);
+            fn(ctx, base, target);
+            return;
+        }
+    }
     ax360rt_fatal("indirect call to untranslated target", target);
 }
 
@@ -1326,6 +1372,9 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         const AppleX360DispatchEntry *e = &ax360rt_dispatch[i];
         if (e->textOffset == 0
             || e->textOffset > AX360RT_MAX_TEXT_OFFSET
+            || (e->endGuestAddr
+                && (e->endGuestAddr <= e->guestAddr
+                    || (e->endGuestAddr & 3)))
             || (i && e->guestAddr
                          <= ax360rt_dispatch[i - 1].guestAddr)) {
             __atomic_store_n(&ax360rt_boot_state, 0,
@@ -1337,6 +1386,15 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                                 i, e->guestAddr,
                                 (unsigned long long)e->textOffset);
         }
+    }
+    ax360rt_max_body_size = 0;
+    for (i = 0; i < ax360rt_dispatch_count; i++) {
+        const AppleX360DispatchEntry *e = &ax360rt_dispatch[i];
+        if (e->endGuestAddr > e->guestAddr
+            && e->endGuestAddr - e->guestAddr
+                   > ax360rt_max_body_size)
+            ax360rt_max_body_size =
+                e->endGuestAddr - e->guestAddr;
     }
     if (!ax360rt_dispatch_lookup(pe.entry)) {
         __atomic_store_n(&ax360rt_boot_state, 0, __ATOMIC_RELEASE);

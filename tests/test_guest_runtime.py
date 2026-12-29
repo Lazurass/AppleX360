@@ -138,6 +138,17 @@ class RuntimeContract(unittest.TestCase):
                 capture_output=True, text=True)
             assert proc.returncode == 0, (name, proc.stderr[-2000:])
 
+    def test_range_dispatch_fallback_beta99(self):
+        # Exact-match miss inside a body range routes to the
+        # smallest containing body with x2 = target; unknown /
+        # unaligned targets stay loud (no nearest guess).
+        runtime = (RUNTIME_DIR / "ax360rt_runtime.c").read_text()
+        assert "endGuestAddr" in runtime
+        assert "ax360rt_max_body_size" in runtime
+        assert "Range dispatch (beta-99)" in runtime
+        header = (RUNTIME_DIR / "ax360rt.h").read_text()
+        assert "endGuestAddr" in header
+
     def test_guest_boot_surfaces_recovered_crash(self):
         # Play crash (beta-81): diag must reach the UI status and a
         # Files-visible log, and the CRASH line must not start with

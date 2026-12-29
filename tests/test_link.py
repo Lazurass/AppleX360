@@ -221,6 +221,42 @@ class TestLinkFromBackend(unittest.TestCase):
         self.assertGreater(stats["relocs_patched"], 0)
 
 
+    def test_range_dispatch_body_end_beta99(self):
+        # Beta-99: indirect call to 0x824cf280, interior +0x1c of
+        # sub_824cf264, never a direct-branch/data-pointer
+        # candidate, so no exact dispatch row exists. The body
+        # row must carry its end so the runtime range-dispatches
+        # the miss into the body's jump table instead of fataling.
+        blr = 0x4E800020
+        li_r3_42 = 14 << 26 | 3 << 21 | 42
+        words = [blr] * 16
+        words[7] = li_r3_42          # 0x824cf264 + 0x1c
+        words[8] = blr
+        obj, _stats = write_macho_object({0x824CF264: words})
+        dylib, _stats = link_object(obj, 0x824CF264, 0x82000000)
+        parsed = parse_dylib(dylib)
+        dispatch = {g: (end, t) for g, end, t in parsed["dispatch"]}
+        self.assertNotIn(0x824CF280, dispatch)   # unregistered
+        end, text_off = dispatch[0x824CF264]
+        self.assertEqual(end, 0x824CF264 + 0x40)
+        # Jump table in the body: adr at +12 words (prologue 5 +
+        # dispatch; movz/movk pairs for the 0x824cf264 start and
+        # size make the adr later -- find the ldr/br pair, adr is
+        # two words before ldr).
+        text = [word_at(dylib, text_off + 4 * i) for i in range(220)]
+        ldr = text.index(0xB868692A)
+        self.assertEqual(text[ldr + 2], 0xD61F0140)   # br x10
+        adr = text[ldr - 1]
+        delta = (((adr >> 5) & 0x7FFFF) << 2) | (adr >> 29)
+        table = ldr - 1 + delta // 4
+        entry = struct.unpack("<i", struct.pack(
+            "<I", text[table + 7]))[0]   # guest offset 0x1c / 4
+        target = table + entry // 4
+        # Lands on the li r3, 42 sequence (movz x8, 42 first).
+        self.assertEqual(text[target] & 0xFFE0001F,
+                         0xD2800000 | 8)
+
+
 class TestLinkFailures(unittest.TestCase):
     def test_bad_magic(self):
         with self.assertRaises(LinkError):

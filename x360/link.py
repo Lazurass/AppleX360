@@ -52,7 +52,8 @@ HOOKS = ("call_indirect", "trap", "external")   # slot order, fixed
 _HOOK_SYMBOL = {"_ppc_call_indirect": 0, "_ppc_trap": 1}
 
 # __DATA layout: 3 hook slots (u64 each), title_info (6 x u32),
-# then dispatch entries {u32 guestAddr, u32 reserved, u64 textOffset}.
+# then dispatch entries {u32 guestAddr, u32 endGuestAddr (body end
+# for range dispatch, 0 for wrappers), u64 textOffset}.
 HOOK_SLOTS_OFF = 0
 TITLE_INFO_OFF = 24
 DISPATCH_OFF = 48
@@ -439,7 +440,17 @@ def link_object(obj, entry, image_base):
     defined = parsed["defined"]
 
     dispatch = {}                       # guest addr -> text offset
+    body_ends = {}                      # guest addr -> body end VA
     for name, offset in defined.items():
+        if name.startswith("_subend_") and len(name) == 25:
+            try:
+                start = int(name[8:16], 16)
+                end = int(name[17:25], 16)
+            except ValueError:
+                continue
+            if end > start:
+                body_ends[start] = max(end, body_ends.get(start, 0))
+            continue
         guest = _sub_guest_addr(name)
         if guest is None:
             continue                    # non-sub defined: reloc-only
@@ -543,7 +554,8 @@ def link_object(obj, entry, image_base):
                      image_base & 0xFFFFFFFF, len(dispatch), len(external))
     for i, guest in enumerate(sorted(dispatch)):
         struct.pack_into("<IIQ", data, DISPATCH_OFF + DISPATCH_ENTRY * i,
-                         guest, 0, text_off + dispatch[guest])
+                         guest, body_ends.get(guest, 0),
+                         text_off + dispatch[guest])
 
     out = bytearray()
     # mach_header_64: MH_DYLIB, NOUNDEFS|DYLDLINK|TWOLEVEL.

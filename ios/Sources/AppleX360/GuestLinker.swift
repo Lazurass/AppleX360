@@ -535,7 +535,16 @@ enum GuestLinker {
 
         // Dispatch + external stubs.
         var dispatch: [UInt32: Int] = [:]
+        var bodyEnds: [UInt32: UInt32] = [:]
         for (name, offset) in defined {
+            if name.count == 25, name.hasPrefix("_subend_"),
+               let start = UInt32(name.dropFirst(8).prefix(8),
+                                  radix: 16),
+               let end = UInt32(name.suffix(8), radix: 16),
+               end > start {
+                bodyEnds[start] = max(end, bodyEnds[start] ?? 0)
+                continue
+            }
             guard let guest = subGuestAddr(name) else { continue }
             if let existing = dispatch[guest], existing != offset {
                 throw Failure(
@@ -758,7 +767,8 @@ enum GuestLinker {
         for (i, guest) in dispatch.keys.sorted().enumerated() {
             let at = 48 + 16 * i
             put32(&data, at, guest)
-            put32(&data, at + 4, 0)
+            // Body end for runtime range dispatch (0 = wrapper).
+            put32(&data, at + 4, bodyEnds[guest] ?? 0)
             put64(&data, at + 8,
                   UInt64(textOutOff + (dispatch[guest] ?? 0)))
         }

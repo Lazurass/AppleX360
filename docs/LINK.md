@@ -126,7 +126,7 @@ bare names):
   `{magic = 0x41583336 ('AX36'), version = 1, entry, imageBase,
   dispatchCount, externalCount}`.
 - `applex360_dispatch_table` (`__DATA`): `dispatchCount` entries
-  `{u32 guestAddr, u32 reserved, u64 textOffset}`, sorted by
+  `{u32 guestAddr, u32 endGuestAddr, u64 textOffset}` (endGuestAddr = body end for range dispatch, 0 for wrappers), sorted by
   `guestAddr`, one per defined `_sub_` (functions + wrappers);
   `textOffset` is relative to the mach-header base, so the guest
   calls `dylibBase + textOffset` with `x2 = guestAddr`.
