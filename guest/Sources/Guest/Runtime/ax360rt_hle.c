@@ -1085,7 +1085,7 @@ HLE_IMPL(NtAllocateVirtualMemory) {
     uint32_t want, size, granule, addr = 0, status;
     uint64_t rounded;
     int large, commit, reserve;
-    if (!base_ptr || !size_ptr)
+    if (!base_ptr || !size_ptr || HLE_ARG(4) > 2u)
         HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     want = PPC_LOAD32(base, base_ptr);
     size = PPC_LOAD32(base, size_ptr);
@@ -1206,7 +1206,8 @@ HLE_IMPL(NtFreeVirtualMemory) {
     uint32_t out_addr, out_size;
     if (!base_ptr || !size_ptr)
         HLE_RET(HLE_STATUS_INVALID_PARAMETER);
-    if (free_type != 0x4000u && free_type != 0x8000u)
+    if (HLE_ARG(3) > 2u
+        || (free_type != 0x4000u && free_type != 0x8000u))
         HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     addr = PPC_LOAD32(base, base_ptr);
     size = PPC_LOAD32(base, size_ptr);
