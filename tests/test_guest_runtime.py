@@ -746,5 +746,161 @@ __attribute__((constructor)) static void patch_dispatch(void) {
             assert "[test] RESULT=PASS" in text, text[-3000:]
 
 
+class VirtualMemory(unittest.TestCase):
+    """Beta-91 SIGBUS at guestVA=0x60002000 (heap arena end +
+    0x2000) after NtAllocateVirtualMemory: reserve/commit were
+    squeezed into the 512MiB bump heap, alloc_type ignored, and
+    hle_alloc headers clobbered the previous block's tail."""
+
+    GUEST = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+static AppleX360RuntimeHooks hooks;
+static uint32_t call_ext(PPCContext *ctx, uint8_t *base,
+                         uint32_t thunk, uint32_t a0, uint32_t a1,
+                         uint32_t a2, uint32_t a3, uint32_t a4,
+                         uint32_t a5) {
+    ctx->r[3] = a0; ctx->r[4] = a1; ctx->r[5] = a2;
+    ctx->r[6] = a3; ctx->r[7] = a4; ctx->r[8] = a5;
+    hooks.external(ctx, base, thunk);
+    return (uint32_t)ctx->r[3];
+}
+static void st32(uint8_t *base, uint32_t a, uint32_t v) {
+    base[a] = v >> 24; base[a+1] = v >> 16;
+    base[a+2] = v >> 8; base[a+3] = v;
+}
+static uint32_t ld32(uint8_t *base, uint32_t a) {
+    return (base[a] << 24) | (base[a+1] << 16)
+         | (base[a+2] << 8) | base[a+3];
+}
+#define THUNK(i) (0x82f00000u + (i) * 0x10u)
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
+    int ok = 1;
+    uint32_t rc, addr, size;
+    (void)t;
+    uint32_t heap = call_ext(ctx, base, THUNK(3), 0x10000,
+                             0, 0, 0, 0, 0); /* ExAllocatePool */
+    if (!heap) ok = 0;
+    /* Heap header must not clobber previous payload tail. */
+    uint32_t a = call_ext(ctx, base, THUNK(3), 64, 0, 0, 0, 0, 0);
+    st32(base, a + 60, 0xcafebabeu);
+    uint32_t b = call_ext(ctx, base, THUNK(3), 64, 0, 0, 0, 0, 0);
+    if (!a || !b || ld32(base, a + 60) != 0xcafebabeu) ok = 0;
+    /* Free + reuse + free again (magic restored on reuse). */
+    call_ext(ctx, base, THUNK(4), a, 0, 0, 0, 0, 0); /* ExFreePool */
+    uint32_t c = call_ext(ctx, base, THUNK(3), 32, 0, 0, 0, 0, 0);
+    call_ext(ctx, base, THUNK(4), c, 0, 0, 0, 0, 0);
+    uint32_t d = call_ext(ctx, base, THUNK(3), 32, 0, 0, 0, 0, 0);
+    if (!c || !d) ok = 0;
+    /* Reserve 256MiB large pages: costs no heap, lands in the
+     * 64KiB window at/above the old arena end. */
+    st32(base, heap, 0);
+    st32(base, heap + 4, 0x10000000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x2000u | 0x20000000u, 0x04, 0);
+    addr = ld32(base, heap);
+    size = ld32(base, heap + 4);
+    fprintf(stderr, "[test] reserve rc=0x%x addr=0x%08x "
+                    "size=0x%x\n", rc, addr, size);
+    if (rc != 0 || addr < 0x60000000u || size != 0x10000000u)
+        ok = 0;
+    /* Commit a subrange, write/read it (the beta-91 fault). */
+    st32(base, heap, addr + 0x10000u);
+    st32(base, heap + 4, 0x2000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x1000u | 0x20000000u, 0x04, 0);
+    if (rc != 0) ok = 0;
+    st32(base, addr + 0x12000u, 0xdeadbeefu);
+    if (ld32(base, addr + 0x12000u) != 0xdeadbeefu) ok = 0;
+    /* Re-commit must not wipe live data. */
+    st32(base, heap, addr + 0x10000u);
+    st32(base, heap + 4, 0x2000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x1000u | 0x20000000u, 0x04, 0);
+    if (rc != 0 || ld32(base, addr + 0x12000u) != 0xdeadbeefu)
+        ok = 0;
+    /* Release whole reservation, reserve again. */
+    st32(base, heap, addr);
+    st32(base, heap + 4, 0);
+    rc = call_ext(ctx, base, THUNK(1), heap, heap + 4,
+                  0x8000u, 0, 0, 0); /* NtFreeVirtualMemory */
+    if (rc != 0) ok = 0;
+    st32(base, heap, 0);
+    st32(base, heap + 4, 0x10000000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x3000u | 0x20000000u, 0x04, 0);
+    addr = ld32(base, heap);
+    fprintf(stderr, "[test] re-reserve+commit rc=0x%x "
+                    "addr=0x%08x\n", rc, addr);
+    if (rc != 0 || addr < 0x60000000u) ok = 0;
+    st32(base, addr + 0x2000u, 0x12345678u);
+    if (ld32(base, addr + 0x2000u) != 0x12345678u) ok = 0;
+    /* Plain 4KiB-window allocation. */
+    st32(base, heap, 0);
+    st32(base, heap + 4, 0x3000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x3000u, 0x04, 0);
+    addr = ld32(base, heap);
+    fprintf(stderr, "[test] small rc=0x%x addr=0x%08x\n",
+            rc, addr);
+    if (rc != 0 || !addr || addr >= 0x40000000u) ok = 0;
+    st32(base, addr + 0x2000u, 0xabcdef01u);
+    if (ld32(base, addr + 0x2000u) != 0xabcdef01u) ok = 0;
+    /* Huge size must fail, not wrap. */
+    st32(base, heap, 0);
+    st32(base, heap + 4, 0xfffff000u);
+    rc = call_ext(ctx, base, THUNK(0), heap, 0, heap + 4,
+                  0x3000u | 0x20000000u, 0x04, 0);
+    if (rc == 0) ok = 0;
+    fprintf(stderr, "[test] RESULT=%s\n", ok ? "PASS" : "FAIL");
+    ctx->r[3] = ok ? 42 : 13;
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 1, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[1] = {
+    { 0x82001000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    hooks = *h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase)
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry - (uintptr_t)info.dli_fbase);
+}
+"""
+    IMPORTS = [
+        {"thunkAddress": 0x82F00000 + i * 0x10, "ordinal": 0,
+         "isFunction": True, "library": "xboxkrnl.exe", "name": n}
+        for i, n in enumerate([
+            "NtAllocateVirtualMemory", "NtFreeVirtualMemory",
+            "NtProtectVirtualMemory", "ExAllocatePool",
+            "ExFreePool"])
+    ]
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_virtual_memory(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            exe, dylib = _compile_boot(
+                td, self.GUEST, HangDiagnostics.HARNESS, self.IMPORTS)
+            log = td / "vm.log"
+            env = dict(os.environ, APPLEX360_CRASH_LOG=str(log))
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            text = log.read_text()
+            assert "[test] RESULT=PASS" in text, text[-3000:]
+            assert "NtAllocateVirtualMemory" in text, text[-3000:]
+
+
 if __name__ == "__main__":
     unittest.main()

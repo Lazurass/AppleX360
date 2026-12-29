@@ -417,6 +417,20 @@ static void ax360rt_buf_nearest(Ax360Buf *b, uint32_t va) {
     ax360rt_buf_puts(b, "+0x");
     ax360rt_buf_hex(b, offset, 8);
 }
+
+/* Guest VA region name for data-fault diag: nearest=sub_ is
+ * meaningless below the image (always ????????), name the
+ * memory window instead. */
+static const char *ax360rt_region_name(uint32_t va) {
+    if (va < 0x40000000u) return "virtual-4k";
+    if (va < 0x60000000u) return "heap-arena";
+    if (va < 0x70000000u) return "virtual-64k";
+    if (va < 0x80000000u) return "system/mmio";
+    if (va < 0xA0000000u) return "image";
+    if (va < 0xC0000000u) return "phys-cached";
+    if (va < 0xE0000000u) return "phys-wc";
+    return "phys-4k/system";
+}
 static void ax360rt_buf_last_indirect(Ax360Buf *b) {
     unsigned pos = __atomic_load_n(&ax360rt_trace_pos,
                                    __ATOMIC_RELAXED);
@@ -545,8 +559,17 @@ static void ax360rt_summary_append_signal(Ax360Buf *b, int sig,
                 break;
             }
         }
-        ax360rt_buf_puts(b, " nearest=");
-        ax360rt_buf_nearest(b, va);
+        {
+            uint32_t sub, offset;
+            if (ax360rt_nearest(va, &sub, &offset)
+                && offset <= 0x2000000u) {
+                ax360rt_buf_puts(b, " nearest=");
+                ax360rt_buf_nearest(b, va);
+            } else {
+                ax360rt_buf_puts(b, " region=");
+                ax360rt_buf_puts(b, ax360rt_region_name(va));
+            }
+        }
     } else {
         ax360rt_buf_puts(b, " guestVA=n/a");
     }
