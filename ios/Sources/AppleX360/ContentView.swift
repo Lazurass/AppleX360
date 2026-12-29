@@ -637,9 +637,15 @@ struct ContentView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                let result = try DumpExtractor.extractDefaultXex(url: url)
+                let result = try DumpExtractor.extractAll(url: url) {
+                    done, total, bytesDone, _ in
+                    DispatchQueue.main.async {
+                        appendLog("[extract] \(done)/\(total) files (\(bytesDone) bytes)…")
+                    }
+                }
                 await uiStage(1, "done")
-                await uiLog("[extract] \(result.files) files in image, default.xex (\(result.bytes) bytes) extracted")
+                await uiLog("[extract] game data extracted: \(result.files) files, \(result.bytes) bytes -> extracted/game (skipped \(result.skipped)); will be packaged into GameData/ in the IPA")
+                await uiLog("[extract] default.xex (\(result.xexBytes) bytes) extracted")
                 await uiLog("[verify] default.xex sha256=\(result.sha256)")
                 guard let profile = Profiles.match(sha256: result.sha256) else {
                     await uiStage(2, "stop")
@@ -864,9 +870,11 @@ struct ContentView: View {
                                 profile: profile, titleID: titleIDHex,
                                 translated: translated, hle: hle) {
                             case .packaged(let fileName, let bytes,
-                                           let digest, let linked):
+                                           let digest, let linked,
+                                           let gameFiles, let gameBytes):
                                 await uiStage(6, "done")
                                 await uiLog("[package] on-device unsigned IPA ready -> Files/AppleX360/\(fileName) (\(bytes) bytes, sha256 \(digest.prefix(16))…)")
+                                await uiLog("[package] IPA contains \(gameFiles) game files, \(gameBytes) bytes in GameData/")
                                 if linked {
                                     await uiLog("[package] contains linked guest code (Frameworks/GuestCode.dylib, adhoc-export, playable:false, not boot-proven): sign externally incl. the nested dylib, keep both entitlements.")
                                 } else {

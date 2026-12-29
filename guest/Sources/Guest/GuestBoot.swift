@@ -17,7 +17,13 @@ import Foundation
 ///  - bare-template: no GameData/basefile.pe, no GuestCode.dylib
 ///  - runtime-no-code: basefile packaged, GuestCode.dylib absent
 ///    (linker has not run) — STOP, no fake boot
-///  - code-present: dylib + basefile + imports.bin all packaged
+///  - code-present: dylib + basefile + imports.bin +
+///    GameData/default.xex all packaged (default.xex absent =
+///    data-less IPA: STOP, never boot it silently — that exact
+///    package crashed in BINK with no game files to open)
+/// Writable guest mounts (cache:/hdd:/...) + the game:\ overlay
+/// live in Documents/GameSave ($APPLEX360_SAVE_DIR); GameData in
+/// the bundle stays read-only.
 /// Mac route: if lifted objects were linked into the executable by
 /// tools/package_guest_ipa.sh (applex360_boot present via dlsym)
 /// and no dylib is packaged, boot uses that symbol instead; the
@@ -51,6 +57,26 @@ enum GuestBoot {
     }
     private static var importsURL: URL? {
         gameDataDir?.appendingPathComponent("imports.bin")
+    }
+    /// Packaged game files land in GameData/<relpath>; the xex
+    /// at its root is the cheap proof game data was packaged at
+    /// all (basefile.pe alone boots into a data-less crash).
+    private static var defaultXexURL: URL? {
+        gameDataDir?.appendingPathComponent("default.xex")
+    }
+    private static var hasGameData: Bool { exists(defaultXexURL) }
+    private static let noGameDataStop =
+        "STOP: GuestCode.dylib + basefile.pe packaged but "
+        + "GameData/default.xex missing — no game data packaged "
+        + "(data-less IPA). Repackage with the new builder. "
+        + "No fake boot."
+    /// Writable save/overlay root, handed to HLE via
+    /// $APPLEX360_SAVE_DIR before boot. Documents is
+    /// Files-visible, so saves/overlay patches are inspectable.
+    private static var saveDirURL: URL? {
+        FileManager.default.urls(for: .documentDirectory,
+                                 in: .userDomainMask).first?
+            .appendingPathComponent("GameSave")
     }
     private static var dylibURL: URL {
         Bundle.main.bundleURL
@@ -114,9 +140,12 @@ enum GuestBoot {
             return "STOP: GuestCode.dylib + basefile.pe packaged "
                 + "but GameData/imports.bin missing — builder must "
                 + "write it (guest/README.md format)."
+        case (true, true) where !hasGameData:
+            return noGameDataStop
         case (true, true):
             return "code-present: GuestCode.dylib + basefile.pe + "
-                + "imports.bin packaged — boot is bring-up, crash "
+                + "imports.bin + GameData/default.xex packaged "
+                + "(game data present) — boot is bring-up, crash "
                 + "diag is recovered + logged, playable:false"
         }
     }
@@ -155,9 +184,23 @@ enum GuestBoot {
                     + "no GuestCode.dylib — nothing to boot. "
                     + "No fake boot."
         }
-        // $APPLEX360_GAME_DIR: read-only in the bundle; HLE writes
-        // there fail loudly until a Documents copy lands.
+        // Data-less IPA (dylib + basefile, no game files): refuse
+        // here instead of crashing in guest code with nothing to
+        // open. started stays false; repackage is the fix.
+        if exists(dylibURL), !hasGameData {
+            return noGameDataStop
+        }
+        // $APPLEX360_GAME_DIR: read-only in the bundle (game:/
+        // d:/CdRom0). Writable mounts (cache:/hdd:/usb:/update:/
+        // Harddisk0) + game:\ overlay copies go to
+        // $APPLEX360_SAVE_DIR = Documents/GameSave (+ overlay/).
         setenv("APPLEX360_GAME_DIR", dataDir.path, 1)
+        if let saveDirURL {
+            try? FileManager.default.createDirectory(
+                at: saveDirURL.appendingPathComponent("overlay"),
+                withIntermediateDirectories: true)
+            setenv("APPLEX360_SAVE_DIR", saveDirURL.path, 1)
+        }
         // Crash dump -> Documents/applex360-crash.log (Files).
         // Must be set before ax360rt_boot installs its handler.
         if let crashLogURL {

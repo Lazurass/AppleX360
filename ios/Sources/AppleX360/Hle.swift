@@ -3568,8 +3568,11 @@ enum Hle {
  * here stays a loud stub below — no fake returns.
  * Guest ABI: args r3..r10, further args in 8-byte BE slots at
  * r1+0x50 (Xbox 360 vararg/parameter area), return in r3.
- * Handles: 0xF8000000 + slot*4. File root: $APPLEX360_GAME_DIR
- * (default "."); \Device\CdRom0\, game:\, d:\ etc map onto it. */
+ * Handles: 0xF8000000 + slot*4. File roots: game data
+ * $APPLEX360_GAME_DIR (default ".", read-only bundle; CdRom0/
+ * game:/d: map onto it, $APPLEX360_SAVE_DIR/overlay/ copy wins)
+ * and writable $APPLEX360_SAVE_DIR (cache:/hdd:/usb:/update:/
+ * Harddisk0\Partition1; fallback game root when unset). */
 #include <pthread.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -3893,56 +3896,174 @@ static const char *hle_link_last(void) {
 }
 
 /* ---- file path mapping ------------------------------------------ */
-static void hle_map_path(const char *guest, char *out, int cap) {
+/* Roots: game data is read-only bundle content
+ * ($APPLEX360_GAME_DIR, default "."); writable mounts
+ * (cache:/hdd:/usb:/update:, \Device\Harddisk0\Partition1\) land
+ * in $APPLEX360_SAVE_DIR (Documents/GameSave in the guest;
+ * fallback: game root when unset, e.g. Mac route). game:/d:/
+ * \Device\CdRom0\ land in the game root, except a same-relpath
+ * file under $APPLEX360_SAVE_DIR/overlay/ wins (patched/written
+ * copy). Symbolic-link targets go through the same mount logic.
+ * Relpaths are component-sanitized: "." dropped, ".." pops one
+ * component and can never escape the chosen root. */
+static const char *hle_game_root(void) {
     const char *root = getenv("APPLEX360_GAME_DIR");
-    if (!root || !*root) root = ".";
-    const char *p = guest;
-    /* Strip device/drive prefixes: \Device\CdRom0\, game:\, d:\,
-     * \??\, cache:\, etc. Keep the tail after the mount. */
-    static const char *mounts[] = {
-        "\\Device\\CdRom0\\", "\\Device\\Harddisk0\\Partition1\\",
-        "\\??\\", "game:\\", "game:/", "d:\\", "d:/", "cache:\\",
-        "cache:/", "update:\\", "update:/", "hdd:\\", "hdd:/",
-        "usb:\\", "usb:/", "\\", NULL
-    };
-    int i;
-    for (i = 0; mounts[i]; i++) {
-        size_t n = strlen(mounts[i]);
-        if (strncasecmp(p, mounts[i], n) == 0) { p += n; break; }
+    return root && *root ? root : ".";
+}
+static const char *hle_save_root(void) {
+    const char *root = getenv("APPLEX360_SAVE_DIR");
+    return root && *root ? root : hle_game_root();
+}
+static void hle_mkdir_p(char *path); /* defined with content saves */
+/* Create every parent directory of a save-mount path. File-create
+ * HLE (NtCreateFile/CreateFileA) open()s directly and
+ * CreateDirectoryA mkdir()s one level, so without this a guest
+ * creating cache:\a\b\save.dat on a fresh save dir fails ENOENT.
+ * Only ever called on sanitized paths under the save root;
+ * errors are ignored here, the open itself fails loudly. */
+static void hle_mkdir_parents(const char *path) {
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (!slash || slash == parent) return;
+    *slash = 0;
+    hle_mkdir_p(parent);
+}
+/* Component-sanitize a guest relpath into out (no leading slash,
+ * '/' separators): empty/"." dropped, ".." pops. */
+static void hle_sanitize_rel(const char *rel, char *out, int cap) {
+    int len = 0;
+    out[0] = 0;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '\\' || *p == '/') p++;
+        const char *start = p;
+        while (*p && *p != '\\' && *p != '/') p++;
+        int n = (int)(p - start);
+        if (n == 0) break;
+        if (n == 1 && start[0] == '.') continue;
+        if (n == 2 && start[0] == '.' && start[1] == '.') {
+            while (len > 0 && out[len - 1] != '/') len--;
+            if (len > 0) len--; /* the slash */
+            out[len] = 0;
+            continue;
+        }
+        int add = n + (len ? 1 : 0);
+        if (len + add >= cap) break; /* truncated: open fails */
+        if (len) out[len++] = '/';
+        memcpy(out + len, start, n);
+        len += n;
+        out[len] = 0;
     }
-    /* Symbolic-link prefix substitution (one level). */
-    {
-        int li;
-        for (li = 0; li < 64; li++) {
-            const char *lname = hle_links[li].name;
-            size_t ln = strlen(lname);
-            if (ln && strncasecmp(guest, lname, ln) == 0) {
-                char joined[1024];
-                snprintf(joined, sizeof(joined), "%s%s",
-                         hle_links[li].target, guest + ln);
-                /* Re-run mount stripping on the target. */
-                const char *q = joined;
-                int mi;
-                for (mi = 0; mounts[mi]; mi++) {
-                    size_t mn = strlen(mounts[mi]);
-                    if (strncasecmp(q, mounts[mi], mn) == 0) {
-                        q += mn; break;
-                    }
-                }
-                snprintf(out, cap, "%s/%s", root, q);
-                for (i = 0; out[i]; i++)
-                    if (out[i] == '\\') out[i] = '/';
+}
+/* Classify a guest path's mount: 1 = writable save mount,
+ * 0 = game mount / relative. *rel points at the tail. */
+static int hle_classify_mount(const char *guest, const char **rel) {
+    static const char *save_mounts[] = {
+        "\\Device\\Harddisk0\\Partition1",
+        "cache:", "hdd:", "usb:", "update:", NULL
+    };
+    static const char *game_mounts[] = {
+        "\\Device\\CdRom0", "game:", "d:", NULL
+    };
+    const char *p = guest;
+    int i;
+    /* NT object prefix (backslash-??-slash; spelled per-char,
+     * the slash form is a C trigraph) -> classify the rest. */
+    while (p[0] == '\\' && p[1] == '?' && p[2] == '?'
+           && (p[3] == '\\' || p[3] == '/'))
+        p += 4;
+    for (i = 0; save_mounts[i]; i++) {
+        size_t n = strlen(save_mounts[i]);
+        if (strncasecmp(p, save_mounts[i], n) == 0
+            && (save_mounts[i][n - 1] == ':'
+                || p[n] == '\\' || p[n] == '/' || p[n] == 0)) {
+            *rel = p + n;
+            return 1;
+        }
+    }
+    for (i = 0; game_mounts[i]; i++) {
+        size_t n = strlen(game_mounts[i]);
+        if (strncasecmp(p, game_mounts[i], n) == 0
+            && (game_mounts[i][n - 1] == ':'
+                || p[n] == '\\' || p[n] == '/' || p[n] == 0)) {
+            *rel = p + n;
+            return 0;
+        }
+    }
+    *rel = p; /* relative / bare \-rooted: game root */
+    return 0;
+}
+static void hle_map_resolved(const char *guest, char *out, int cap) {
+    const char *tail;
+    int save = hle_classify_mount(guest, &tail);
+    char rel[768];
+    hle_sanitize_rel(tail, rel, sizeof(rel));
+    if (save) {
+        snprintf(out, cap, "%s/%s", hle_save_root(), rel);
+        hle_mkdir_parents(out);
+        return;
+    }
+    /* Game mount: overlay copy wins when present. A directory in
+     * the overlay does not shadow an existing game directory
+     * (enumeration must still see the packaged files); a patched
+     * file inside it is found by its own path. */
+    const char *save_root = getenv("APPLEX360_SAVE_DIR");
+    if (save_root && *save_root && rel[0]) {
+        char overlay[1024];
+        snprintf(overlay, sizeof(overlay), "%s/overlay/%s",
+                 save_root, rel);
+        struct stat ost;
+        if (stat(overlay, &ost) == 0) {
+            int use = !S_ISDIR(ost.st_mode);
+            if (!use) {
+                char game[1024];
+                struct stat gst;
+                snprintf(game, sizeof(game), "%s/%s",
+                         hle_game_root(), rel);
+                use = stat(game, &gst) != 0;
+            }
+            if (use) {
+                snprintf(out, cap, "%s", overlay);
                 return;
             }
         }
     }
-    snprintf(out, cap, "%s/%s", root, p);
-    for (i = 0; out[i]; i++) if (out[i] == '\\') out[i] = '/';
-    /* No escaping the game root. */
-    if (strstr(out, "/../")) {
-        char *dot = strstr(out, "/../");
-        memmove(dot, dot + 3, strlen(dot + 3) + 1);
+    snprintf(out, cap, "%s/%s", hle_game_root(), rel);
+}
+/* Crash diag: last guest path HLE was asked to map (e.g. the
+ * .bik Bink tried to open before a BRK in BINK). Non-static +
+ * weak-referenced by ax360rt_runtime.c so the crash summary can
+ * name it; Mac-route hle.c defines it too, harmlessly. */
+char applex360_last_hle_path[512];
+unsigned applex360_hle_path_count;
+static void hle_map_path(const char *guest, char *out, int cap) {
+    if (guest && guest[0]) {
+        snprintf(applex360_last_hle_path,
+                 sizeof(applex360_last_hle_path), "%s", guest);
+        __atomic_fetch_add(&applex360_hle_path_count, 1,
+                           __ATOMIC_RELAXED);
     }
+    /* Symbolic-link prefix substitution (one level); the joined
+     * target then goes through the same mount logic, so a link
+     * to cache:\... or \Device\Harddisk0\... lands in the save
+     * dir, not the read-only game root. */
+    const char *p = guest;
+    if (p[0] == '\\' && p[1] == '?' && p[2] == '?'
+        && (p[3] == '\\' || p[3] == '/')) p += 4;
+    int li;
+    for (li = 0; li < 64; li++) {
+        const char *lname = hle_links[li].name;
+        size_t ln = strlen(lname);
+        if (ln && strncasecmp(p, lname, ln) == 0) {
+            char joined[1024];
+            snprintf(joined, sizeof(joined), "%s%s",
+                     hle_links[li].target, p + ln);
+            hle_map_resolved(joined, out, cap);
+            return;
+        }
+    }
+    hle_map_resolved(guest, out, cap);
 }
 static uint32_t hle_objattrs_path(uint8_t *base, uint32_t attrs,
                                   char *out, int cap) {
@@ -6778,12 +6899,9 @@ static void hle_rm_rf(const char *path) {
     }
     rmdir(path);
 }
-static const char *hle_game_root(void) {
-    const char *root = getenv("APPLEX360_GAME_DIR");
-    return root && *root ? root : ".";
-}
+/* hle_game_root/hle_save_root: defined with hle_map_path. */
 
-/* ---- content saves: real folders under <game>/Content ----------
+/* ---- content saves: real folders under <save>/Content ----------
  * XCONTENT_DATA (0x134): DeviceID@0, ContentType@4,
  * DisplayName wchar[128]@8 BE, FileName char[42]@0x108.
  * One folder per item: Content/<type 8-hex>/<FileName>/, header
@@ -6800,10 +6918,10 @@ static int hle_content_paths(uint8_t *base, uint32_t data,
     name[42] = 0;
     if (!name[0] || strchr(name, '/') || strchr(name, '\\')
         || strstr(name, "..")) return 0;
-    snprintf(dir, cap, "%s/Content/%08X/%s", hle_game_root(),
+    snprintf(dir, cap, "%s/Content/%08X/%s", hle_save_root(),
              type, name);
     snprintf(header, hcap, "%s/Content/%08X/%s.header",
-             hle_game_root(), type, name);
+             hle_save_root(), type, name);
     return 1;
 }
 static uint32_t hle_content_create(PPCContext *ctx, uint8_t *base,
@@ -6835,7 +6953,7 @@ static uint32_t hle_content_create(PPCContext *ctx, uint8_t *base,
         PPC_STORE32(base, HLE_ARG(5), 0); /* license mask: none */
     char linkname[80], target[1024];
     snprintf(linkname, sizeof(linkname), "%s:\\", root);
-    snprintf(target, sizeof(target), "Content/%08X/%s/",
+    snprintf(target, sizeof(target), "cache:\\Content\\%08X\\%s\\",
              PPC_LOAD32(base, HLE_ARG(2) + 4),
              (char *)(base + HLE_ARG(2) + 0x108));
     hle_link_set(linkname, target);
@@ -6917,7 +7035,7 @@ static uint32_t hle_content_enumerator(PPCContext *ctx,
     if (!o) return 8;
     o->enum_item_size = 0x134;
     char dir[1024];
-    snprintf(dir, sizeof(dir), "%s/Content/%08X", hle_game_root(),
+    snprintf(dir, sizeof(dir), "%s/Content/%08X", hle_save_root(),
              type);
     DIR *d = opendir(dir);
     if (d) {

@@ -124,3 +124,297 @@ enum DumpExtractor {
         return (files.count, written, hasher.finalize().map { String(format: "%02x", $0) }.joined())
     }
 }
+
+extension DumpExtractor {
+    struct ExtractAllResult {
+        let files: Int
+        let bytes: Int64
+        let skipped: Int
+        let xexBytes: Int64
+        let sha256: String
+    }
+
+    private static func partitionBase(handle: FileHandle) -> UInt64? {
+        for candidate in partitions {
+            try? handle.seek(toOffset: candidate + 0x10000)
+            let data = (try? handle.read(upToCount: magic.count)) ?? nil
+            if data.map({ Array($0) }) == magic { return candidate }
+        }
+        return nil
+    }
+
+    /// Split an XDVDFS path into safe components, or nil when the
+    /// path could escape the destination (absolute, empty, "." or
+    /// ".." components, backslashes, NUL). Xbox names never contain
+    /// these; a hostile/corrupt image must not write outside
+    /// Documents/extracted/game.
+    private static func sanitizedComponents(_ path: String) -> [String]? {
+        if path.contains("\\") { return nil }
+        if path.unicodeScalars.contains(where: { $0.value == 0 }) {
+            return nil
+        }
+        let parts = path.split(separator: "/",
+                               omittingEmptySubsequences: false)
+        if parts.isEmpty { return nil }
+        for part in parts where part.isEmpty || part == "." || part == ".." {
+            return nil
+        }
+        return parts.map { String($0) }
+    }
+
+    /// Total bytes of regular files under a directory (0 when it
+    /// does not exist). Manual walk, same reason as ZipWriter:
+    /// FileManager.enumerator does not descend into packages.
+    private static func directoryBytes(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        func walk(_ dir: URL) {
+            let children = (try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .isDirectoryKey, .fileSizeKey,
+                ],
+                options: [])) ?? []
+            for child in children {
+                let values = try? child.resourceValues(
+                    forKeys: [.isRegularFileKey, .isDirectoryKey,
+                              .fileSizeKey])
+                if values?.isDirectory == true {
+                    walk(child)
+                } else if values?.isRegularFile == true {
+                    total += Int64(values?.fileSize ?? 0)
+                }
+            }
+        }
+        walk(url)
+        return total
+    }
+
+    /// Extract EVERY file in the image to
+    /// Documents/extracted/game/<path> (the guest maps game:\ onto
+    /// the packaged GameData/, so the on-disc layout must survive
+    /// verbatim), plus the extracted/default.xex copy + sha256 the
+    /// existing pipeline expects. Streams in 1 MiB chunks.
+    ///
+    /// Stale extracted/game is cleared first. Case-insensitive
+    /// duplicate paths (APFS would merge/clobber them) and unsafe
+    /// paths are skipped and counted, never silently overwritten.
+    /// Fails loudly on a truncated file or when free space cannot
+    /// hold the extraction — a partial game tree must never look
+    /// like a successful extract.
+    ///
+    /// progress(filesDone, filesTotal, bytesDone, bytesTotal) is
+    /// called on the caller's thread, throttled to every ~50 files
+    /// or ~256 MiB, plus start and finish.
+    static func extractAll(
+        url: URL,
+        progress: @escaping (Int, Int, Int64, Int64) -> Void
+            = { _, _, _, _ in }
+    ) throws -> ExtractAllResult {
+        let fm = FileManager.default
+        let all = try entries(url: url)
+
+        // Plan first: validate default.xex, totals and duplicates
+        // before touching the disk, so a bad image destroys nothing.
+        var seenFiles = Set<String>()
+        var seenDirs = Set<String>()
+        var blockedPrefixes: [String] = []
+        var dirPlan: [[String]] = []
+        var filePlan: [(entry: Entry, components: [String])] = []
+        var skipped = 0
+        func ancestorIsFile(_ key: String) -> Bool {
+            var prefix = ""
+            for part in key.split(separator: "/").dropLast() {
+                prefix += (prefix.isEmpty ? "" : "/") + part
+                if seenFiles.contains(prefix) { return true }
+            }
+            return false
+        }
+        for entry in all {
+            guard let components = sanitizedComponents(entry.path) else {
+                if !entry.isDir { skipped += 1 }
+                continue
+            }
+            let key = components.joined(separator: "/").lowercased()
+            if entry.isDir {
+                if seenFiles.contains(key) || ancestorIsFile(key)
+                    || blockedPrefixes.contains(
+                        where: { key.hasPrefix($0) }) {
+                    // A file already owns this path; everything
+                    // under it is unreachable on a real filesystem.
+                    blockedPrefixes.append(key + "/")
+                } else if !seenDirs.contains(key) {
+                    seenDirs.insert(key)
+                    dirPlan.append(components)
+                }
+                continue
+            }
+            if seenFiles.contains(key) || seenDirs.contains(key)
+                || ancestorIsFile(key)
+                || blockedPrefixes.contains(
+                    where: { key.hasPrefix($0) }) {
+                skipped += 1
+                continue
+            }
+            seenFiles.insert(key)
+            filePlan.append((entry, components))
+        }
+        guard let xex = filePlan.first(where: {
+            $0.components.count == 1
+                && $0.components[0].lowercased() == "default.xex"
+        }) else {
+            throw NSError(domain: "AppleX360", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey:
+                              "default.xex not found in image"])
+        }
+        let filesTotal = filePlan.count
+        let bytesTotal = filePlan.reduce(Int64(0)) {
+            $0 + Int64($1.entry.size)
+        }
+        let xexBytes = Int64(xex.entry.size)
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let base = partitionBase(handle: handle) else {
+            throw NSError(domain: "AppleX360", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey:
+                              "no XDVDFS partition found"])
+        }
+
+        let docs = fm.urls(for: .documentDirectory,
+                           in: .userDomainMask)[0]
+        let extractedDir = docs.appendingPathComponent("extracted")
+        let gameDir = extractedDir.appendingPathComponent("game")
+        let xexDest = extractedDir.appendingPathComponent("default.xex")
+
+        // Free-space preflight. The stale extraction is about to be
+        // cleared, so its bytes count as available; check BEFORE
+        // clearing so a too-full device keeps the old extraction.
+        // Needed = game tree + the extra default.xex copy. (The
+        // packaged IPA later needs roughly another game-tree worth
+        // of space; packaging fails loudly if it is not there.)
+        let needed = bytesTotal + xexBytes
+        var free: Int64?
+        if let values = try? docs.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]) {
+            free = values.volumeAvailableCapacityForImportantUsage
+        }
+        if free == nil {
+            let attrs = try? fm.attributesOfFileSystem(
+                forPath: docs.path)
+            free = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+        }
+        if let free {
+            let stale = directoryBytes(gameDir)
+                + (((try? fm.attributesOfItem(atPath: xexDest.path))?[.size]
+                    as? NSNumber)?.int64Value ?? 0)
+            guard free + stale >= needed else {
+                throw NSError(domain: "AppleX360", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                  "not enough free space to extract "
+                                  + "game data: need \(needed) bytes, "
+                                  + "have \(free + stale) bytes "
+                                  + "(incl. stale extraction)"])
+            }
+        }
+
+        // Clear stale game tree, recreate it and every directory
+        // (empty dirs included — the game may expect them).
+        try fm.createDirectory(at: extractedDir,
+                               withIntermediateDirectories: true)
+        try? fm.removeItem(at: gameDir)
+        try fm.createDirectory(at: gameDir,
+                               withIntermediateDirectories: true)
+        for components in dirPlan {
+            var dir = gameDir
+            for component in components {
+                dir.appendPathComponent(component)
+            }
+            try fm.createDirectory(at: dir,
+                                   withIntermediateDirectories: true)
+        }
+
+        var filesDone = 0
+        var bytesDone: Int64 = 0
+        var lastReportedBytes: Int64 = 0
+        var hasher = SHA256()
+        progress(0, filesTotal, 0, bytesTotal)
+        for item in filePlan {
+            var dest = gameDir
+            for component in item.components {
+                dest.appendPathComponent(component)
+            }
+            // Belt and braces on top of sanitizedComponents.
+            guard dest.path.hasPrefix(gameDir.path + "/") else {
+                skipped += 1
+                continue
+            }
+            try fm.createDirectory(
+                at: dest.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            let isXex = item.components.count == 1
+                && item.components[0].lowercased() == "default.xex"
+            fm.createFile(atPath: dest.path, contents: nil)
+            let outHandle = try FileHandle(forWritingTo: dest)
+            // default.xex is tee'd to extracted/default.xex and
+            // hashed in the same pass — no re-read of the image.
+            var xexHandle: FileHandle?
+            if isXex {
+                fm.createFile(atPath: xexDest.path, contents: nil)
+                xexHandle = try FileHandle(forWritingTo: xexDest)
+            }
+            try handle.seek(
+                toOffset: base + UInt64(item.entry.sector) * sectorSize)
+            var remaining = Int64(item.entry.size)
+            var written: Int64 = 0
+            while remaining > 0 {
+                let chunk = try handle.read(
+                    upToCount: Int(min(Int64(1024 * 1024), remaining)))
+                    ?? Data()
+                if chunk.isEmpty {
+                    try? outHandle.close()
+                    if let xexHandle { try? xexHandle.close() }
+                    throw NSError(domain: "AppleX360", code: 4,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                      "truncated image: "
+                                      + "\(item.entry.path) ended "
+                                      + "\(remaining) bytes early"])
+                }
+                try outHandle.write(contentsOf: chunk)
+                if let xexHandle {
+                    try xexHandle.write(contentsOf: chunk)
+                    hasher.update(data: chunk)
+                }
+                written += Int64(chunk.count)
+                bytesDone += Int64(chunk.count)
+                remaining -= Int64(chunk.count)
+                if bytesDone - lastReportedBytes >= 256 * 1024 * 1024 {
+                    lastReportedBytes = bytesDone
+                    progress(filesDone, filesTotal,
+                             bytesDone, bytesTotal)
+                }
+            }
+            try outHandle.close()
+            if let xexHandle { try xexHandle.close() }
+            guard written == Int64(item.entry.size) else {
+                throw NSError(domain: "AppleX360", code: 4,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                  "short write extracting "
+                                  + "\(item.entry.path): \(written) of "
+                                  + "\(item.entry.size) bytes"])
+            }
+            filesDone += 1
+            if filesDone % 50 == 0 || filesDone == filesTotal
+                || bytesDone - lastReportedBytes >= 256 * 1024 * 1024 {
+                lastReportedBytes = bytesDone
+                progress(filesDone, filesTotal, bytesDone, bytesTotal)
+            }
+        }
+        progress(filesDone, filesTotal, bytesDone, bytesTotal)
+        return ExtractAllResult(
+            files: filesDone, bytes: bytesDone, skipped: skipped,
+            xexBytes: xexBytes,
+            sha256: hasher.finalize()
+                .map { String(format: "%02x", $0) }.joined())
+    }
+}

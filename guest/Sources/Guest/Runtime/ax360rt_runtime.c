@@ -117,10 +117,19 @@ static unsigned ax360rt_trace_pos;
 static volatile sig_atomic_t ax360rt_in_diag; /* dump already sent */
 static volatile sig_atomic_t ax360rt_in_handler;
 static int ax360rt_crash_state; /* atomic, see above */
-static char ax360rt_crash_summary[512];
+static char ax360rt_crash_summary[1024];
 static size_t ax360rt_crash_summary_len;
 static char ax360rt_crash_log_path[1024];
 
+/* Last HLE file path (defined in HLE core, weak here so the
+ * runtime still links without it) + last external import called:
+ * crash summary names what the guest last asked the host for —
+ * e.g. missing .bik before a BRK inside BINK (sub_83502728). */
+extern char applex360_last_hle_path[512]
+    __attribute__((weak));
+extern unsigned applex360_hle_path_count
+    __attribute__((weak));
+static char ax360rt_last_external[192];
 const char *ax360rt_crash_status(void) {
     if (__atomic_load_n(&ax360rt_crash_state, __ATOMIC_ACQUIRE) != 2)
         return NULL;
@@ -257,6 +266,21 @@ static uintptr_t ax360rt_context_pc(void *uctx) {
     return 0;
 #endif
 }
+static void ax360rt_buf_last_hle(Ax360Buf *b) {
+    if (ax360rt_last_external[0]) {
+        ax360rt_buf_puts(b, " lastExternal=");
+        ax360rt_buf_puts(b, ax360rt_last_external);
+    }
+    if (&applex360_last_hle_path && applex360_last_hle_path[0]) {
+        ax360rt_buf_puts(b, " lastHLEPath=");
+        ax360rt_buf_puts(b, applex360_last_hle_path);
+        if (&applex360_hle_path_count) {
+            ax360rt_buf_puts(b, " (#");
+            ax360rt_buf_dec(b, applex360_hle_path_count);
+            ax360rt_buf_puts(b, ")");
+        }
+    }
+}
 /* Map a GuestCode.dylib host PC back to nearest dispatch entry
  * (dispatch sorted by guest addr, so linear scan for max
  * textOffset <= pc-base; 133k entries is trivial in handler). */
@@ -321,6 +345,7 @@ static void ax360rt_summary_append_signal(Ax360Buf *b, int sig,
     }
     ax360rt_buf_guest_code(b, pc);
     ax360rt_buf_last_indirect(b);
+    ax360rt_buf_last_hle(b);
 }
 
 /* Loud stub, normal context, just before abort(): record what
@@ -630,6 +655,10 @@ void ax360rt_external(PPCContext *ctx, uint8_t *base,
                       uint32_t guestAddr) {
     const Ax360Import *imp = ax360rt_import_lookup(guestAddr);
     if (imp && imp->is_function && imp->impl) {
+        snprintf(ax360rt_last_external,
+                 sizeof(ax360rt_last_external), "%s:%s#%u@0x%08x",
+                 imp->library, imp->name[0] ? imp->name : "?",
+                 imp->ordinal, guestAddr);
         imp->impl(ctx, base);
         return;
     }
