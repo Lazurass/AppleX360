@@ -17,7 +17,7 @@ import Foundation
 ///    Stubs are weak symbols, so a real HLE/hook definition wins at
 ///    link time; with weakStubs (bring-up only, default off) a stub
 ///    instead logs once and returns 0 — never a release claim;
-///  - crash diagnostics: SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT handler
+///  - crash diagnostics: SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGTRAP handler
 ///    printing fault address, guest VA (fault - guest base), the
 ///    containing section, nearest dispatched sub_ symbol and the
 ///    recent indirect-call trace, then re-raising;
@@ -346,7 +346,7 @@ enum GuestRuntime {
         void applex360_install_crash_diag(void) {
             static int installed = 0;
             struct sigaction sa;
-            int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+            int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP };
             size_t i;
             if (installed) return;
             installed = 1;

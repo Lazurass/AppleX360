@@ -373,6 +373,12 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
         ctx->r[3] = 0x1234;
     } else if (mode && strcmp(mode, "external") == 0)
         hooks.external(ctx, base, 0x82f00008u); /* unlisted */
+    else if (mode && strcmp(mode, "brk") == 0)
+        #if defined(__x86_64__)
+        __asm__ volatile("int3"); /* SIGTRAP in dylib, like BRK */
+#else
+        __builtin_trap();
+#endif
     else if (mode && strcmp(mode, "indirect") == 0)
         hooks.call_indirect(ctx, base, 0x82009999u);
     else {
@@ -425,6 +431,8 @@ int main(int argc, char **argv) {
         "segv": ("SIGSEGV", "guestVA=0x82020000",
                  "nearest=sub_82001000+0x0001f000",
                  "lastIndirect=0x82001000"),
+        "brk": ("SIGTRAP", "guestCode=sub_82001000",
+                "lastIndirect=0x82001000"),
         "external": ("loud HLE stub", "sub_82f00008", "SIGABRT"),
         "indirect": ("loud stub: indirect call to untranslated "
                      "target", "addr=0x82009999", "SIGABRT",

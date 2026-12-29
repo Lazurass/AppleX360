@@ -162,6 +162,14 @@ enum GuestBoot {
         // Must be set before ax360rt_boot installs its handler.
         if let crashLogURL {
             setenv("APPLEX360_CRASH_LOG", crashLogURL.path, 1)
+            // Create it now: Files must never show empty even if
+            // the process is hard-killed before the handler runs.
+            if !FileManager.default.fileExists(
+                atPath: crashLogURL.path) {
+                FileManager.default.createFile(
+                    atPath: crashLogURL.path,
+                    contents: Data("[applex360] boot log\n".utf8))
+            }
         }
 
         if exists(dylibURL) {

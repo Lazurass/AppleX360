@@ -33,6 +33,7 @@
 #include <stdarg.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define AX360RT_GUEST_SPACE ((size_t)1 << 32)
@@ -229,15 +230,64 @@ static const char *ax360rt_signal_name(int sig) {
     case SIGILL: return "SIGILL";
     case SIGFPE: return "SIGFPE";
     case SIGABRT: return "SIGABRT";
+    case SIGTRAP: return "SIGTRAP";
     default: return "SIG?";
     }
+}
+
+
+/* Host PC from signal ucontext (arm64 Darwin/Linux, x86_64
+ * host tests). 0 when unavailable. */
+static uintptr_t ax360rt_context_pc(void *uctx) {
+#if defined(__APPLE__) && defined(__arm64__)
+    ucontext_t *uc = (ucontext_t *)uctx;
+    return uc && uc->uc_mcontext
+        ? (uintptr_t)uc->uc_mcontext->__ss.__pc : 0;
+#elif defined(__linux__) && defined(__aarch64__)
+    ucontext_t *uc = (ucontext_t *)uctx;
+    return uc ? (uintptr_t)uc->uc_mcontext.pc : 0;
+#elif defined(__linux__) && defined(__x86_64__)
+    ucontext_t *uc = (ucontext_t *)uctx;
+    return uc ? (uintptr_t)uc->uc_mcontext.gregs[REG_RIP] : 0;
+#else
+    (void)uctx;
+    return 0;
+#endif
+}
+/* Map a GuestCode.dylib host PC back to nearest dispatch entry
+ * (dispatch sorted by guest addr, so linear scan for max
+ * textOffset <= pc-base; 133k entries is trivial in handler). */
+static void ax360rt_buf_guest_code(Ax360Buf *b, uintptr_t pc) {
+    uint64_t off, best = 0;
+    uint32_t sub = 0;
+    size_t i;
+    int found = 0;
+    if (!pc || !ax360rt_dylib_base || pc < ax360rt_dylib_base)
+        return;
+    off = (uint64_t)(pc - ax360rt_dylib_base);
+    if (off > AX360RT_MAX_TEXT_OFFSET) return;
+    for (i = 0; i < ax360rt_dispatch_count; i++) {
+        uint64_t t = ax360rt_dispatch[i].textOffset;
+        if (t <= off && (!found || t >= best)) {
+            best = t; sub = ax360rt_dispatch[i].guestAddr;
+            found = 1;
+        }
+    }
+    ax360rt_buf_puts(b, " hostPC=0x");
+    ax360rt_buf_hex(b, pc, 16);
+    ax360rt_buf_puts(b, " guestCode=");
+    if (!found) { ax360rt_buf_puts(b, "sub_????????"); return; }
+    ax360rt_buf_puts(b, "sub_");
+    ax360rt_buf_hex(b, sub, 8);
+    ax360rt_buf_puts(b, "+0x");
+    ax360rt_buf_hex(b, off - best, 8);
 }
 
 /* Append "SIGSEGV(11) fault=0x.. guestVA=0x.. section=.text
  * nearest=sub_..+0x.. lastIndirect=.." to the summary buffer. */
 static void ax360rt_summary_append_signal(Ax360Buf *b, int sig,
                                           const void *fault,
-                                          int first) {
+                                          uintptr_t pc, int first) {
     size_t i;
     if (!first) ax360rt_buf_puts(b, "; ");
     ax360rt_buf_puts(b, ax360rt_signal_name(sig));
@@ -266,6 +316,7 @@ static void ax360rt_summary_append_signal(Ax360Buf *b, int sig,
     } else {
         ax360rt_buf_puts(b, " guestVA=n/a");
     }
+    ax360rt_buf_guest_code(b, pc);
     ax360rt_buf_last_indirect(b);
 }
 
@@ -293,7 +344,8 @@ static void ax360rt_record_loud_stub(const char *detail,
 /* Handler context: claim the summary (fresh, or the loud-stub
  * pending one) and finalize it for ax360rt_crash_status(). */
 static void ax360rt_finalize_crash_summary(int sig,
-                                           const void *fault) {
+                                           const void *fault,
+                                           uintptr_t pc) {
     int state = __atomic_load_n(&ax360rt_crash_state,
                                 __ATOMIC_ACQUIRE);
     Ax360Buf b;
@@ -305,14 +357,16 @@ static void ax360rt_finalize_crash_summary(int sig,
     ax360rt_buf_init(&b, ax360rt_crash_summary,
                      sizeof(ax360rt_crash_summary),
                      state == 1 ? ax360rt_crash_summary_len : 0);
-    ax360rt_summary_append_signal(&b, sig, fault, state == 0);
+    ax360rt_summary_append_signal(&b, sig, fault, pc,
+                                  state == 0);
     ax360rt_crash_summary_len = b.len;
     __atomic_store_n(&ax360rt_crash_state, 2, __ATOMIC_RELEASE);
 }
 
 /* Full dump, same lines the old stderr-only handler printed. */
 static size_t ax360rt_build_diag_dump(char *out, size_t cap,
-                                      int sig, const void *fault) {
+                                      int sig, const void *fault,
+                                      uintptr_t pc) {
     Ax360Buf b;
     size_t i;
     unsigned shown, start, pos;
@@ -327,6 +381,7 @@ static size_t ax360rt_build_diag_dump(char *out, size_t cap,
     ax360rt_buf_hex(&b, ax360rt_image_base, 8);
     ax360rt_buf_puts(&b, " entry=0x");
     ax360rt_buf_hex(&b, ax360rt_entry, 8);
+    ax360rt_buf_guest_code(&b, pc);
     ax360rt_buf_puts(&b, "\n");
     if (ax360rt_guest_base && fault
         && (const uint8_t *)fault >= ax360rt_guest_base
@@ -427,8 +482,11 @@ static void ax360rt_crash_handler(int sig, siginfo_t *info,
     char dump[4096];
     size_t dump_len;
     const void *fault = info ? info->si_addr : NULL;
+    uintptr_t pc = ax360rt_context_pc(uctx);
     Ax360Recovery *rec;
-    (void)uctx;
+    /* BRK: si_addr is the trapping instruction on Darwin. */
+    if (!pc && sig == SIGTRAP && fault)
+        pc = (uintptr_t)fault;
     if (ax360rt_in_handler) {
         /* Fault inside the handler itself: die honestly rather
          * than loop or longjmp on half-built state. */
@@ -437,9 +495,9 @@ static void ax360rt_crash_handler(int sig, siginfo_t *info,
         _exit(128 + sig);
     }
     ax360rt_in_handler = 1;
-    ax360rt_finalize_crash_summary(sig, fault);
+    ax360rt_finalize_crash_summary(sig, fault, pc);
     dump_len = ax360rt_build_diag_dump(dump, sizeof(dump), sig,
-                                       fault);
+                                       fault, pc);
     if (!ax360rt_in_diag)
         ax360rt_write_all(STDERR_FILENO, dump, dump_len);
     ax360rt_append_crash_log(dump, dump_len);
@@ -458,7 +516,11 @@ static void ax360rt_crash_handler(int sig, siginfo_t *info,
 static void ax360rt_install_crash_diag(void) {
     static int installed;
     struct sigaction sa;
-    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    /* SIGTRAP: guest BRK #0x360 (padding/data executed, hook
+     * veneer null) — beta-82 ips EXC_BREAKPOINT brk 864 killed
+     * the app because this was missing. */
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+                   SIGTRAP };
     size_t i;
     ax360rt_refresh_crash_log_path();
     if (installed) return;
@@ -480,7 +542,8 @@ void ax360rt_diag_dump(const char *why) {
     ax360rt_buf_puts(&b, "[applex360] diag dump: ");
     ax360rt_buf_puts(&b, why ? why : "?");
     ax360rt_write_all(STDERR_FILENO, header, b.len);
-    dump_len = ax360rt_build_diag_dump(dump, sizeof(dump), 0, NULL);
+    dump_len = ax360rt_build_diag_dump(dump, sizeof(dump), 0,
+                                       NULL, 0);
     ax360rt_write_all(STDERR_FILENO, dump, dump_len);
 }
 
