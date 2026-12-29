@@ -426,6 +426,14 @@ enum GuestRuntime {
             applex360_load_image(base, image, image_size);
             applex360_context_init(&ctx);
             if (applex360_hle_init) applex360_hle_init(&ctx, base);
+            if (!ctx.r[1] || !ctx.r[13]) {
+                fprintf(stderr, "[applex360] boot refused: "
+                        "r1=0x%08llx r13=0x%08llx (no stack / "
+                        "incomplete KPCR/KTHREAD)\n",
+                        (unsigned long long)ctx.r[1],
+                        (unsigned long long)ctx.r[13]);
+                return -4;
+            }
             ppc_call_indirect(&ctx, base, APPLEX360_ENTRY);
             return 0;
         }

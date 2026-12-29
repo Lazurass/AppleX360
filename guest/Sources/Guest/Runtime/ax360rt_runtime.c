@@ -1399,6 +1399,14 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         return ax360rt_fail(AX360RT_ERR_RESERVE,
                             "PPCContext allocation failed");
     ax360rt_hle_init(ctx, ax360rt_guest_base);
+    if (!ctx->r[1] || !ctx->r[13])
+        return ax360rt_fail(AX360RT_ERR_RESERVE,
+                            "HLE init left r1=0x%08llx r13=0x%08llx "
+                            "(stack/PCR allocation failed) — "
+                            "refusing to dispatch guest entry "
+                            "without a complete KPCR/KTHREAD",
+                            (unsigned long long)ctx->r[1],
+                            (unsigned long long)ctx->r[13]);
     {
         unsigned patched = 0;
         for (i = 0; i < ax360rt_import_count; i++) {

@@ -757,17 +757,123 @@ static void hle_thread_exit(uint32_t code) {
     }
     pthread_exit(NULL);
 }
+
+/* ---- KPCR / KTHREAD (r13) ---------------------------------------
+ * Beta-93 device crash: SIGBUS guestVA=0x14c in sub_82d72360.
+ * That is the GetCurrentThreadId shape every Xbox title inlines:
+ *   lwz r11, 0x100(r13)   ; prcb_data.current_thread (KTHREAD*)
+ *   lwz r3,  0x14C(r11)   ; KTHREAD.thread_id
+ * Our PCR was a zeroed 0x1000 block, so r11 was NULL and the
+ * second load faulted at 0+0x14C. A PCR must be a real kernel
+ * thread block, not scratch space. Layout (Xenia/ReXGlue
+ * X_KPCR/X_KTHREAD): PCR+0x00 tls_ptr, +0x100 prcb_data
+ * (current_thread +0x00, idle_thread +0x08, current_cpu byte
+ * +0x0C), +0x2A8 prcb pointer; KTHREAD (0xAB0 bytes) header
+ * type 6, kernel_time +0x58, stack_base/limit/kernel +0x5C/
+ * 0x60/0x64, tls_address +0x68, timer_list +0x144, thread_id
+ * +0x14C, start_address +0x150, last_error +0x160. */
+static uint32_t hle_make_pcr(uint8_t *base, uint32_t thread_id,
+                             uint32_t stack_alloc, uint32_t stack_size,
+                             uint32_t start_address) {
+    uint32_t pcr, kthread, tls, stack_base;
+    /* All-or-nothing: a PCR whose current_thread (or TLS) is
+     * NULL recreates the beta-93 fault at 0+0x14C, so any
+     * allocation failure frees the partial block and returns 0.
+     * Callers must not run guest code with r13 == 0. A stack
+     * allocation failure (stack_alloc == 0) or a wrapping stack
+     * range is likewise refused, not described in KTHREAD. */
+    if (!stack_alloc || !stack_size
+        || stack_size > 0xFFFFFFFFu - stack_alloc) {
+        fprintf(stderr, "[applex360] pcr refused: bad stack "
+                        "alloc=0x%08x size=0x%x tid=%u\n",
+                stack_alloc, stack_size, thread_id);
+        return 0;
+    }
+    stack_base = stack_alloc + stack_size;
+    pcr = hle_alloc(base, 0x1000, 0x50435220u, 16);
+    kthread = hle_alloc(base, 0xAB0, 0x4B544852u, 16);
+    tls = hle_alloc(base, 0x100, 0x544C5320u, 16);
+    if (!pcr || !kthread || !tls) {
+        fprintf(stderr, "[applex360] pcr alloc FAILED "
+                        "pcr=0x%08x kthread=0x%08x tls=0x%08x "
+                        "tid=%u — refusing incomplete PCR\n",
+                pcr, kthread, tls, thread_id);
+        if (tls) hle_free(base, tls);
+        if (kthread) hle_free(base, kthread);
+        if (pcr) hle_free(base, pcr);
+        return 0;
+    }
+    PPC_STORE32(base, pcr + 0x000, tls);
+    PPC_STORE32(base, tls + 0x10, 0xFFFFFFFFu);
+    PPC_STORE32(base, pcr + 0x100, kthread);
+    PPC_STORE32(base, pcr + 0x108, kthread); /* idle_thread */
+    base[pcr + 0x10C] = 0;                   /* current_cpu */
+    PPC_STORE32(base, pcr + 0x2A8, pcr + 0x100); /* prcb */
+    base[kthread] = 6; /* dispatch header: thread object */
+    PPC_STORE32(base, kthread + 0x010, kthread + 0x010);
+    PPC_STORE32(base, kthread + 0x014, kthread + 0x010);
+    PPC_STORE32(base, kthread + 0x05C, stack_base);
+    PPC_STORE32(base, kthread + 0x060, stack_alloc);
+    PPC_STORE32(base, kthread + 0x064,
+                stack_base >= 240 ? stack_base - 240 : 0);
+    PPC_STORE32(base, kthread + 0x068, tls);
+    PPC_STORE32(base, kthread + 0x144, kthread + 0x144);
+    PPC_STORE32(base, kthread + 0x148, kthread + 0x144);
+    PPC_STORE32(base, kthread + 0x14C, thread_id);
+    PPC_STORE32(base, kthread + 0x150, start_address);
+    PPC_STORE32(base, kthread + 0x154, kthread + 0x154);
+    PPC_STORE32(base, kthread + 0x158, kthread + 0x154);
+    PPC_STORE32(base, kthread + 0x17C, 1);
+    fprintf(stderr, "[applex360] pcr=0x%08x kthread=0x%08x "
+                    "tid=%u tls=0x%08x\n", pcr, kthread,
+            thread_id, tls);
+    return pcr;
+}
+/* Current KTHREAD via r13, 0 when r13 is not one of our PCRs. */
+static uint32_t hle_current_kthread(PPCContext *ctx, uint8_t *base) {
+    uint32_t pcr = (uint32_t)ctx->r[13];
+    uint32_t kthread;
+    if (pcr < 0x1000u || pcr > 0xFFFFEFFFu) return 0;
+    kthread = PPC_LOAD32(base, pcr + 0x100);
+    if (kthread < 0x1000u || kthread > 0xFFFFEFFFu) return 0;
+    return kthread;
+}
 static void *hle_thread_main(void *arg) {
     HleThreadStart *s = (HleThreadStart *)arg;
     hle_current_thread = s->object;
     PPCContext *ctx = (PPCContext *)calloc(1, sizeof(PPCContext));
-    uint32_t stack = hle_alloc(s->base,
-                               s->stack_size ? s->stack_size : 262144,
-                               0x5354414Bu /*STAK*/, 16);
-    uint32_t pcr = hle_alloc(s->base, 0x1000, 0x50435220u, 16);
-    ctx->r[1] = stack + (s->stack_size ? s->stack_size : 262144) - 0x70;
-    ctx->r[13] = pcr;
-    uint32_t target = s->startup ? s->startup : s->entry;
+    uint32_t stack_size = s->stack_size ? s->stack_size : 262144;
+    uint32_t stack, target;
+    if (!ctx) {
+        if (s->object) {
+            s->object->exit_code = 0xC0000017u; /* NO_MEMORY */
+            hle_signal(s->object);
+        }
+        free(s);
+        return NULL;
+    }
+    stack = hle_alloc(s->base, stack_size,
+                      0x5354414Bu /*STAK*/, 16);
+    target = s->startup ? s->startup : s->entry;
+    ctx->r[1] = stack ? stack + stack_size - 0x70 : 0;
+    ctx->r[13] = hle_make_pcr(s->base,
+                              s->object ? s->object->thread_id : 0,
+                              stack, stack_size, target);
+    if (!stack || !ctx->r[13]) {
+        /* Never enter guest code without a stack + complete
+         * PCR/KTHREAD: that is the beta-93 NULL-thread fault. */
+        fprintf(stderr, "[applex360] guest thread refused: "
+                        "stack=0x%08x pcr=0x%08llx tid=%u\n",
+                stack, (unsigned long long)ctx->r[13],
+                s->object ? s->object->thread_id : 0);
+        if (s->object) {
+            s->object->exit_code = 0xC0000017u; /* NO_MEMORY */
+            hle_signal(s->object);
+        }
+        free(ctx);
+        free(s);
+        return NULL;
+    }
     ctx->r[3] = s->startup ? s->entry : s->context;
     ctx->r[4] = s->context;
 #ifdef AX360RT_H
@@ -5809,11 +5915,29 @@ HLE_IMPL(GetTickCount) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     HLE_RET((uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
 }
-HLE_IMPL(GetLastError) { HLE_RET(hle_last_error); }
-HLE_IMPL(SetLastError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
-HLE_IMPL(RtlGetLastError) { HLE_RET(hle_last_error); }
-HLE_IMPL(RtlSetLastError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
-HLE_IMPL(RtlSetLastNTError) { hle_last_error = HLE_ARG(0); HLE_RET(0); }
+static uint32_t hle_get_last_error(PPCContext *ctx, uint8_t *base) {
+    uint32_t kthread = hle_current_kthread(ctx, base);
+    if (kthread) hle_last_error = PPC_LOAD32(base, kthread + 0x160);
+    return hle_last_error;
+}
+static void hle_set_last_error(PPCContext *ctx, uint8_t *base,
+                               uint32_t error) {
+    uint32_t kthread;
+    hle_last_error = error;
+    kthread = hle_current_kthread(ctx, base);
+    if (kthread) PPC_STORE32(base, kthread + 0x160, error);
+}
+HLE_IMPL(GetLastError) { HLE_RET(hle_get_last_error(ctx, base)); }
+HLE_IMPL(SetLastError) {
+    hle_set_last_error(ctx, base, HLE_ARG(0)); HLE_RET(0);
+}
+HLE_IMPL(RtlGetLastError) { HLE_RET(hle_get_last_error(ctx, base)); }
+HLE_IMPL(RtlSetLastError) {
+    hle_set_last_error(ctx, base, HLE_ARG(0)); HLE_RET(0);
+}
+HLE_IMPL(RtlSetLastNTError) {
+    hle_set_last_error(ctx, base, HLE_ARG(0)); HLE_RET(0);
+}
 HLE_IMPL(Sleep) {
     struct timespec ts = { HLE_ARG(0) / 1000,
                            (HLE_ARG(0) % 1000) * 1000000 };
@@ -6242,7 +6366,11 @@ HLE_IMPL(ExitThread) {
     HLE_RET(0);
 }
 HLE_IMPL(GetCurrentThreadId) {
-    HLE_RET((uint32_t)(uintptr_t)pthread_self() & 0xFFFF);
+    /* Must agree with the KTHREAD id guest code reads directly
+     * via r13+0x100 -> +0x14C; a pthread-derived id never did. */
+    uint32_t kthread = hle_current_kthread(ctx, base);
+    if (kthread) HLE_RET(PPC_LOAD32(base, kthread + 0x14C));
+    HLE_RET(hle_current_thread ? hle_current_thread->thread_id : 1);
 }
 HLE_IMPL(XRegisterThreadNotifyRoutine) { HLE_RET(0); }
 HLE_IMPL(XGetOverlappedResult) {
@@ -8402,9 +8530,19 @@ static void gpu_irq(uint32_t source) {
     static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t stack, pcr;
     if (pthread_mutex_trylock(&irq_lock) != 0) return;
-    if (!stack) {
+    if (!stack)
         stack = hle_alloc(gpu.base, 256 * 1024, 0x47505520u, 16);
-        pcr = hle_alloc(gpu.base, 0x1000, 0x50435220u, 16);
+    if (stack && !pcr)
+        pcr = hle_make_pcr(gpu.base, 0xFFFEu, stack, 256 * 1024,
+                           gpu.irq_callback);
+    if (!stack || !pcr) {
+        /* No complete PCR/KTHREAD: skip this IRQ delivery
+         * (retried on the next one) instead of running the
+         * guest callback with r13 == 0 / a NULL current_thread. */
+        fprintf(stderr, "[applex360] gpu irq skipped: "
+                        "stack=0x%08x pcr=0x%08x\n", stack, pcr);
+        pthread_mutex_unlock(&irq_lock);
+        return;
     }
     PPCContext ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -9037,12 +9175,29 @@ static void hle_init_common(PPCContext *ctx, uint8_t *base) {
     pthread_mutex_lock(&hle_lock);
     hle_ensure_heap(base);
     pthread_mutex_unlock(&hle_lock);
+    uint32_t stack_alloc = 0, stack_size = 0;
     if (!ctx->r[1]) {
-        uint32_t stack = hle_alloc(base, 1024 * 1024, 0x5354414Bu, 16);
-        ctx->r[1] = stack + 1024 * 1024 - 0x70;
+        stack_alloc = hle_alloc(base, 1024 * 1024, 0x5354414Bu, 16);
+        stack_size = 1024 * 1024;
+        ctx->r[1] = stack_alloc
+            ? stack_alloc + stack_size - 0x70 : 0;
+    } else if (ctx->r[1] <= 0xFFFFFFFFu
+               && (uint32_t)ctx->r[1] >= 1024 * 1024 - 0x70) {
+        /* Caller preset r1: keep it and its contents untouched.
+         * Our stack convention is r1 = top - 0x70 over a 1 MiB
+         * window, so describe that window in KTHREAD instead of
+         * leaving stack_base/limit zero. (Previously stack_alloc/
+         * stack_size stayed 0 here and the fields were bogus.) */
+        stack_size = 1024 * 1024;
+        stack_alloc = (uint32_t)ctx->r[1] + 0x70 - stack_size;
+    } else {
+        fprintf(stderr, "[applex360] preset r1=0x%08llx has no "
+                        "room for the 1 MiB stack window — "
+                        "refusing PCR\n",
+                (unsigned long long)ctx->r[1]);
     }
     if (!ctx->r[13])
-        ctx->r[13] = hle_alloc(base, 0x1000, 0x50435220u, 16);
+        ctx->r[13] = hle_make_pcr(base, 1, stack_alloc, stack_size, 0);
 }
 /*APPLEX360_GUEST_HLE_CORE_END*/
 
