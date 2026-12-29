@@ -27,10 +27,17 @@ import Foundation
 /// unpack): FPSCR arithmetic bits are not modelled (Rc copies
 /// FPSCR top nibble to CR1), VMX FP flushes denormals via FPCR
 /// FZ, saturating vector add/sub sets VSCR SAT via FPSR QC.
-/// Intra-function bl/bcl targets that are not known entries
-/// get a _sub_<target> wrapper (x2 = target, branch to the
-/// containing function, which dispatches on x2 after its
-/// prologue); direct call/tail sites also set x2 = target.
+/// Interior-entry wrappers are assigned globally (two-pass,
+/// mirroring x360/arm64.py): every direct-branch target that
+/// becomes a relocation (lk always; non-lk unless a local label
+/// inside its own function) and lies inside some emitted
+/// function range [address, end] without being a function start
+/// gets a defined _sub_<target> wrapper (x2 = target, branch to
+/// the containing function, which dispatches on x2 after its
+/// prologue; target == end dispatches to the epilogue).
+/// Overlapping containers: smallest range, then lowest address.
+/// Targets outside every range stay external for HLE thunks /
+/// unresolved stubs. Direct call/tail sites also set x2 = target.
 /// twi/tdi (condition evaluated), tw and sc call the runtime
 /// helper _ppc_trap(ctx, base, pc, word) — log-and-continue
 /// semantics live in the runtime, not here. vexptefp/vlogefp
@@ -487,6 +494,9 @@ enum Arm64Backend {
     private final class Compiler {
         let data: Data
         let entrySet: Set<UInt32>
+        // Global interior-wrapper assignment, parallel to the
+        // functions array passed to init (see globalInterior).
+        let interiorByFunction: [[UInt32]]
         var code = Data()
         var relocs: [Reloc] = []
         var defined: [(name: String, offset: Int)] = []
@@ -499,6 +509,154 @@ enum Arm64Backend {
         init(data: Data, functions: [Lifter.Function]) {
             self.data = data
             self.entrySet = Set(functions.map { $0.address })
+            self.interiorByFunction = Self.globalInterior(
+                data: data, functions: functions,
+                entrySet: self.entrySet)
+        }
+
+        /// Two-pass global interior-wrapper assignment (mirror of
+        /// x360/arm64.py `_global_interior_wrappers`).
+        ///
+        /// Pass 1 pre-scans ALL functions' direct branches
+        /// (op18/op16) and collects the unique targets that
+        /// become relocations under branchAction semantics: lk
+        /// always relocates; non-lk is a local label only inside
+        /// its own function range [address, end] when it is not
+        /// a known entry, otherwise a tail relocation. Function
+        /// starts are dropped (already defined, no wrapper).
+        ///
+        /// Pass 2 claims each remaining target that lies inside
+        /// an emitted range [address, end] (target == end is the
+        /// epilogue wrapper) for exactly one containing function,
+        /// which gains the x2 dispatch entry + defined wrapper.
+        /// Targets outside every range stay external (HLE thunks
+        /// / unresolved stubs). Overlapping containers resolve
+        /// deterministically: smallest range, then lowest
+        /// address (then lowest index, for duplicate ranges).
+        /// A container is only eligible when the target is
+        /// instruction-aligned inside it ((target - address) % 4
+        /// == 0), so the dispatch label always exists; branch
+        /// targets and function starts are 4-aligned in practice.
+        ///
+        /// Cost O((functions + targets) log targets): ranges are
+        /// visited smallest-first and each target is claimed once
+        /// via a disjoint-set "next unclaimed" index per
+        /// alignment class, so Deadpool scale (55k functions,
+        /// ~430k branch sites) never does an O(n^2)
+        /// containing-function search.
+        private static func globalInterior(
+            data: Data, functions: [Lifter.Function],
+            entrySet: Set<UInt32>
+        ) -> [[UInt32]] {
+            var assigned = [[UInt32]](
+                repeating: [], count: functions.count)
+            var candidates: Set<UInt32> = []
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                for fn in functions {
+                    var j = 0
+                    while j + 4 <= fn.size {
+                        let pc = fn.address &+ UInt32(j)
+                        let offset = fn.fileOffset + j
+                        let word = UInt32(raw[offset]) << 24
+                            | UInt32(raw[offset + 1]) << 16
+                            | UInt32(raw[offset + 2]) << 8
+                            | UInt32(raw[offset + 3])
+                        let op = word >> 26
+                        if op == 18 || op == 16 {
+                            let lk = word & 1 != 0
+                            let aa = (word >> 1) & 1 != 0
+                            let masked = op == 18
+                                ? word & 0x03FF_FFFC
+                                : word & 0xFFFC
+                            let bits: UInt32 = op == 18 ? 26 : 16
+                            let shift = 32 - bits
+                            let disp = Int32(
+                                bitPattern: masked << shift)
+                                >> Int32(shift)
+                            let target = aa
+                                ? UInt32(bitPattern: disp)
+                                : pc &+ UInt32(bitPattern: disp)
+                            let local = !lk
+                                && UInt64(target)
+                                    >= UInt64(fn.address)
+                                && UInt64(target) <= fn.end
+                                && !entrySet.contains(target)
+                            if !local
+                                && !entrySet.contains(target) {
+                                candidates.insert(target)
+                            }
+                        }
+                        j += 4
+                    }
+                }
+            }
+            if candidates.isEmpty || functions.isEmpty {
+                return assigned
+            }
+            // Sorted candidates split by alignment class: a
+            // function can only claim targets with
+            // target % 4 == address % 4.
+            var byClass: [[UInt32]] = [[], [], [], []]
+            for target in candidates {
+                byClass[Int(target & 3)].append(target)
+            }
+            for cls in 0..<4 { byClass[cls].sort() }
+            // parent[cls][i] = next possibly-unclaimed index
+            // >= i in that class (count is the sentinel).
+            var parent: [[Int]] = byClass.map {
+                Array(0...$0.count)
+            }
+            func find(_ cls: Int, _ start: Int) -> Int {
+                var root = start
+                while parent[cls][root] != root {
+                    root = parent[cls][root]
+                }
+                var idx = start
+                while parent[cls][idx] != root {
+                    let next = parent[cls][idx]
+                    parent[cls][idx] = root
+                    idx = next
+                }
+                return root
+            }
+            // Smallest range first, then lowest address: the
+            // first range to claim a target is its container.
+            let order = functions.indices.sorted { a, b in
+                if functions[a].size != functions[b].size {
+                    return functions[a].size < functions[b].size
+                }
+                if functions[a].address != functions[b].address {
+                    return functions[a].address
+                        < functions[b].address
+                }
+                return a < b
+            }
+            for fnIndex in order {
+                let fn = functions[fnIndex]
+                let cls = Int(fn.address & 3)
+                let targets = byClass[cls]
+                if targets.isEmpty { continue }
+                // Binary search: first candidate >= fn.address.
+                var lo = 0
+                var hi = targets.count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if targets[mid] < fn.address {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                var idx = find(cls, lo)
+                while idx < targets.count
+                    && UInt64(targets[idx]) <= fn.end {
+                    assigned[fnIndex].append(targets[idx])
+                    parent[cls][idx] = idx + 1 // claimed
+                    idx = find(cls, idx)
+                }
+            }
+            for i in assigned.indices { assigned[i].sort() }
+            return assigned
         }
 
         func be32(_ offset: Int) -> UInt32 {
@@ -507,36 +665,16 @@ enum Arm64Backend {
                 | UInt32(data[offset + 3])
         }
 
-        func compileFunction(_ fn: Lifter.Function) {
-            // Pre-scan: intra-function bl/bcl targets that are
-            // not known entries get interior-entry wrappers
-            // (below), dispatched on x2 after the prologue.
-            // Target may be fn.end itself (branch to the
-            // epilogue = return); the function start needs no
-            // wrapper (default fallthrough).
-            var interiorSet: Set<UInt32> = []
-            var j = 0
-            while j + 4 <= fn.size {
-                let pc = fn.address &+ UInt32(j)
-                let word = be32(fn.fileOffset + j)
-                let op = Int(word >> 26)
-                if (op == 18 || op == 16) && word & 1 != 0 {
-                    let aa = (word >> 1) & 1 != 0
-                    let disp = op == 18
-                        ? sign(word & 0x03FF_FFFC, 26)
-                        : sign(word & 0xFFFC, 16)
-                    let target = aa ? UInt32(bitPattern: disp)
-                        : pc &+ UInt32(bitPattern: disp)
-                    if UInt64(target) >= UInt64(fn.address)
-                        && UInt64(target) <= fn.end
-                        && target != fn.address
-                        && !entrySet.contains(target) {
-                        interiorSet.insert(target)
-                    }
-                }
-                j += 4
-            }
-            let interior = interiorSet.sorted()
+        func compileFunction(_ fn: Lifter.Function,
+                             interior: [UInt32]) {
+            // `interior` is this function's global wrapper
+            // assignment (globalInterior): reloc targets inside
+            // [fn.address, fn.end], not the start, possibly
+            // branched to only from other functions. Each gets
+            // an x2 dispatch entry after the prologue (below)
+            // and a defined wrapper after the body. Target may
+            // be fn.end itself (dispatch to the epilogue =
+            // return); the start needs no wrapper (fallthrough).
 
             let em = Emitter()
             let baseOffset = code.count
@@ -685,8 +823,9 @@ enum Arm64Backend {
         /// Direct branch action (condition already handled).
         /// Intra-function: jump label (fn.end = epilogue).
         /// Call: guest LR + BL reloc to _sub_<target> — a
-        /// non-entry interior target resolves to its wrapper
-        /// (x2 dispatch, see compileFunction). External tail:
+        /// non-entry target inside any emitted function resolves
+        /// to its global wrapper (x2 dispatch, see
+        /// globalInterior). External tail:
         /// frame restore + B reloc.
         func branchAction(_ em: Emitter, target: UInt32, lk: Bool,
                           pc: UInt32, fn: Lifter.Function,
@@ -3680,8 +3819,9 @@ enum Arm64Backend {
 
         let compiler = Compiler(data: found.data,
                                 functions: found.functions)
-        for fn in found.functions {
-            compiler.compileFunction(fn)
+        for (index, fn) in found.functions.enumerated() {
+            compiler.compileFunction(
+                fn, interior: compiler.interiorByFunction[index])
         }
 
         let object = machObject(compiler)

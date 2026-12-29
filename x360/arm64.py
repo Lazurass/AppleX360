@@ -9,7 +9,8 @@ Coverage (v3): the integer core plus scalar FPU (op48-55/59/63, FP
 indexed loads/stores), VMX128/AltiVec (op4/5/6, vector loads/stores
 incl. partial lvlx/lvrx forms), carry arithmetic, ``rld*`` rotates,
 cache ops as host-coherent nops (``dcbz`` zeroes), indexed update
-forms, intra-function ``bl``/``bcl`` to non-entry targets (entry
+forms, global interior-entry wrappers for direct ``bl``/``bcl`` and
+tail-branch reloc targets inside any emitted function (entry
 wrappers + ``x2`` dispatch, no code duplication), segment/MSR state
 (``mfmsr/mtmsr/mfsr/mtsr/mfsrin/mtsrin``), single-thread reservations
 (``lwarx/stwcx.`` family), traps (``twi/tdi/tw/sc`` via the runtime
@@ -52,11 +53,20 @@ entry selector in ``x2``)::
 A direct call to ``sub_<pc>`` falls through the dispatch to the
 function start (call sites emitted here set ``x2`` to the exact call
 target, so a stale ``x2`` cannot misdispatch; a runtime calling
-``sub_<pc>`` directly should likewise pass ``entry = pc``).  Each
-interior ``bl``/``bcl`` target gets a defined wrapper symbol
-``_sub_<target>`` after the body: it loads ``x2 = target`` and tail
-branches (``B`` relocation) to ``_sub_<pc>``, whose dispatch jumps to
-the interior label.  Guest traps call the runtime hook
+``sub_<pc>`` directly should likewise pass ``entry = pc``).  Wrapper
+assignment is a global two-pass over every emitted function (see
+``_global_interior_wrappers``): every direct-branch target that
+becomes a relocation -- ``lk`` always, non-``lk`` unless it is a
+local label inside its own function -- and that lies inside some
+emitted function range ``[address, end]`` without being a function
+start gets a defined wrapper symbol ``_sub_<target>`` after the
+containing body: it loads ``x2 = target`` and tail branches (``B``
+relocation) to the containing ``_sub_<pc>``, whose dispatch jumps to
+the interior label (``target == end`` dispatches to the epilogue).
+Overlapping containers resolve deterministically to the smallest
+range, then the lowest address.  Targets outside every emitted
+range stay external for HLE thunks / unresolved stubs.  Guest traps
+call the runtime hook
 ``_ppc_trap(ctx, base, pc, word)`` (x0-x3), the log-and-continue
 equivalent of Translator's ``PPC_TRAP``; indirect calls keep using
 ``_ppc_call_indirect(ctx, base, target)``.
@@ -74,6 +84,7 @@ immediate, 32-bit shift results are zero-extended).
 
 from __future__ import annotations
 
+import bisect
 import struct
 from dataclasses import dataclass, field
 
@@ -2781,8 +2792,8 @@ def _compile_word(e: _Emitter, word: int, pc: int):
         target = (li & 0xFFFFFFFF) if aa else (pc + li) & 0xFFFFFFFF
         intra = target in e.pc_map
         if lk:
-            # Intra-function non-entry targets resolve to the entry
-            # wrapper defined after this body (compile_function).
+            # Non-entry targets inside any emitted function resolve
+            # to its global interior wrapper (write_macho_object).
             e.set_lr(pc)
             e.call_args()
             e.bl_reloc(f"_sub_{target:08x}", target)
@@ -2968,23 +2979,118 @@ def _compile_word(e: _Emitter, word: int, pc: int):
     return f"op{op} not implemented"
 
 
-def _call_target(word: int, pc: int):
-    """Guest target of an op18/op16 lk=1 word, else None."""
-    if not word & 1:
-        return None
+def _branch_target(word: int, pc: int):
+    """(guest target, lk) of an op18/op16 direct branch, else None."""
     op = word >> 26
     if op == 18:
         li = _sign(word & 0x03FFFFFC, 26)
-        return (li & 0xFFFFFFFF) if (word >> 1) & 1 \
+        target = (li & 0xFFFFFFFF) if (word >> 1) & 1 \
             else (pc + li) & 0xFFFFFFFF
-    if op == 16:
+    elif op == 16:
         bd = _sign(word & 0xFFFC, 16)
-        return (bd & 0xFFFFFFFF) if (word >> 1) & 1 \
+        target = (bd & 0xFFFFFFFF) if (word >> 1) & 1 \
             else (pc + bd) & 0xFFFFFFFF
-    return None
+    else:
+        return None
+    return target, bool(word & 1)
 
 
-def compile_function(words, pc: int, known_entries=None) -> CompileResult:
+def _reloc_targets(functions: dict, known: set) -> set:
+    """Unique direct-branch targets that become relocations.
+
+    Mirrors branchAction semantics in the Swift backend: ``lk``
+    branches always relocate; a non-``lk`` branch is a local label
+    only when its target lies inside its own function range
+    ``[address, end]`` and is not a known entry, otherwise it is a
+    tail relocation.  Function starts / known entries are dropped
+    here: they are already defined, so they need no wrapper.
+    """
+    targets = set()
+    for pc in sorted(functions):
+        words = functions[pc]
+        end = pc + 4 * len(words)
+        for i, word in enumerate(words):
+            branch = _branch_target(word & 0xFFFFFFFF,
+                                    (pc + 4 * i) & 0xFFFFFFFF)
+            if branch is None:
+                continue
+            target, lk = branch
+            if not lk and pc <= target <= end and target not in known:
+                continue                    # local label, no reloc
+            if target not in known:
+                targets.add(target)
+    return targets
+
+
+def _global_interior_wrappers(functions: dict, known: set) -> dict:
+    """Assign each interior reloc target to its containing function.
+
+    Two-pass global assignment (the fix for cross-function interior
+    targets staying undefined ``_sub_*``): pre-scan every function's
+    direct-branch reloc targets (``_reloc_targets``), then claim each
+    target that lies inside an emitted range ``[address, end]``
+    (``target == end`` is the epilogue wrapper) for exactly one
+    containing function, which gains the ``x2`` dispatch entry and
+    the defined ``_sub_<target>`` wrapper.  Targets outside every
+    range are unassigned and stay external (HLE thunks / unresolved
+    stubs).  Overlapping containers: smallest range wins, then the
+    lowest address -- deterministic regardless of dict order.  A
+    container is only eligible when the target is instruction
+    aligned inside it (``(target - address) % 4 == 0``), so the
+    dispatch label always exists; in practice branch targets and
+    function starts are both 4-aligned.
+
+    Returns ``{guest_pc: [interior targets, sorted]}`` for every
+    function.  Cost is O((functions + targets) log targets): ranges
+    are visited smallest-first and each target is claimed once via a
+    disjoint-set "next unclaimed" index per alignment class, so
+    Deadpool scale (55k functions, ~430k branch sites) never does an
+    O(n^2) containing-function search.
+    """
+    assigned = {pc: [] for pc in functions}
+    targets = _reloc_targets(functions, known)
+    if not targets or not functions:
+        return assigned
+    # Sorted candidate targets split by alignment class: a function
+    # can only claim targets with target % 4 == address % 4.
+    by_class = [[], [], [], []]
+    for target in targets:
+        by_class[target & 3].append(target)
+    for candidates in by_class:
+        candidates.sort()
+    # parent[c][i] = next possibly-unclaimed index >= i in class c
+    # (index len(candidates) is the exhausted sentinel).
+    parent = [list(range(len(candidates) + 1))
+              for candidates in by_class]
+
+    def find(cls, idx):
+        root = idx
+        while parent[cls][root] != root:
+            root = parent[cls][root]
+        while parent[cls][idx] != root:     # path compression
+            parent[cls][idx], idx = root, parent[cls][idx]
+        return root
+
+    ranges = sorted(
+        ((4 * len(functions[pc]), pc) for pc in functions))
+    for size, pc in ranges:                 # smallest, then lowest
+        candidates = by_class[pc & 3]
+        if not candidates:
+            continue
+        cls = pc & 3
+        end = pc + size
+        idx = find(cls, bisect.bisect_left(candidates, pc))
+        while idx < len(candidates) and candidates[idx] <= end:
+            assigned[pc].append(candidates[idx])
+            parent[cls][idx] = idx + 1      # claimed; skip next time
+            idx = find(cls, idx)
+    for interior in assigned.values():
+        interior.sort()
+    return assigned
+
+
+def compile_function(words, pc: int, known_entries=None,
+                     interior_targets=None) -> CompileResult:
     """Translate one guest function to AArch64 machine code.
 
     ``words`` are big-endian-decoded PPC instruction words at guest
@@ -2994,25 +3100,39 @@ def compile_function(words, pc: int, known_entries=None) -> CompileResult:
     address still emit a ``BL`` relocation against ``_sub_XXXXXXXX``
     for the linker/runtime to resolve.
 
-    Interior ``bl``/``bcl`` targets (inside ``[pc, pc + 4*len]``,
-    not ``pc`` itself, not a known entry) get an entry wrapper: the
-    body dispatches on ``x2`` right after the prologue (default
-    fallthrough is the function start), and one wrapper per interior
-    target is appended after the epilogue+ret -- ``mov x2, target``
-    then a ``B`` relocation to ``_sub_<pc>`` -- defined as
-    ``_sub_<target>`` in ``result.extra_symbols``.  No guest code is
-    duplicated.
+    Interior targets get an entry wrapper: the body dispatches on
+    ``x2`` right after the prologue (default fallthrough is the
+    function start), and one wrapper per interior target is appended
+    after the epilogue+ret -- ``mov x2, target`` then a ``B``
+    relocation to ``_sub_<pc>`` -- defined as ``_sub_<target>`` in
+    ``result.extra_symbols``.  No guest code is duplicated.
+
+    ``interior_targets`` is the global assignment for this function
+    from ``_global_interior_wrappers`` (targets inside
+    ``[pc, pc + 4*len]``, not ``pc`` itself, not a known entry,
+    possibly branched to only from other functions).  When omitted,
+    only this function's own ``bl``/``bcl`` interior targets are
+    wrapped (single-function use); ``write_macho_object`` always
+    passes the global assignment.
     """
     words = [w & 0xFFFFFFFF for w in words]
     known = set(known_entries or ())
     end = (pc + 4 * len(words)) & 0xFFFFFFFF
-    interior = sorted({
-        target for i, word in enumerate(words)
-        if (target := _call_target(word, (pc + 4 * i) & 0xFFFFFFFF))
-        is not None
-        and pc <= target <= end and target != pc
-        and target not in known and (target - pc) % 4 == 0
-    })
+    if interior_targets is None:
+        interior = sorted({
+            target for i, word in enumerate(words)
+            if (branch := _branch_target(
+                word, (pc + 4 * i) & 0xFFFFFFFF)) is not None
+            for target, lk in (branch,)
+            if lk and pc <= target <= end and target != pc
+            and target not in known and (target - pc) % 4 == 0
+        })
+    else:
+        interior = sorted({
+            target for target in interior_targets
+            if pc <= target <= pc + 4 * len(words) and target != pc
+            and target not in known and (target - pc) % 4 == 0
+        })
     # Pass 1: emit with placeholders.  Sequence lengths depend only on the
     # word itself, so guest-pc -> host-offset is exact after one pass;
     # pass 2 (Emitter.finish) patches intra-function branch offsets.
@@ -3085,16 +3205,22 @@ def write_macho_object(functions: dict, known_entries=None):
 
     Returns ``(object_bytes, stats)``.  Each function becomes a defined
     external symbol ``_sub_XXXXXXXX``, as does each interior-entry
-    wrapper (``CompileResult.extra_symbols``); relocation targets that
-    are not defined here (including ``_ppc_call_indirect`` and
-    ``_ppc_trap``) become undefined external symbols for the guest
-    runtime/HLE to provide.
+    wrapper (``CompileResult.extra_symbols``).  Wrappers are assigned
+    globally (``_global_interior_wrappers``): a direct-branch reloc
+    target inside any emitted function -- including a call or tail
+    branch from a *different* function into this one's interior --
+    resolves to a defined wrapper here instead of staying undefined.
+    Relocation targets outside every emitted range (including
+    ``_ppc_call_indirect`` and ``_ppc_trap``) become undefined
+    external symbols for the guest runtime/HLE to provide.
     """
     known = set(known_entries or ()) | set(functions)
+    interior = _global_interior_wrappers(functions, known)
     compiled = {}
     for guest_pc in sorted(functions):
         compiled[guest_pc] = compile_function(
-            functions[guest_pc], guest_pc, known)
+            functions[guest_pc], guest_pc, known,
+            interior_targets=interior[guest_pc])
 
     code = bytearray()
     offsets = {}

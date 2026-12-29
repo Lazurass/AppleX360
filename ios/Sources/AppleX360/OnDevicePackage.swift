@@ -24,16 +24,19 @@ import Foundation
 ///   files already in Documents are never overwritten (guest
 ///   side honours this when it copies the seed out).
 ///
-/// Honest limits: the template shell contains no compiled guest
-/// code (Compile stage still needs Mac/CI clang, or a future
-/// direct ARM64 backend — iBuilder never compiles either, it
-/// rewrites native ARM64; PPC has no such shortcut). The IPA is
-/// therefore stamped playable:false. If no guest template is
-/// embedded in this build, packaging stops loudly instead of
-/// faking an IPA.
+/// Honest limits: when the on-device linker produced
+/// Documents/GuestCode.dylib (docs/LINK.md Build B) it is injected
+/// as Frameworks/GuestCode.dylib with GameData/imports.bin, and
+/// the manifest is stamped linked:true — but linked is NOT
+/// boot-proven, so playable stays false until a signed guest IPA
+/// boots to its first stub/crash-diag line. Without a dylib the
+/// package is the previous export-only shell (linked:false). If
+/// no guest template is embedded in this build, packaging stops
+/// loudly instead of faking an IPA.
 enum OnDevicePackage {
     enum Outcome {
-        case packaged(fileName: String, bytes: Int64, sha256: String)
+        case packaged(fileName: String, bytes: Int64, sha256: String,
+                      linked: Bool)
         case noTemplate
         case failed(String)
     }
@@ -150,6 +153,42 @@ enum OnDevicePackage {
             try fm.copyItem(
                 at: basefile,
                 to: gameData.appendingPathComponent("basefile.pe"))
+            // Linked guest code + import table, when the linker
+            // produced them this build (stale outputs are cleared
+            // before Compile; absence = honest export-only).
+            let dylibSource = docs.appendingPathComponent(
+                "GuestCode.dylib")
+            let importsSource = docs.appendingPathComponent(
+                "imports.bin")
+            func fileSize(_ url: URL) -> Int64 {
+                ((try? fm.attributesOfItem(atPath: url.path))?[.size]
+                    as? NSNumber)?.int64Value ?? 0
+            }
+            let dylibBytes = fileSize(dylibSource)
+            let linked = dylibBytes > 0
+            let importsBytes = fileSize(importsSource)
+            if linked {
+                let frameworks = app.appendingPathComponent(
+                    "Frameworks")
+                try fm.createDirectory(
+                    at: frameworks, withIntermediateDirectories: true)
+                let dylibDest = frameworks.appendingPathComponent(
+                    "GuestCode.dylib")
+                try fm.copyItem(at: dylibSource, to: dylibDest)
+                // Nested dylib must stay executable in the zip
+                // (ZipWriter preserves the exec bit as 0755).
+                try fm.setAttributes([.posixPermissions: 0o755],
+                                     ofItemAtPath: dylibDest.path)
+                guard fileSize(dylibDest) == dylibBytes else {
+                    return .failed("staged GuestCode.dylib size "
+                                   + "mismatch")
+                }
+            }
+            if importsBytes > 0 {
+                try fm.copyItem(
+                    at: importsSource,
+                    to: gameData.appendingPathComponent("imports.bin"))
+            }
             let exported = app.appendingPathComponent("ExportedGame")
             let seed = exported.appendingPathComponent("documents")
             try fm.createDirectory(at: seed,
@@ -168,10 +207,28 @@ enum OnDevicePackage {
                 "titleID": titleID,
                 "bundleID": bundleID,
                 "signature": "adhoc-export",
+                "signatureNote": linked
+                    ? "adhoc-export: contains linked guest code "
+                        + "(Frameworks/GuestCode.dylib); sign "
+                        + "externally incl. the nested dylib, keep "
+                        + "both entitlements; not boot-proven"
+                    : "adhoc-export: no linked guest code; sign "
+                        + "externally, keep both entitlements",
                 "playable": false,
-                "compile": "not compiled: no clang on iOS; guest "
-                    + "code compiles on Mac/CI from the export "
-                    + "bundle (tools/package_guest_ipa.sh)",
+                "linked": linked,
+                "guestCode": linked
+                    ? "Frameworks/GuestCode.dylib" : "none",
+                "guestCodeBytes": dylibBytes,
+                "importsBin": importsBytes > 0,
+                "compile": linked
+                    ? "linked on-device: Frameworks/"
+                        + "GuestCode.dylib (zero undefined symbols) "
+                        + "+ GameData/imports.bin; not boot-proven, "
+                        + "playable:false until the signed guest "
+                        + "boots to its first stub/crash-diag line"
+                    : "not linked: no GuestCode.dylib (link "
+                        + "skipped/failed or unsupported > 0); "
+                        + "export-only shell",
                 "functions": translated.functions,
                 "instructions": translated.instructions,
                 "unimplemented": translated.unimplemented,
@@ -210,12 +267,21 @@ enum OnDevicePackage {
             let entries = try ZipWriter.zip(
                 directory: staging, rootName: "Payload",
                 to: stagedIPA)
-            let required = [
+            var required = [
                 "Payload/\(appName).app/Info.plist",
                 "Payload/\(appName).app/\(executable)",
                 "Payload/\(appName).app/GameData/basefile.pe",
                 "Payload/\(appName).app/ExportedGame/manifest.json",
             ]
+            if linked {
+                required.append(
+                    "Payload/\(appName).app/Frameworks/"
+                    + "GuestCode.dylib")
+            }
+            if importsBytes > 0 {
+                required.append(
+                    "Payload/\(appName).app/GameData/imports.bin")
+            }
             for name in required where !entries.contains(name) {
                 let sample = entries.prefix(5)
                     .joined(separator: ", ")
@@ -234,7 +300,7 @@ enum OnDevicePackage {
             try? fm.removeItem(at: destination)
             try fm.moveItem(at: stagedIPA, to: destination)
             return .packaged(fileName: fileName, bytes: size,
-                             sha256: digest)
+                             sha256: digest, linked: linked)
         } catch {
             return .failed(error.localizedDescription)
         }

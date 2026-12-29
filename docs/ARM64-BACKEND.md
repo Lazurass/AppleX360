@@ -36,6 +36,28 @@ categories — supported +11 (`vexptefp128`/`vlogefp128` 7 +
 from the beta-78 counts, not a measured result: the exact
 native % is whatever the next log reports.
 
+Deadpool beta-79 then reported 3,925,382/3,925,382 native
+(100%), 0 unsupported, `arm64.o` 121,894,686 bytes — but the link
+proof exposed the next gap: 430,436 relocations, only 34,828
+resolved internal, 82,025 external `_sub_*` symbols, 42,729
+runtime-hook relocations, text 114,252,136 bytes, max branch
+delta 114,051,080, 0 out of range. Root cause: interior-entry
+wrappers were only generated for `lk` targets inside the *same*
+function, while most direct branch targets are interior entry
+points of *other* `.pdata` functions (55,584 functions, 88,773
+entry points), so they stayed undefined. The global two-pass
+wrapper assignment below is the fix: every direct-branch reloc
+target inside any emitted function range gets a defined wrapper
+in its containing function. Expected next log (not claimed —
+exact Deadpool numbers only come from that log): resolved
+internal up by the relocations to those targets plus one wrapper
+relocation per new wrapper, external `_sub_*` down to
+imports/unresolved stubs only (targets outside every emitted
+range), relocations and text bytes up by the wrapper/dispatch
+code, native % and unsupported unchanged. Compile stays orange
+and the manifest stays `complete: false` / `playable: false`:
+defined wrappers are not a linked, booting guest.
+
 ## API
 
 ```python
@@ -55,14 +77,17 @@ obj_bytes, stats = write_macho_object({guest_pc: words, ...})
 ```
 
 `known_entries` lists guest addresses that exist as `_sub_XXXXXXXX`
-symbols elsewhere. A call whose target lies inside the word range
-being compiled and is a known entry is a plain `BL` relocation to
-that symbol. Any other interior `bl`/`bcl` target gets an entry
-wrapper (below), so it is supported too. Calls to any other address
-always emit a `BL` relocation against `_sub_XXXXXXXX`.
-`write_macho_object` automatically treats every function it is given
-as a known entry, and defines wrapper symbols alongside the function
-symbols (duplicate-guarded if a wrapper target is also a function).
+symbols elsewhere. A call to a known entry is a plain `BL`
+relocation to that symbol and is never re-wrapped, even if it lies
+inside an emitted function. `compile_function` alone wraps only its
+own interior `bl`/`bcl` targets; `write_macho_object` automatically
+treats every function it is given as a known entry and passes each
+function its **global** wrapper assignment (below), so a call or
+tail branch from one function into another function's interior
+resolves to a defined wrapper in the containing function. Calls to
+addresses outside every emitted range still emit a `BL` relocation
+against an undefined `_sub_XXXXXXXX` for HLE thunks / unresolved
+stubs to provide.
 
 ## ABI
 
@@ -80,14 +105,37 @@ void ppc_trap(PPCContext *ctx, uint8_t *base, uint32_t pc, uint32_t word);
   `ret`.
 - `x19 = ctx`, `x20 = base` for the whole function (callee-saved, so
   they survive calls). `x8`–`x17` are scratch.
-- **Interior entries**: if the function contains `bl`/`bcl` targets
-  inside `[pc, pc + 4*len]` that are neither `pc` itself nor known
-  entries, the body dispatches on `x2` right after the prologue
-  (`cmp x2, target; b.eq label` per interior target, sorted; default
-  fallthrough is the function start), and one wrapper per target is
-  appended after the epilogue+`ret`: `mov x2, target; b _sub_<pc>`
-  (relocation), defined as `_sub_<target>`. No guest code is
-  duplicated; a wrapper call returns straight to its caller.
+- **Interior entries (global two-pass)**: pass 1 pre-scans *all*
+  emitted functions' direct branches (op18/op16) and collects the
+  unique targets that become relocations — `lk` always; non-`lk`
+  unless the target is a local label inside its own function range
+  `[address, end]` and not a known entry, in which case it stays a
+  local jump with no relocation. Function starts / known entries
+  need no wrapper (already defined). Pass 2 assigns each remaining
+  target that lies inside some emitted range `[address, end]`
+  (`target == end` = epilogue wrapper) to exactly one containing
+  function: that body dispatches on `x2` right after the prologue
+  (`cmp x2, target; b.eq label` per assigned target, sorted;
+  default fallthrough is the function start), and one wrapper per
+  target is appended after its epilogue+`ret`:
+  `mov x2, target; b _sub_<containing pc>` (relocation), defined
+  as `_sub_<target>`. No guest code is duplicated; a wrapper call
+  returns straight to its caller. Overlapping containers resolve
+  deterministically to the **smallest range, then the lowest
+  address**; a container is only eligible when the target is
+  instruction-aligned inside it (`(target - address) % 4 == 0`), so
+  the dispatch label always exists. Targets outside every emitted
+  range stay external — those are the imports/HLE thunks and
+  unresolved stubs the linker must provide, and they are the only
+  `_sub_*` symbols expected to remain undefined. Assignment is
+  O((functions + targets) log targets) (ranges visited
+  smallest-first, each target claimed once via a disjoint-set
+  next-unclaimed index per alignment class), not an O(n²)
+  containing-function search, so Deadpool scale (55k functions,
+  ~430k branch sites) stays reasonable on-device. The Swift mirror
+  (`Arm64Backend.swift` `globalInterior`) implements the identical
+  assignment; result fields and log format are unchanged, only the
+  link-proof numbers move.
 - **Every direct call/tail site sets `x2 = target`** immediately
   before its `BL`/`B` relocation to `_sub_<target>`, so a stale `x2`
   left by a prior wrapper call can never false-match the callee's
@@ -219,7 +267,8 @@ their conventions and documented approximations:
   non-OE), `rld*`, cache ops (host-coherent nops, `dcbz` zeroes),
   indexed-update loads/stores, `ldx/stdx/lwax/ldbrx/stdbrx`, `mtcrf`,
   `mulhd/mulhdu`, `sld/srd/srad/sradi`, `cntlzd`, XER/VRSAVE SPRs.
-- v3 additions: interior `bl`/`bcl` entry wrappers + `x2` dispatch
+- v3 additions: global interior entry wrappers (direct call/tail
+  reloc targets inside any emitted function) + `x2` dispatch
   (x2=target at every direct call/tail site), `mfmsr/mtmsr/mfsr/mtsr/
   mfsrin/mtsrin`, reservations (`lwarx/ldarx/lbarx/lharx`,
   `stwcx./stdcx./stbcx./sthcx.`), traps (`twi/tdi` TO-evaluated,
@@ -267,9 +316,11 @@ the code only runs on Apple silicon.
 
 ## Next steps
 
-1. On-device log after the beta-78 last-23 fix: exact native %
-   + top unsupported for Deadpool (expected zero unsupported
-   from the beta-78 categories; verify, don't assume).
+1. On-device log after the global-wrapper fix: exact link-proof
+   numbers for Deadpool (beta-79 baseline above; expected
+   external `_sub_*` = imports/unresolved stubs only, resolved
+   internal up, max branch delta still in range — verify, don't
+   assume). Native % was already 100% at beta-79.
 2. Remaining named gaps (OE, `lswx/stswx`, privileged/SPRs) as
    counts demand. (Translator/lift `sradi` sh >= 32 xo827 decode
    fixed alongside the last-23 backend fix.)

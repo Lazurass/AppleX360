@@ -87,9 +87,12 @@ enum ExportBundle {
         if hle != nil {
             sources.append(("hle.c", docs.appendingPathComponent("hle.c")))
         }
-        // Direct ARM64 backend output (integer core v1) rides
-        // along when present; absence never blocks the export.
-        for name in ["arm64.o", "arm64-manifest.json"] {
+        // Direct ARM64 backend output + on-device linked guest
+        // code ride along when present; absence never blocks the
+        // export. GuestCode.dylib is the user's game code, same
+        // never-commit rule as the lifted C.
+        for name in ["arm64.o", "arm64-manifest.json",
+                     "GuestCode.dylib", "imports.bin"] {
             let url = docs.appendingPathComponent(name)
             if fm.fileExists(atPath: url.path) {
                 sources.append((name, url))
@@ -129,11 +132,18 @@ enum ExportBundle {
 
         let bundleID = "com.lazura.applex360.guest."
             + titleID.lowercased()
+        let linked = sources.contains { $0.name == "GuestCode.dylib" }
         let manifest: [String: Any] = [
             "format": 1,
-            "status": "not compiled, not packaged: no clang on iOS; "
-                + "run the commands in BUILD-README.md on Mac/CI",
+            "status": linked
+                ? "linked on-device (GuestCode.dylib, zero "
+                    + "undefined symbols), not boot-proven, not "
+                    + "playable; Mac/CI route in BUILD-README.md "
+                    + "still applies to the lifted C"
+                : "not compiled, not packaged: no clang on iOS; "
+                    + "run the commands in BUILD-README.md on Mac/CI",
             "playable": false,
+            "linked": linked,
             "title": profile.title,
             "region": profile.region,
             "titleID": titleID,
@@ -180,7 +190,7 @@ enum ExportBundle {
         let readme = """
         # \(profile.title) (\(profile.region)) — compile export
 
-        Status: **not compiled, not packaged, not playable.**
+        Status: **\(linked ? "linked on-device (GuestCode.dylib), not boot-proven" : "not compiled, not packaged"), not playable.**
         iOS has no clang; this folder is the hand-off to Mac/CI.
         Coverage \(translated.coveragePercent)% / \
         \(translated.unimplemented) unimplemented means translated,
@@ -189,7 +199,7 @@ enum ExportBundle {
         Contents: lifted.h + \(translated.chunks) lifted-*.c chunks,
         runtime.c, hle.c, basefile.pe (boot image), default.xex,
         compile-manifest.json, export-manifest.json (SHA-256 per
-        file), Guest.entitlements.
+        file), Guest.entitlements\(linked ? ", GuestCode.dylib + imports.bin (on-device link, docs/LINK.md)" : "").
 
         **Never commit this folder or the packaged IPA** — lifted C
         and basefile.pe are your game code.

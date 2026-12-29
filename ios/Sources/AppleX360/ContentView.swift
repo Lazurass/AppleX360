@@ -652,9 +652,13 @@ struct ContentView: View {
                 await uiLog("[verify] exact profile matched: \(profile.title) (\(profile.region))")
                 await uiLog("[profile] furthest-stage=\(profile.furthestStage) hints=\(profile.hintsFile ?? "none")")
                 var titleIDHex = "00000000"
+                var entryPoint: UInt32 = 0
+                var imageBase: UInt32 = 0
                 do {
                     let info = try XexInfo.parse(url: XexInfo.extractedXexURL())
                     titleIDHex = String(format: "%08X", info.titleID)
+                    entryPoint = info.entryPoint
+                    imageBase = info.imageBase
                     await uiLog("[decrypt] XEX2 flags=0x\(String(info.moduleFlags, radix: 16)) header=\(info.headerSize) security@\(info.securityOffset) optional=\(info.optionalHeaders.count)")
                     await uiLog("[decrypt] entry=0x\(String(info.entryPoint, radix: 16)) base=0x\(String(info.imageBase, radix: 16)) title=\(String(format: "%08X", info.titleID))")
                     await uiLog("[decrypt] encryption=\(info.encryption) compression=\(info.compression) image=\(info.imageSize) load=0x\(String(info.loadAddress, radix: 16)) pages=\(info.pageDescriptors)")
@@ -764,10 +768,26 @@ struct ContentView: View {
                             // iOS): PPC -> AArch64 machine code ->
                             // arm64.o + arm64-manifest.json.
                             // Integer+FPU+VMX128; unsupported
-                            // instructions emit BRK. Compile
-                            // stays orange either way — runtime/
-                            // HLE are not native-linked yet, so
-                            // arm64.o is not a playable build.
+                            // instructions emit BRK. Then the
+                            // on-device linker (GuestLinker,
+                            // docs/LINK.md Build B) patches arm64.o
+                            // into GuestCode.dylib with zero
+                            // undefined symbols. Compile stays
+                            // orange either way — linked is not
+                            // boot-proven, playable:false until a
+                            // signed guest boots to its first
+                            // stub/crash-diag line.
+                            GuestLinker.clearStaleOutputs()
+                            if entryPoint == 0 {
+                                entryPoint = UInt32(
+                                    truncatingIfNeeded:
+                                        pe.imageBase
+                                        + UInt64(pe.entryRVA))
+                            }
+                            if imageBase == 0 {
+                                imageBase = UInt32(
+                                    truncatingIfNeeded: pe.imageBase)
+                            }
                             if let arm64 = Arm64Backend.compile(
                                 url: peURL, info: pe,
                                 translated: translated) {
@@ -775,14 +795,50 @@ struct ContentView: View {
                                 if !arm64.topUnsupported.isEmpty {
                                     await uiLog("[compile] top unsupported " + arm64.topUnsupported.map { "\($0.name):\($0.count)" }.joined(separator: " "))
                                 }
-                                await uiLog("[link] proof: \(arm64.relocations) relocs, \(arm64.resolvedRelocations) resolved internal, \(arm64.externalSubSymbols) external sub symbols, \(arm64.runtimeHookRelocations) runtime-hook relocs, text \(arm64.textBytes) bytes, max branch delta \(arm64.maxBranchDelta) bytes, out-of-range \(arm64.outOfRangeRelocations) — measurement only, not linked yet (docs/LINK.md)")
+                                await uiLog("[link] proof: \(arm64.relocations) relocs, \(arm64.resolvedRelocations) resolved internal, \(arm64.externalSubSymbols) external sub symbols, \(arm64.runtimeHookRelocations) runtime-hook relocs, text \(arm64.textBytes) bytes, max branch delta \(arm64.maxBranchDelta) bytes, out-of-range \(arm64.outOfRangeRelocations) (docs/LINK.md)")
                                 if arm64.unsupported > 0 {
-                                    await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet and runtime/HLE are not native-linked — arm64.o is not a playable build. No fake green.")
+                                    await uiLog("[link] SKIPPED: \(arm64.unsupported) unsupported instructions — GuestCode.dylib not linked, BRK traps must not ship as linked code; package will be export-only")
+                                    await uiLog("[compile] Compile stays orange: \(arm64.unsupported) instructions not native yet — arm64.o is not a playable build. No fake green.")
                                 } else {
-                                    await uiLog("[compile] Compile stays orange: all instructions native, but runtime/HLE are not native-linked into the guest yet — arm64.o alone is not a playable build. No fake green.")
+                                    switch GuestLinker.link(
+                                        entry: entryPoint,
+                                        imageBase: imageBase) {
+                                    case .linked(let linked):
+                                        await uiLog("[link] GuestCode.dylib linked: \(linked.dylibBytes) bytes, dispatch \(linked.dispatchCount), external stubs \(linked.externalStubs), relocs patched \(linked.relocsPatched), max branch delta \(linked.maxBranchDelta) — zero undefined symbols, parse-back verified")
+                                        await uiLog("[compile] Compile stays orange: linked but not boot-proven — playable:false until the signed guest boots to its first stub/crash-diag line. No fake green.")
+                                    case .failed(let reason):
+                                        await uiLog("[link] FAILED: \(reason) — no GuestCode.dylib, package will be export-only")
+                                        await uiLog("[compile] Compile stays orange: link failed — arm64.o alone is not a playable build. No fake green.")
+                                    }
                                 }
                             } else {
                                 await uiLog("[compile] ARM64 backend failed: no functions discovered or write failed")
+                                await uiLog("[link] SKIPPED: no arm64.o — no GuestCode.dylib, package will be export-only")
+                            }
+                            // imports.bin for the guest runtime
+                            // (docs/LINK.md format), from the HLE
+                            // import parse; packaged into
+                            // GameData/imports.bin when present.
+                            if let hle {
+                                let records = hle.libraries.flatMap {
+                                    library in
+                                    library.imports.map {
+                                        GuestLinker.ImportRecord(
+                                            thunk: $0.thunkAddress,
+                                            ordinal: $0.ordinal,
+                                            name: $0.name,
+                                            library: library.name,
+                                            isFunction: $0.isFunction)
+                                    }
+                                }
+                                if let count = GuestLinker
+                                    .writeImportsBin(records: records) {
+                                    await uiLog("[link] imports.bin: \(count) imports (\(hle.functionImports) functions, \(hle.variableImports) variables) -> Documents/imports.bin")
+                                } else {
+                                    await uiLog("[link] imports.bin write FAILED — package will have no import table")
+                                }
+                            } else {
+                                await uiLog("[link] imports.bin skipped: no HLE result — package will have no import table")
                             }
                             await uiStage(5, "stop")
                             if runtimeOK {
@@ -797,19 +853,25 @@ struct ContentView: View {
                             // On-device packaging (iBuilder
                             // exported-player strategy): prebuilt
                             // guest template + GameData + manifest
-                            // -> unsigned IPA, atomic + verified.
-                            // Compile stays orange (arm64.o
-                            // emitted, runtime/HLE unlinked);
-                            // IPA is stamped
-                            // playable:false, adhoc-export.
+                            // (+ Frameworks/GuestCode.dylib and
+                            // GameData/imports.bin when the link
+                            // produced them) -> unsigned IPA,
+                            // atomic + verified. Compile stays
+                            // orange (linked != boot-proven); IPA
+                            // is stamped playable:false,
+                            // adhoc-export.
                             switch OnDevicePackage.package(
                                 profile: profile, titleID: titleIDHex,
                                 translated: translated, hle: hle) {
                             case .packaged(let fileName, let bytes,
-                                           let digest):
+                                           let digest, let linked):
                                 await uiStage(6, "done")
                                 await uiLog("[package] on-device unsigned IPA ready -> Files/AppleX360/\(fileName) (\(bytes) bytes, sha256 \(digest.prefix(16))…)")
-                                await uiLog("[package] export-only (adhoc-export, playable:false): sign externally, keep both entitlements. Compiled guest code still needs Mac/CI.")
+                                if linked {
+                                    await uiLog("[package] contains linked guest code (Frameworks/GuestCode.dylib, adhoc-export, playable:false, not boot-proven): sign externally incl. the nested dylib, keep both entitlements.")
+                                } else {
+                                    await uiLog("[package] export-only, no linked guest code (adhoc-export, playable:false): sign externally, keep both entitlements.")
+                                }
                             case .noTemplate:
                                 await uiStage(6, "stop")
                                 await uiLog("[package] STOP: no guest template embedded in this build — CI must run tools/embed_guest_template.sh (docs/PACKAGE.md); Mac/CI route: tools/package_guest_ipa.sh. No fake build.")

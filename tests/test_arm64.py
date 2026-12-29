@@ -1191,6 +1191,225 @@ def parse_macho(data):
     return magic, cputype, filetype, cmds, sizeofcmds
 
 
+class TestGlobalInteriorWrappers(unittest.TestCase):
+    """Two-pass global wrappers: cross-function interior targets
+    resolve to a defined _sub_<target> instead of staying external
+    (the beta-79 link-proof gap: most direct targets are interior
+    entry points of *other* .pdata functions)."""
+
+    def macho_parts(self, obj):
+        """(text words, {symbol: (type, value)}, [(reloc_off, sym)])."""
+        _magic, _cpu, _ft, cmds, _sz = parse_macho(obj)
+        sect = cmds[0][1] + 72
+        _addr, size, offset, _align, reloff, nreloc, _flags = \
+            struct.unpack_from("<QQIIIII", obj, sect + 32)
+        text = words_of(obj[offset:offset + size])
+        _c, _s, symoff, nsyms, stroff, _strsize = struct.unpack_from(
+            "<IIIIII", obj, cmds[2][1])
+        symbols = []
+        for i in range(nsyms):
+            n_strx, n_type, _n_sect, _desc, n_value = \
+                struct.unpack_from("<IBBHQ", obj, symoff + 16 * i)
+            end = obj.index(b"\x00", stroff + n_strx)
+            name = obj[stroff + n_strx:end].decode()
+            symbols.append((name, n_type, n_value))
+        relocs = []
+        for i in range(nreloc):
+            r_address, r_info = struct.unpack_from(
+                "<iI", obj, reloff + 8 * i)
+            relocs.append((r_address, symbols[r_info & 0xFFFFFF][0]))
+        return text, {name: (t, v) for name, t, v in symbols}, relocs
+
+    def assert_dispatch(self, text, symbols, fn_symbol, target):
+        """Containing fn dispatches x2 == target right after the
+        prologue (movz x8, target; cmp x2, x8; b.eq label)."""
+        base = symbols[fn_symbol][1] // 4
+        self.assertEqual(text[base + 5], arm64.a64_movz(8, target))
+        self.assertEqual(text[base + 6], arm64.a64_cmp_reg(2, 8))
+        self.assertEqual(text[base + 7] & 0xFF00001F, 0x54000000)
+        return base
+
+    def assert_wrapper(self, text, symbols, relocs, target, container):
+        """_sub_<target> is defined: movz x2, target; b container."""
+        name = f"_sub_{target:08x}"
+        self.assertIn(name, symbols)
+        n_type, off = symbols[name]
+        self.assertEqual(n_type, 0x0F)          # N_SECT | N_EXT
+        self.assertEqual(text[off // 4], arm64.a64_movz(2, target))
+        self.assertEqual(text[off // 4 + 1], 0x14000000)
+        self.assertIn((off + 4, f"_sub_{container:08x}"), relocs)
+
+    def test_cross_function_interior_call_resolves(self):
+        functions = {
+            0x1000: [b_form(0x1008, lk=1), BLR],   # bl 0x2008
+            0x2000: [BLR, BLR, BLR, BLR],          # 0x2008 interior
+            0x4000: [b_form(0x5000, lk=1), BLR],   # bl 0x9000 outside
+        }
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        self.assertEqual(assigned[0x2000], [0x2008])
+        self.assertEqual(assigned[0x1000], [])
+        obj, stats = write_macho_object(functions)
+        self.assertIn("_sub_00002008", stats["defined_symbols"])
+        self.assertEqual(stats["undefined_symbols"], ["_sub_00009000"])
+        proof = stats["link_proof"]
+        # bl interior + bl outside + wrapper b = 3 relocs, 2 resolved.
+        self.assertEqual(proof["relocations"], 3)
+        self.assertEqual(proof["resolved_internal"], 2)
+        self.assertEqual(proof["external_sub_symbols"], 1)
+        self.assertEqual(proof["runtime_hook_relocations"], 0)
+        self.assertEqual(proof["out_of_range_relocations"], 0)
+        text, symbols, relocs = self.macho_parts(obj)
+        self.assert_wrapper(text, symbols, relocs, 0x2008, 0x2000)
+        base = self.assert_dispatch(text, symbols, "_sub_00002000",
+                                    0x2008)
+        # b.eq lands on the third guest word (0x2008): prologue 5 +
+        # dispatch 3 + two BLR sequences of 6 words each.
+        imm19 = struct.unpack("<i", struct.pack(
+            "<I", ((text[base + 7] >> 5) & 0x7FFFF) << 13))[0] >> 13
+        self.assertEqual(base + 7 + imm19, base + 20)
+        self.assertEqual(text[base + 20], arm64.a64_movz(8, 1))
+
+    def test_tail_branch_to_interior_of_other_function(self):
+        functions = {
+            0x1000: [b_form(0x100C)],              # b 0x200c (tail)
+            0x2000: [BLR, BLR, BLR, BLR],
+            0x3000: [bc_form(12, 2, -0xFF8), BLR],  # beq 0x2008 tail
+        }
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        self.assertEqual(assigned[0x2000], [0x2008, 0x200C])
+        obj, stats = write_macho_object(functions)
+        self.assertEqual(stats["undefined_symbols"], [])
+        proof = stats["link_proof"]
+        # 2 tail relocs + 2 wrapper relocs, all resolved internal.
+        self.assertEqual(proof["relocations"], 4)
+        self.assertEqual(proof["resolved_internal"], 4)
+        self.assertEqual(proof["external_sub_symbols"], 0)
+        text, symbols, relocs = self.macho_parts(obj)
+        self.assert_wrapper(text, symbols, relocs, 0x200C, 0x2000)
+        self.assert_wrapper(text, symbols, relocs, 0x2008, 0x2000)
+        # A non-lk branch to a local label inside its own function
+        # is not a reloc and gets no wrapper.
+        _obj, stats = write_macho_object(
+            {0x1000: [b_form(8), BLR, BLR]})
+        self.assertEqual(stats["defined_symbols"], ["_sub_00001000"])
+        self.assertEqual(stats["link_proof"]["relocations"], 0)
+
+    def test_overlapping_ranges_deterministic(self):
+        # Smallest containing range wins: 0x1018 is the end of all
+        # three ranges; the 8-byte function at 0x1010 claims it.
+        functions = {
+            0x1000: [b_form(0x18, lk=1)] + [BLR] * 7,
+            0x1008: [BLR] * 4,
+            0x1010: [BLR] * 2,
+        }
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        self.assertEqual(assigned[0x1010], [0x1018])
+        self.assertEqual(assigned[0x1000], [])
+        self.assertEqual(assigned[0x1008], [])
+        obj, stats = write_macho_object(functions)
+        self.assertEqual(
+            stats["defined_symbols"].count("_sub_00001018"), 1)
+        text, symbols, relocs = self.macho_parts(obj)
+        self.assert_wrapper(text, symbols, relocs, 0x1018, 0x1010)
+        self.assert_dispatch(text, symbols, "_sub_00001010", 0x1018)
+        # Equal-size overlap: lowest address wins, regardless of
+        # dict insertion order.  0x1010 is inside both 16-byte
+        # ranges (end of 0x1000, interior of 0x1008).
+        functions = {
+            0x1008: [BLR] * 4,
+            0x2000: [b_form(-0xFF0, lk=1), BLR],   # bl 0x1010
+            0x1000: [BLR] * 4,
+        }
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        self.assertEqual(assigned[0x1000], [0x1010])
+        self.assertEqual(assigned[0x1008], [])
+        obj, _stats = write_macho_object(functions)
+        text, symbols, relocs = self.macho_parts(obj)
+        self.assert_wrapper(text, symbols, relocs, 0x1010, 0x1000)
+
+    def test_outside_start_end_and_known_targets(self):
+        functions = {
+            # bl B start, bl B end (0x2010), bl outside (0x9000).
+            0x1000: [b_form(0x1000, lk=1), b_form(0x100C, lk=1),
+                     b_form(0x7FF8, lk=1), BLR],
+            0x2000: [BLR, BLR, BLR, BLR],
+        }
+        obj, stats = write_macho_object(functions)
+        # Start already defined (once); end gets an epilogue
+        # wrapper; outside stays external.
+        self.assertEqual(
+            stats["defined_symbols"].count("_sub_00002000"), 1)
+        self.assertIn("_sub_00002010", stats["defined_symbols"])
+        self.assertEqual(stats["undefined_symbols"], ["_sub_00009000"])
+        text, symbols, relocs = self.macho_parts(obj)
+        self.assert_wrapper(text, symbols, relocs, 0x2010, 0x2000)
+        self.assert_dispatch(text, symbols, "_sub_00002000", 0x2010)
+        # A known entry provided elsewhere is never re-wrapped,
+        # even when it lies inside an emitted function.
+        _obj, stats = write_macho_object(
+            {0x1000: [b_form(0x1008, lk=1), BLR],
+             0x2000: [BLR, BLR, BLR, BLR]},
+            known_entries={0x2008})
+        self.assertNotIn("_sub_00002008", stats["defined_symbols"])
+        self.assertEqual(stats["undefined_symbols"], ["_sub_00002008"])
+
+    def test_link_proof_counts_reflect_resolution(self):
+        bctrl = 19 << 26 | 20 << 21 | 528 << 1 | 1
+        functions = {
+            0x1000: [b_form(0x1008, lk=1), BLR],   # bl 0x2008
+            0x1100: [b_form(0xF08, lk=1), BLR],    # bl 0x2008
+            0x1200: [b_form(0xE08)],               # b 0x2008 (tail)
+            0x1300: [b_form(0x7D00, lk=1), bctrl, BLR],  # ext + hook
+            0x2000: [BLR, BLR, BLR, BLR],
+        }
+        _obj, stats = write_macho_object(functions)
+        proof = stats["link_proof"]
+        # 2 bl + 1 tail to the shared interior target, 1 bl
+        # outside, 1 runtime hook, 1 wrapper b: only the outside
+        # target and the hook stay unresolved.
+        self.assertEqual(proof["relocations"], 6)
+        self.assertEqual(proof["resolved_internal"], 4)
+        self.assertEqual(proof["runtime_hook_relocations"], 1)
+        self.assertEqual(proof["external_sub_symbols"], 1)
+        self.assertEqual(proof["undefined_symbols"],
+                         ["_ppc_call_indirect", "_sub_00009000"])
+        self.assertFalse(proof["linked"])
+
+    def test_misaligned_container_not_eligible(self):
+        # 0x1010 lies inside the smaller misaligned range
+        # [0x1002, 0x1012] but is not instruction-aligned in it,
+        # so the aligned larger container claims it (dispatch
+        # label must exist).
+        functions = {
+            0x1000: [BLR] * 8,
+            0x1002: [BLR] * 4,
+            0x2000: [b_form(-0xFF0, lk=1), BLR],   # bl 0x1010
+        }
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        self.assertEqual(assigned[0x1000], [0x1010])
+        self.assertEqual(assigned[0x1002], [])
+
+    def test_global_assignment_scale(self):
+        # 5000 functions, each calling the next one's interior:
+        # every target claimed exactly once by its container.
+        functions = {}
+        for i in range(5000):
+            pc = 0x10000 + i * 0x20
+            delta = 0x28 if i < 4999 else 0x10000   # next+8 / outside
+            functions[pc] = [b_form(delta, lk=1), BLR, BLR, BLR]
+        assigned = arm64._global_interior_wrappers(
+            functions, set(functions))
+        claimed = [t for targets in assigned.values() for t in targets]
+        self.assertEqual(len(claimed), 4999)
+        self.assertEqual(len(set(claimed)), 4999)
+        self.assertEqual(assigned[0x10000 + 0x20], [0x10000 + 0x28])
+
+
 class TestMachO(unittest.TestCase):
     def setUp(self):
         self.functions = {
