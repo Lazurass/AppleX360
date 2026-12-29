@@ -70,13 +70,14 @@ class GuestHleDrift(unittest.TestCase):
 class ImportsBin(unittest.TestCase):
     SAMPLE = [
         {"thunkAddress": 0x82F00004, "ordinal": 9999,
-         "isFunction": True, "library": "xboxkrnl.exe", "name": ""},
+         "isFunction": True, "library": "xboxkrnl.exe", "name": "",
+         "valueAddress": 0x82F0000C},
         {"thunkAddress": 0x82002040, "ordinal": 7,
          "isFunction": False, "library": "xboxkrnl.exe",
-         "name": "KeDebugMonitorData"},
+         "name": "KeDebugMonitorData", "valueAddress": 0},
         {"thunkAddress": 0x82F00000, "ordinal": 16,
          "isFunction": True, "library": "xboxkrnl.exe",
-         "name": "ExAllocatePool"},
+         "name": "ExAllocatePool", "valueAddress": 0x82F00008},
     ]
 
     def test_exact_layout_and_roundtrip(self):

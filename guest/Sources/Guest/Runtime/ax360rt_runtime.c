@@ -72,6 +72,7 @@ static size_t ax360rt_section_count;
 
 typedef struct {
     uint32_t thunk;
+    uint32_t value; /* descriptor slot, patched to thunk */
     uint32_t ordinal;
     int is_function;
     char *library;       /* owned */
@@ -837,7 +838,7 @@ static int ax360rt_va_in_sections(uint32_t va, uint32_t size) {
  *  u32 reserved}, then count 32-byte entries sorted by thunkAddress
  * {u32 thunkAddress, u32 ordinal, u32 flags (bit0 isFunction),
  *  u32 libraryOffset, u32 libraryLength, u32 nameOffset,
- *  u32 nameLength, u32 reserved}, then a NUL-terminated string
+ *  u32 nameLength, u32 valueAddress}, then a NUL-terminated string
  * table (offsets relative to its start, lengths exclude the NUL;
  * nameLength 0 = unknown name). */
 static char *ax360rt_dup_string(const uint8_t *table, uint32_t table_size,
@@ -903,6 +904,7 @@ static int ax360rt_parse_imports(const char *path) {
         Ax360Import *imp = &ax360rt_imports[i];
         uint32_t flags = ax360rt_le32(e + 8);
         imp->thunk = ax360rt_le32(e);
+        imp->value = ax360rt_le32(e + 28);
         imp->ordinal = ax360rt_le32(e + 4);
         imp->is_function = (flags & 1u) != 0;
         if (imp->thunk == 0 || (flags & ~1u) != 0) goto done;
@@ -1106,6 +1108,34 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         return ax360rt_fail(AX360RT_ERR_RESERVE,
                             "PPCContext allocation failed");
     ax360rt_hle_init(ctx, ax360rt_guest_base);
+    {
+        unsigned patched = 0;
+        for (i = 0; i < ax360rt_import_count; i++) {
+            const Ax360Import *imp = &ax360rt_imports[i];
+            /* Thunk fix: kernel patches a function import's
+             * descriptor (value) slot with the thunk address;
+             * guest code loading a function pointer reads the
+             * value slot, then bctrls it. Unpatched it reads
+             * the raw record word (type<<24|ordinal) and calls
+             * a tiny bogus address. Patch value = thunk so
+             * indirect calls route via import lookup to HLE. */
+            if (!imp->is_function || !imp->value
+                || imp->value == imp->thunk)
+                continue;
+            if (!ax360rt_va_in_sections(imp->value, 4))
+                return ax360rt_fail(AX360RT_ERR_IMPORTS,
+                    "function import %s ordinal %u name=%s "
+                    "value slot 0x%08x outside image sections "
+                    "— refusing to patch",
+                    imp->library, imp->ordinal,
+                    imp->name[0] ? imp->name : "?", imp->value);
+            PPC_STORE32(ax360rt_guest_base, imp->value,
+                        imp->thunk);
+            patched++;
+        }
+        fprintf(stderr, "[applex360] boot: thunk value slots "
+                        "patched=%u\n", patched);
+    }
     for (i = 0; i < ax360rt_import_count; i++) {
         const Ax360Import *imp = &ax360rt_imports[i];
         if (imp->is_function) continue;

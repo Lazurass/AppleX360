@@ -205,7 +205,8 @@ def build_imports_bin(imports):
             if any(not 0x20 <= ord(c) <= 0x7E for c in s):
                 raise ValueError(f"non-printable string {s!r}")
         rows.append((thunk, ordinal, bool(imp["isFunction"]),
-                     library, name))
+                     library, name,
+                     int(imp.get("valueAddress") or 0) & 0xFFFFFFFF))
     if len(rows) > 65536:
         raise ValueError("too many imports")
     rows.sort(key=lambda r: r[0])
@@ -220,11 +221,11 @@ def build_imports_bin(imports):
         return offsets[s]
 
     entries = bytearray()
-    for thunk, ordinal, is_fn, library, name in rows:
+    for thunk, ordinal, is_fn, library, name, value in rows:
         lib_off, lib_len = intern(library)
         name_off, name_len = intern(name)
         entries += _ENTRY.pack(thunk, ordinal, 1 if is_fn else 0,
-                               lib_off, lib_len, name_off, name_len, 0)
+                               lib_off, lib_len, name_off, name_len, value)
     header = _HEADER.pack(IMPORTS_MAGIC, IMPORTS_VERSION, len(rows),
                           _ENTRY.size,
                           _HEADER.size + len(entries), len(strings),
@@ -259,13 +260,14 @@ def parse_imports_bin(data):
 
     out = []
     for i in range(count):
-        thunk, ordinal, flags, lo, ll, no, nl, _ = \
+        thunk, ordinal, flags, lo, ll, no, nl, value = \
             _ENTRY.unpack_from(data, 32 + i * 32)
         if flags & ~1:
             raise ValueError("imports.bin unknown flags")
         out.append({"thunkAddress": thunk, "ordinal": ordinal,
                     "isFunction": bool(flags & 1),
-                    "library": string(lo, ll), "name": string(no, nl)})
+                    "library": string(lo, ll), "name": string(no, nl),
+                    "valueAddress": value})
     if [r["thunkAddress"] for r in out] != sorted(
             r["thunkAddress"] for r in out):
         raise ValueError("imports.bin entries not sorted")

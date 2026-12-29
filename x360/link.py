@@ -759,7 +759,7 @@ def write_imports_bin(imports):
     entrySize=32, stringTableOffset, stringTableSize, reserved,
     reserved}; 32-byte entries {thunk, ordinal, flags(bit0=
     isFunction), libraryOffset, libraryLength, nameOffset,
-    nameLength, reserved} sorted strictly by thunk (duplicates
+    nameLength, valueAddress} sorted strictly by thunk (duplicates
     deduped, function/non-empty-name wins); NUL-terminated string
     table, offsets relative to table start.  Invalid input raises
     LinkError — never write a file the runtime would reject."""
@@ -776,7 +776,8 @@ def write_imports_bin(imports):
         row = {"thunk": thunk,
                "ordinal": record["ordinal"] & 0xFFFFFFFF,
                "name": name, "library": library,
-               "is_function": bool(record["is_function"])}
+               "is_function": bool(record["is_function"]),
+               "value": record.get("value", 0) & 0xFFFFFFFF}
         existing = by_thunk.get(thunk)
         if existing is None or (
                 (row["is_function"] and not existing["is_function"])
@@ -803,7 +804,7 @@ def write_imports_bin(imports):
             "<8I", record["thunk"], record["ordinal"],
             1 if record["is_function"] else 0,
             lib_off, len(record["library"]),
-            name_off, len(record["name"]), 0)
+            name_off, len(record["name"]), record["value"])
     header = struct.pack("<4s7I", IMPORTS_MAGIC, IMPORTS_VERSION,
                          len(records), 32, 32 + len(entries),
                          len(strings), 0, 0)
@@ -837,14 +838,14 @@ def parse_imports_bin(data):
     previous = 0
     for i in range(count):
         thunk, ordinal, flags, lib_off, lib_len, name_off, \
-            name_len, _ = struct.unpack_from("<8I", data, 32 + 32 * i)
+            name_len, value = struct.unpack_from("<8I", data, 32 + 32 * i)
         if flags & ~1 or thunk <= previous:
             raise LinkError("imports.bin bad flags/order")
         previous = thunk
         records.append({"thunk": thunk, "ordinal": ordinal,
                         "name": string_at(name_off, name_len),
                         "library": string_at(lib_off, lib_len),
-                        "is_function": bool(flags & 1)})
+                        "is_function": bool(flags & 1), "value": value})
     return records
 
 

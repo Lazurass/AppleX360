@@ -834,7 +834,8 @@ struct ContentView: View {
                                             ordinal: $0.ordinal,
                                             name: $0.name,
                                             library: library.name,
-                                            isFunction: $0.isFunction)
+                                            isFunction: $0.isFunction,
+                                            valueAddress: $0.valueAddress)
                                     }
                                 }
                                 if let count = GuestLinker

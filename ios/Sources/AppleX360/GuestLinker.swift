@@ -45,6 +45,10 @@ enum GuestLinker {
         let name: String
         let library: String
         let isFunction: Bool
+        // Descriptor (value) slot for function imports: guest
+        // code loading a function pointer reads HERE, kernel
+        // patches it to the thunk. 0 = none/variable.
+        let valueAddress: UInt32
     }
 
     private struct Failure: Error {
@@ -1001,7 +1005,7 @@ enum GuestLinker {
             append32(&out, UInt32(record.library.utf8.count))
             append32(&out, UInt32(offsets[record.name] ?? 0))
             append32(&out, UInt32(record.name.utf8.count))
-            append32(&out, 0)
+            append32(&out, record.valueAddress)
         }
         out.append(strings)
         do {
