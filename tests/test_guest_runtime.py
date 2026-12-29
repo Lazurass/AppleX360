@@ -863,10 +863,82 @@ static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
     st32(base, heap, 0x60002000u);
     st32(base, heap + 4, 0x1000u);
     rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
-                  0x3000u | 0x20000000u, 0x04, 0, 0);
+                  0x1000u | 0x20000000u, 0x04, 0, 0);
     if (rc != 0) ok = 0;
     st32(base, 0x60002000u, 0x60002000u);
     if (ld32(base, 0x60002000u) != 0x60002000u) ok = 0;
+    /* Beta-97 crash shape: 0x60000000/0x840000 RELEASE then
+     * access at +0x672cc. Ownership must stop duplicate
+     * reserves and over-wide releases unmapping live pages. */
+    {
+        uint32_t seg, seg2, info = heap + 0x100;
+        /* Drop the 256MiB reservation so the segment lands at
+         * the exact crash base 0x60000000. */
+        st32(base, heap, 0x60000000u);
+        st32(base, heap + 4, 0);
+        rc = call_ext(ctx, base, THUNK(1), heap, heap + 4,
+                      0x8000u, 0, 0, 0);
+        if (rc != 0) ok = 0;
+        /* Fresh large segment (first-fit may reuse a hole). */
+        st32(base, heap, 0);
+        st32(base, heap + 4, 0x840000u);
+        rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                      0x3000u | 0x20000000u, 0x04, 0, 0);
+        seg = ld32(base, heap);
+        if (rc != 0 || !seg) ok = 0;
+        st32(base, seg + 0x672ccu, 0x600672ccu);
+        /* Duplicate reserve of exact range must conflict and
+         * leave the live page alone. */
+        st32(base, heap, seg);
+        st32(base, heap + 4, 0x840000u);
+        rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                      0x3000u | 0x20000000u, 0x04, 0, 0);
+        if (rc == 0) ok = 0;
+        if (ld32(base, seg + 0x672ccu) != 0x600672ccu) ok = 0;
+        /* Adjacent segment, then over-wide release crossing
+         * into it must fail and unmap nothing. */
+        st32(base, heap, 0);
+        st32(base, heap + 4, 0x100000u);
+        rc = call_ext(ctx, base, THUNK(0), heap, heap + 4,
+                      0x3000u | 0x20000000u, 0x04, 0, 0);
+        seg2 = ld32(base, heap);
+        if (rc != 0 || !seg2) ok = 0;
+        st32(base, seg2 + 0x1000u, 0xabcdef02u);
+        st32(base, heap, seg);
+        st32(base, heap + 4, 0x840000u + 0x100000u);
+        rc = call_ext(ctx, base, THUNK(1), heap, heap + 4,
+                      0x8000u, 0, 0, 0);
+        if (rc == 0) ok = 0;
+        if (ld32(base, seg + 0x672ccu) != 0x600672ccu) ok = 0;
+        if (ld32(base, seg2 + 0x1000u) != 0xabcdef02u) ok = 0;
+        /* Query must name the owning region, bounded size. */
+        rc = call_ext(ctx, base, THUNK(6), seg + 0x672ccu, info,
+                      0, 0, 0, 0); /* NtQueryVirtualMemory */
+        if (rc != 0 || ld32(base, info + 4) != seg) ok = 0;
+        if (ld32(base, info + 12) > 0x840000u) ok = 0;
+        if (ld32(base, info + 16) != 0x1000u) ok = 0;
+        /* Free of unallocated range must fail, not unmap. */
+        st32(base, heap, 0x78000000u);
+        st32(base, heap + 4, 0x100000u);
+        rc = call_ext(ctx, base, THUNK(1), heap, heap + 4,
+                      0x8000u, 0, 0, 0);
+        if (rc == 0) ok = 0;
+        /* Exact release succeeds, writes back base/size, and
+         * the neighbour stays live. */
+        st32(base, heap, seg);
+        st32(base, heap + 4, 0x840000u);
+        rc = call_ext(ctx, base, THUNK(1), heap, heap + 4,
+                      0x8000u, 0, 0, 0);
+        if (rc != 0 || ld32(base, heap) != seg
+            || ld32(base, heap + 4) != 0x840000u) ok = 0;
+        if (ld32(base, seg2 + 0x1000u) != 0xabcdef02u) ok = 0;
+        /* MmQueryStatistics: Length in, title virtual out. */
+        st32(base, info, 104);
+        rc = call_ext(ctx, base, THUNK(5), info, 0, 0, 0, 0, 0);
+        if (rc != 0 || ld32(base, info) != 104
+            || ld32(base, info + 4) != 0x20000u
+            || ld32(base, info + 16) == 0) ok = 0;
+    }
     /* Huge size must fail, not wrap. */
     st32(base, heap, 0);
     st32(base, heap + 4, 0xfffff000u);
@@ -899,7 +971,8 @@ __attribute__((constructor)) static void patch_dispatch(void) {
         for i, n in enumerate([
             "NtAllocateVirtualMemory", "NtFreeVirtualMemory",
             "NtProtectVirtualMemory", "ExAllocatePool",
-            "ExFreePool"])
+            "ExFreePool", "MmQueryStatistics",
+            "NtQueryVirtualMemory"])
     ]
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
