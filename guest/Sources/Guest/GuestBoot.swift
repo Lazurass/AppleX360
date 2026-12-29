@@ -40,6 +40,9 @@ private func ax360rtLastError() -> UnsafePointer<CChar>?
 @_silgen_name("ax360rt_crash_status")
 private func ax360rtCrashStatus() -> UnsafePointer<CChar>?
 
+@_silgen_name("ax360rt_boot_status")
+private func ax360rtBootStatus() -> UnsafePointer<CChar>?
+
 enum GuestBoot {
 
     private typealias MacBootFn = @convention(c) (
@@ -116,6 +119,15 @@ enum GuestBoot {
 
     static var status: String {
         if let crash = crashStatusLine { return crash }
+        // Live heartbeat (elapsed + call counts + last import):
+        // a hang must show progress evidence, not a frozen
+        // "Booting…" line (beta-88). HANG? prefix comes from
+        // the runtime watchdog; never STOP (no Play-again into
+        // a live guest).
+        if let beat = ax360rtBootStatus()
+            .map({ String(cString: $0) }), !beat.isEmpty {
+            return beat
+        }
         lock.lock()
         let result = lastResult
         lock.unlock()
@@ -205,14 +217,19 @@ enum GuestBoot {
         // Must be set before ax360rt_boot installs its handler.
         if let crashLogURL {
             setenv("APPLEX360_CRASH_LOG", crashLogURL.path, 1)
-            // Create it now: Files must never show empty even if
-            // the process is hard-killed before the handler runs.
-            if !FileManager.default.fileExists(
-                atPath: crashLogURL.path) {
-                FileManager.default.createFile(
-                    atPath: crashLogURL.path,
-                    contents: Data("[applex360] boot log\n".utf8))
-            }
+            // Rotate the previous boot's log aside and start
+            // fresh: appending forever made stale evidence look
+            // current. Runtime redirects stderr into this file
+            // and heartbeats into it, so a hang/kill still
+            // leaves the full boot trace in Files.
+            let prevURL = crashLogURL.deletingLastPathComponent()
+                .appendingPathComponent("applex360-crash.prev.log")
+            try? FileManager.default.removeItem(at: prevURL)
+            try? FileManager.default.moveItem(at: crashLogURL,
+                                              to: prevURL)
+            FileManager.default.createFile(
+                atPath: crashLogURL.path,
+                contents: Data("[applex360] boot log\n".utf8))
         }
 
         if exists(dylibURL) {

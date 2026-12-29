@@ -221,6 +221,16 @@ const char *ax360rt_last_error(void);
  * summary (root cause wins over cascade). */
 const char *ax360rt_crash_status(void);
 
+/* Live boot heartbeat, NULL before entry dispatch. Updated once a
+ * second by the watchdog thread while the guest runs: elapsed,
+ * indirect/external call counts, last external import, last HLE
+ * file path. A hang (beta-88: black screen, hot phone, empty log)
+ * must be distinguishable in the UI and the log from slow loading:
+ * frozen counts = guest spinning in its own code or blocked in a
+ * wait; exploding counts with one lastExternal = poll loop on that
+ * import. Never a playable claim. */
+const char *ax360rt_boot_status(void);
+
 /* ---- crash recovery guard -----------------------------------------
  * Per-thread sigsetjmp recovery point. The crash handler
  * (ax360rt_runtime.c) siglongjmps to the innermost armed guard on

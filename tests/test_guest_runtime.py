@@ -118,7 +118,7 @@ class RuntimeContract(unittest.TestCase):
                        "sizeof(PPCContext) == 2688",
                        "ax360rt_boot", "APPLEX360_WEAK_STUBS",
                        "AX360RT_ERR_CRASH = -9",
-                       "ax360rt_crash_status",
+                       "ax360rt_crash_status", "ax360rt_boot_status",
                        "AX360RT_GUARD_BEGIN",
                        "ax360rt_recovery_tls"):
             assert needle in header, needle
@@ -151,13 +151,12 @@ class RuntimeContract(unittest.TestCase):
         assert '"CRASH recovered:' in boot
         assert "relaunch app to" in boot
         assert "code == -9" in boot
+        assert "ax360rt_boot_status" in boot
+        assert "applex360-crash.prev.log" in boot
         project = (ROOT / "guest/project.yml").read_text()
         assert "UIFileSharingEnabled: true" in project
         assert "LSSupportsOpeningDocumentsInPlace: true" in project
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FlatImageBoot(unittest.TestCase):
@@ -492,3 +491,260 @@ int main(int argc, char **argv) {
                     assert needle in log_text, (mode, needle,
                                                 log_text)
                 assert "indirect-call trace" in log_text
+
+
+class HangDiagnostics(unittest.TestCase):
+    """Beta-88 hang: black screen, hot phone, crash log held only
+    the header — boot/HLE diag went to invisible stderr and no
+    signal ever fired. Boot must redirect stderr into the log,
+    heartbeat with call counts, and dump diag on no-progress
+    without killing the guest."""
+
+    GUEST = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+#include <time.h>
+static AppleX360RuntimeHooks hooks;
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
+    const char *mode = getenv("FAKE_HANG");
+    (void)target;
+    if (mode && strcmp(mode, "poll") == 0) {
+        int i;
+        for (i = 0; i < 200000; i++)
+            hooks.external(ctx, base, 0x82f00000u);
+        ctx->r[3] = 42;
+    } else {
+        struct timespec ts = { 3, 0 };
+        nanosleep(&ts, NULL); /* spin/block: no progress */
+        ctx->r[3] = 42;
+    }
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 1, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[1] = {
+    { 0x82001000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    hooks = *h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase)
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry
+                       - (uintptr_t)info.dli_fbase);
+}
+"""
+    HARNESS = r"""
+#include "ax360rt.h"
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "rb");
+    static uint8_t image[65536];
+    size_t size;
+    int rc;
+    if (!f) return 90;
+    size = fread(image, 1, sizeof(image), f);
+    fclose(f);
+    rc = ax360rt_boot(image, size, argv[2], argv[3]);
+    printf("BOOT_RC=%d STATUS=%s\n", rc,
+           ax360rt_boot_status() ? ax360rt_boot_status()
+                                 : "(null)");
+    return rc == 0 ? 0 : 1;
+}
+"""
+    IMPORTS = [
+        {"thunkAddress": 0x82F00000, "ordinal": 0,
+         "isFunction": True, "library": "xboxkrnl.exe",
+         "name": "NtYieldExecution"},
+    ]
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_hang_leaves_heartbeat_and_diag(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            exe, dylib = _compile_boot(td, self.GUEST, self.HARNESS,
+                                       self.IMPORTS)
+            log = td / "hang.log"
+            env = dict(os.environ, FAKE_HANG="spin",
+                       APPLEX360_HANG_SECS="1",
+                       APPLEX360_CRASH_LOG=str(log))
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert "BOOT_RC=0" in proc.stdout, proc.stdout
+            assert "playable:false" in proc.stdout, proc.stdout
+            text = log.read_text()
+            for needle in ("boot log open", "boot: runtime up",
+                           "dispatching entry", "heartbeat",
+                           "HANG? no progress", "diag dump: hang",
+                           "guest entry returned"):
+                assert needle in text, (needle, text[-3000:])
+            # Poll loop: first-distinct logged once, log bounded.
+            log2 = td / "poll.log"
+            env = dict(os.environ, FAKE_HANG="poll",
+                       APPLEX360_CRASH_LOG=str(log2))
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            text2 = log2.read_text()
+            assert text2.count("first xboxkrnl.exe:"
+                               "NtYieldExecution") == 1, text2
+            assert len(text2) < 65536, len(text2)
+
+
+class HleHangFixes(unittest.TestCase):
+    """Beta-88 hot hang suspects fixed in HLE: absolute NT
+    timeout overflow spin, ExitThread never signaling the
+    joiner, GPU ring losing fence packets behind padding /
+    unknown opcodes."""
+
+    GUEST = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+#include <time.h>
+static AppleX360RuntimeHooks hooks;
+static uint32_t call_ext(PPCContext *ctx, uint8_t *base,
+                         uint32_t thunk, uint32_t a0, uint32_t a1,
+                         uint32_t a2, uint32_t a3, uint32_t a4,
+                         uint32_t a5) {
+    ctx->r[3] = a0; ctx->r[4] = a1; ctx->r[5] = a2;
+    ctx->r[6] = a3; ctx->r[7] = a4; ctx->r[8] = a5;
+    hooks.external(ctx, base, thunk);
+    return (uint32_t)ctx->r[3];
+}
+static void st32(uint8_t *base, uint32_t a, uint32_t v) {
+    base[a] = v >> 24; base[a+1] = v >> 16;
+    base[a+2] = v >> 8; base[a+3] = v;
+}
+static uint32_t ld32(uint8_t *base, uint32_t a) {
+    return (base[a] << 24) | (base[a+1] << 16)
+         | (base[a+2] << 8) | base[a+3];
+}
+static void st64(uint8_t *base, uint32_t a, uint64_t v) {
+    st32(base, a, (uint32_t)(v >> 32));
+    st32(base, a + 4, (uint32_t)v);
+}
+static void worker(PPCContext *ctx, uint8_t *base, uint32_t t) {
+    (void)t;
+    call_ext(ctx, base, 0x82f00030u, 7, 0, 0, 0, 0, 0); /* ExitThread */
+    ctx->r[3] = 99; /* unreachable if ExitThread exits */
+}
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t t) {
+    int ok = 1;
+    struct timespec a, b;
+    (void)t;
+    uint32_t heap = call_ext(ctx, base, 0x82f00080u, 0x40000,
+                             0, 0, 0, 0, 0); /* ExAllocatePool */
+    if (!heap) ok = 0;
+    /* Absolute NT timeout in the past: immediate TIMEOUT,
+     * not an EINVAL spin. */
+    call_ext(ctx, base, 0x82f00000u, heap, 0, 0, 1, 0, 0);
+    uint32_t ev = ld32(base, heap);
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    int64_t now_nt = ((int64_t)rt.tv_sec + 11644473600ll)
+                     * 10000000ll + rt.tv_nsec / 100;
+    st64(base, heap + 0x10u, (uint64_t)(now_nt - 10000000ll));
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    uint32_t rc = call_ext(ctx, base, 0x82f00010u, ev, 0,
+                           heap + 0x10u, 0, 0, 0);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    if (rc != 0x102u || b.tv_sec - a.tv_sec > 2) ok = 0;
+    fprintf(stderr, "[test] abs-past rc=0x%x\n", rc);
+    /* Absolute NT timeout 0.2s ahead: waits, then TIMEOUT. */
+    st64(base, heap + 0x10u, (uint64_t)(now_nt + 2000000ll));
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    rc = call_ext(ctx, base, 0x82f00010u, ev, 0, heap + 0x10u,
+                  0, 0, 0);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    double el = (b.tv_sec - a.tv_sec)
+              + (b.tv_nsec - a.tv_nsec) / 1e9;
+    if (rc != 0x102u || el < 0.05 || el > 2) ok = 0;
+    fprintf(stderr, "[test] abs-future rc=0x%x el=%.3f\n", rc, el);
+    /* Worker exits via ExitThread: join must wake. */
+    uint32_t th = call_ext(ctx, base, 0x82f00020u, 0, 0,
+                           0x82002000u, 0, 0, 0);
+    rc = call_ext(ctx, base, 0x82f00040u, th, 5000, 0, 0, 0, 0);
+    if (!th || rc != 0) ok = 0;
+    fprintf(stderr, "[test] join rc=%u\n", rc);
+    /* GPU ring: padding + unknown opcode before MEM_WRITE
+     * fence — fence must still land. */
+    call_ext(ctx, base, 0x82f00070u, 0, 0, 0, 0, 0, 0);
+    uint32_t ring = heap + 0x10000u, fence_addr = heap + 0x20000u;
+    call_ext(ctx, base, 0x82f00050u, ring, 4, 0, 0, 0, 0);
+    st32(base, ring, 0); /* padding */
+    st32(base, ring + 4, (3u << 30) | (0x7fu << 8));
+    st32(base, ring + 8, 0xdeadbeefu);
+    st32(base, ring + 12, (3u << 30) | (1u << 16) | (0x3du << 8));
+    st32(base, ring + 16, fence_addr);
+    st32(base, ring + 20, 0x12345678u);
+    st32(base, 0x7fc80000u + 0x1c5u * 4, 6); /* CP_RB_WPTR */
+    call_ext(ctx, base, 0x82f00060u, 0, 0, 0, 0, 0, 0);
+    uint32_t fence = ld32(base, fence_addr);
+    if (fence != 0x12345678u) ok = 0;
+    fprintf(stderr, "[test] fence=0x%08x\n", fence);
+    fprintf(stderr, "[test] RESULT=%s\n", ok ? "PASS" : "FAIL");
+    ctx->r[3] = ok ? 42 : 13;
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 2, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[2] = {
+    { 0x82001000, 0, 0 }, { 0x82002000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    hooks = *h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase) {
+        uintptr_t fb = (uintptr_t)info.dli_fbase;
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry - fb);
+        applex360_dispatch_table[1].textOffset =
+            (uint64_t)((uintptr_t)worker - fb);
+    }
+}
+"""
+    IMPORTS = [
+        {"thunkAddress": 0x82F00000 + i * 0x10, "ordinal": 0,
+         "isFunction": True, "library": "xboxkrnl.exe", "name": n}
+        for i, n in enumerate([
+            "NtCreateEvent", "NtWaitForSingleObjectEx",
+            "CreateThread", "ExitThread", "WaitForSingleObject",
+            "VdInitializeRingBuffer", "VdBlockUntilGUIIdle",
+            "VdInitializeEngines", "ExAllocatePool"])
+    ]
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_hle_hang_fixes(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            exe, dylib = _compile_boot(
+                td, self.GUEST, HangDiagnostics.HARNESS, self.IMPORTS)
+            log = td / "hle.log"
+            env = dict(os.environ, APPLEX360_CRASH_LOG=str(log))
+            proc = subprocess.run(
+                [str(exe), str(td / "basefile.pe"), str(dylib),
+                 str(td / "imports.bin")],
+                capture_output=True, text=True, timeout=30, env=env)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            text = log.read_text()
+            assert "[test] RESULT=PASS" in text, text[-3000:]
+
+
+if __name__ == "__main__":
+    unittest.main()

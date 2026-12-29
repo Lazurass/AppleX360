@@ -33,9 +33,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -131,6 +135,29 @@ extern char applex360_last_hle_path[512]
 extern unsigned applex360_hle_path_count
     __attribute__((weak));
 static char ax360rt_last_external[192];
+static uint32_t ax360rt_last_external_addr;
+/* Heartbeat counters (beta-88 hang: no crash, empty log, hot
+ * phone — nothing distinguished spinning from loading). */
+static unsigned long long ax360rt_indirect_count;
+static unsigned long long ax360rt_external_count;
+static unsigned long long ax360rt_trap_count;
+static int ax360rt_stderr_in_log;
+static int ax360rt_log_fd = -1;
+static int ax360rt_entry_returned;
+static struct timespec ax360rt_boot_start;
+static char ax360rt_boot_status_buf[640];
+static uint32_t ax360rt_seen_external[256];
+static unsigned ax360rt_seen_external_count;
+static long long ax360rt_hang_secs; /* 0 = progress, else suspect */
+static int ax360rt_env_secs(const char *name, int fallback) {
+    const char *v = getenv(name);
+    int n = v ? atoi(v) : 0;
+    return n > 0 ? n : fallback;
+}
+static pthread_mutex_t ax360rt_status_lock =
+    PTHREAD_MUTEX_INITIALIZER;
+static void ax360rt_refresh_crash_log_path(void);
+void ax360rt_diag_dump(const char *why);
 const char *ax360rt_crash_status(void) {
     if (__atomic_load_n(&ax360rt_crash_state, __ATOMIC_ACQUIRE) != 2)
         return NULL;
@@ -141,6 +168,176 @@ static void ax360rt_trace_push(uint32_t target) {
     unsigned pos = __atomic_fetch_add(&ax360rt_trace_pos, 1,
                                       __ATOMIC_RELAXED);
     ax360rt_trace[pos % AX360RT_TRACE_LEN] = target;
+}
+
+/* ---- persistent boot log + heartbeat watchdog --------------------
+ * Every boot/HLE diagnostic in this runtime and the HLE core goes
+ * to stderr, which is invisible on iOS: beta-88 hung with an
+ * applex360-crash.log containing only the header GuestBoot wrote,
+ * so the hang left zero evidence. When $APPLEX360_CRASH_LOG is
+ * set, point fd 2 at that file (append, unbuffered) for the whole
+ * boot so boot milestones, HLE logs, DbgPrint and loud stubs are
+ * all Files-visible and survive a kill. The crash handler then
+ * writes its summary to fd 2 instead of appending a second copy.
+ * A watchdog thread refreshes ax360rt_boot_status() every second
+ * and logs a heartbeat line (5 s for the first 2 min, then 60 s):
+ * frozen indirect/external counts = guest spinning in its own
+ * code or blocked in a wait; exploding counts naming one
+ * lastExternal = poll loop on that import. Log growth is bounded:
+ * past 32 MiB (a DbgPrint flood) stderr is diverted to /dev/null
+ * and the status line says so. */
+static void ax360rt_open_boot_log(void) {
+    const char *path;
+    int fd;
+    ax360rt_refresh_crash_log_path();
+    path = ax360rt_crash_log_path;
+    if (!path[0] || ax360rt_stderr_in_log) return;
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    if (dup2(fd, STDERR_FILENO) < 0) {
+        close(fd);
+        return;
+    }
+    ax360rt_log_fd = fd;
+    ax360rt_stderr_in_log = 1;
+    setvbuf(stderr, NULL, _IONBF, 0);
+    fprintf(stderr, "[applex360] boot log open (stderr -> %s)\n",
+            path);
+}
+
+static long long ax360rt_elapsed_sec(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)(now.tv_sec - ax360rt_boot_start.tv_sec);
+}
+
+static void ax360rt_refresh_boot_status(void) {
+    char line[640];
+    snprintf(line, sizeof(line),
+             "%sBooting guest %llds indirect=%llu external=%llu "
+             "distinct=%u "
+             "traps=%llu lastExternal=%s lastHLEPath=%s (#%u)%s%s "
+             "— log: applex360-crash.log (Files). playable:false",
+             ax360rt_hang_secs ? "HANG? no progress — " : "",
+             ax360rt_elapsed_sec(),
+             __atomic_load_n(&ax360rt_indirect_count,
+                             __ATOMIC_RELAXED),
+             __atomic_load_n(&ax360rt_external_count,
+                             __ATOMIC_RELAXED),
+             __atomic_load_n(&ax360rt_seen_external_count,
+                             __ATOMIC_RELAXED),
+             __atomic_load_n(&ax360rt_trap_count, __ATOMIC_RELAXED),
+             ax360rt_last_external[0] ? ax360rt_last_external
+                                      : "none",
+             (&applex360_last_hle_path
+              && applex360_last_hle_path[0])
+                 ? applex360_last_hle_path : "none",
+             (&applex360_hle_path_count)
+                 ? applex360_hle_path_count : 0,
+             ax360rt_entry_returned ? " entry=returned" : "",
+             ax360rt_log_fd == -2 ? " log=capped" : "");
+    pthread_mutex_lock(&ax360rt_status_lock);
+    snprintf(ax360rt_boot_status_buf,
+             sizeof(ax360rt_boot_status_buf), "%s", line);
+    pthread_mutex_unlock(&ax360rt_status_lock);
+}
+
+const char *ax360rt_boot_status(void) {
+    /* Static buffer refreshed by the watchdog; callers copy it
+     * out immediately (GuestBoot builds an NSString). The mutex
+     * only serializes watchdog writes against each other. */
+    if (!ax360rt_boot_status_buf[0]) return NULL;
+    return ax360rt_boot_status_buf;
+}
+
+static void *ax360rt_watchdog_main(void *arg) {
+    long long last_logged = -100;
+    long long last_progress = 0, last_hang_dump = -100;
+    unsigned seen_distinct = 0, seen_paths = 0;
+    int hang_after = ax360rt_env_secs("APPLEX360_HANG_SECS", 20);
+    (void)arg;
+    for (;;) {
+        long long elapsed;
+        unsigned distinct, paths;
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);
+        elapsed = ax360rt_elapsed_sec();
+        /* Progress = a new distinct import or a new HLE file
+         * path. Raw call counts do NOT count: polling
+         * KeQueryPerformanceCounter inflates them forever, and
+         * a pure direct-call spin touches no hooks at all. */
+        distinct = __atomic_load_n(&ax360rt_seen_external_count,
+                                   __ATOMIC_RELAXED);
+        paths = (&applex360_hle_path_count)
+            ? applex360_hle_path_count : 0;
+        if (distinct != seen_distinct || paths != seen_paths) {
+            if (ax360rt_hang_secs)
+                fprintf(stderr, "[applex360] progress resumed "
+                                "after %llds no-progress\n",
+                        elapsed - last_progress);
+            seen_distinct = distinct;
+            seen_paths = paths;
+            last_progress = elapsed;
+            ax360rt_hang_secs = 0;
+        } else if (elapsed >= hang_after
+                   && elapsed - last_progress >= hang_after) {
+            ax360rt_hang_secs = elapsed - last_progress;
+            if (elapsed - last_hang_dump >= 30) {
+                last_hang_dump = elapsed;
+                fprintf(stderr, "[applex360] HANG? no progress "
+                                "for %llds (distinct=%u "
+                                "paths=%u) — diag dump, guest "
+                                "NOT killed (loading can look "
+                                "identical)\n",
+                        ax360rt_hang_secs, distinct, paths);
+                ax360rt_diag_dump("hang watchdog");
+                fflush(stderr);
+            }
+        }
+        ax360rt_refresh_boot_status();
+        elapsed = ax360rt_elapsed_sec();
+        if (elapsed - last_logged
+            >= (elapsed < 120 ? 5 : 60)) {
+            last_logged = elapsed;
+            fprintf(stderr, "[applex360] heartbeat %s\n",
+                    ax360rt_boot_status_buf);
+            fflush(stderr);
+        }
+        /* Bound the log: a guest DbgPrint flood must not fill
+         * the phone. Heartbeats/status keep working via the
+         * status line; fd 2 is diverted once, loudly first. */
+        if (ax360rt_log_fd >= 0) {
+            struct stat st;
+            if (fstat(ax360rt_log_fd, &st) == 0
+                && st.st_size > 32 * 1024 * 1024) {
+                int nullfd = open("/dev/null", O_WRONLY);
+                fprintf(stderr, "[applex360] boot log over "
+                                "32 MiB — stderr diverted to "
+                                "/dev/null, heartbeat status "
+                                "continues in UI\n");
+                fflush(stderr);
+                if (nullfd >= 0) {
+                    dup2(nullfd, STDERR_FILENO);
+                    close(nullfd);
+                }
+                close(ax360rt_log_fd);
+                ax360rt_log_fd = -2; /* capped */
+            }
+        }
+    }
+    return NULL;
+}
+
+static void ax360rt_start_watchdog(void) {
+    pthread_t th;
+    clock_gettime(CLOCK_MONOTONIC, &ax360rt_boot_start);
+    ax360rt_refresh_boot_status();
+    if (pthread_create(&th, NULL, ax360rt_watchdog_main, NULL)
+        == 0)
+        pthread_detach(th);
+    else
+        fprintf(stderr, "[applex360] boot: watchdog thread "
+                        "failed to start (diag only)\n");
 }
 
 /* Bounded append-only buffer; always NUL-terminated, truncates
@@ -538,7 +735,23 @@ static void ax360rt_crash_handler(int sig, siginfo_t *info,
                                        fault, pc);
     if (!ax360rt_in_diag)
         ax360rt_write_all(STDERR_FILENO, dump, dump_len);
-    ax360rt_append_crash_log(dump, dump_len);
+    if (ax360rt_stderr_in_log && ax360rt_log_fd != -2) {
+        /* fd 2 IS the crash log: one summary line, no duplicate
+         * dump appended through a second open. */
+        if (__atomic_load_n(&ax360rt_crash_state,
+                            __ATOMIC_ACQUIRE) == 2) {
+            ax360rt_write_all(STDERR_FILENO,
+                              "[applex360] crash summary: ", 27);
+            ax360rt_write_all(STDERR_FILENO,
+                              ax360rt_crash_summary,
+                              ax360rt_crash_summary_len);
+            ax360rt_write_all(STDERR_FILENO, "\n", 1);
+        }
+        if (ax360rt_in_diag)
+            ax360rt_write_all(STDERR_FILENO, dump, dump_len);
+    } else {
+        ax360rt_append_crash_log(dump, dump_len);
+    }
     rec = ax360rt_recovery_tls;
     ax360rt_in_diag = 0;
     ax360rt_in_handler = 0;
@@ -635,7 +848,16 @@ static int ax360rt_weak_stubs(void) {
 void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
                            uint32_t target) {
     AppleX360NativeSub fn;
+    unsigned long long n = __atomic_fetch_add(
+        &ax360rt_indirect_count, 1, __ATOMIC_RELAXED) + 1;
     ax360rt_trace_push(target);
+    if (n <= 16)
+        fprintf(stderr, "[applex360] indirect #%llu -> "
+                        "0x%08x\n", n, target);
+    /* A same-target indirect poll loop must not starve the
+     * thread it is waiting on (beta-88 hot hang). Yielding is
+     * always semantically safe. */
+    if ((n & 8191) == 0) sched_yield();
     /* Imports first: a thunk inside a .pdata range also has a
      * dispatch entry, which would loop back into the thunk. */
     if (ax360rt_import_lookup(target)) {
@@ -652,8 +874,8 @@ void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
 
 void ax360rt_trap(PPCContext *ctx, uint8_t *base, uint32_t pc,
                   uint32_t word) {
-    static unsigned trap_count;
-    unsigned n = __atomic_fetch_add(&trap_count, 1, __ATOMIC_RELAXED);
+    unsigned n = (unsigned)__atomic_fetch_add(
+        &ax360rt_trap_count, 1, __ATOMIC_RELAXED);
     (void)ctx; (void)base;
     /* Guest trap handler is not modelled: log and continue, never
      * silently dropped. Rate-limited so a trap loop stays readable. */
@@ -665,11 +887,33 @@ void ax360rt_trap(PPCContext *ctx, uint8_t *base, uint32_t pc,
 void ax360rt_external(PPCContext *ctx, uint8_t *base,
                       uint32_t guestAddr) {
     const Ax360Import *imp = ax360rt_import_lookup(guestAddr);
+    unsigned long long n = __atomic_fetch_add(
+        &ax360rt_external_count, 1, __ATOMIC_RELAXED) + 1;
+    if ((n & 8191) == 0) sched_yield(); /* poll-loop fairness */
     if (imp && imp->is_function && imp->impl) {
-        snprintf(ax360rt_last_external,
-                 sizeof(ax360rt_last_external), "%s:%s#%u@0x%08x",
-                 imp->library, imp->name[0] ? imp->name : "?",
-                 imp->ordinal, guestAddr);
+        if (guestAddr != ax360rt_last_external_addr) {
+            unsigned i, seen;
+            ax360rt_last_external_addr = guestAddr;
+            snprintf(ax360rt_last_external,
+                     sizeof(ax360rt_last_external),
+                     "%s:%s#%u@0x%08x", imp->library,
+                     imp->name[0] ? imp->name : "?",
+                     imp->ordinal, guestAddr);
+            /* First call of each distinct import is boot
+             * evidence; repeats are counted, not logged. */
+            seen = __atomic_load_n(&ax360rt_seen_external_count,
+                                   __ATOMIC_RELAXED);
+            for (i = 0; i < seen && i < 256; i++)
+                if (ax360rt_seen_external[i] == guestAddr) break;
+            if (i == seen && seen < 256) {
+                ax360rt_seen_external[seen] = guestAddr;
+                __atomic_store_n(&ax360rt_seen_external_count,
+                                 seen + 1, __ATOMIC_RELAXED);
+                fprintf(stderr, "[applex360] external #%llu "
+                                "first %s\n", n,
+                        ax360rt_last_external);
+            }
+        }
         imp->impl(ctx, base);
         return;
     }
@@ -971,6 +1215,7 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                             "guest boot already ran or is running");
     ax360rt_error[0] = '\0';
     ax360rt_install_crash_diag();
+    ax360rt_open_boot_log();
     fprintf(stderr, "[applex360] boot: runtime up, dylib=%s "
                     "imports=%s image=%zu bytes\n",
             dylibPath, importsPath, size);
@@ -1169,6 +1414,7 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                     "expected bring-up evidence; playable:false)\n",
             pe.entry);
     fflush(stderr);
+    ax360rt_start_watchdog();
     /* Guard the entry dispatch: a guest fault / loud-stub abort
      * is recovered here and reported, not fatal to the app.
      * ax360rt_boot_state deliberately stays 1 (poisoned): the
@@ -1193,6 +1439,8 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         }
         AX360RT_GUARD_END(rec);
     }
+    ax360rt_entry_returned = 1;
+    ax360rt_refresh_boot_status();
     fprintf(stderr, "[applex360] boot: guest entry returned "
                     "r3=0x%08llx\n",
             (unsigned long long)ctx->r[3]);

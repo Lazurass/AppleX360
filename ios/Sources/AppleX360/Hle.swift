@@ -3664,6 +3664,14 @@ static int hle_free(uint8_t *base, uint32_t ptr) {
     if (ptr < HLE_HEAP_BASE + 32
         || PPC_LOAD32(base, ptr - 32) != HLE_MAGIC) return 0;
     pthread_mutex_lock(&hle_lock);
+    /* Double-free would insert the block twice -> free-list
+     * cycle -> hle_alloc spins forever holding hle_lock.
+     * Clear the magic so a second free is refused. */
+    if (PPC_LOAD32(base, ptr - 32) != HLE_MAGIC) {
+        pthread_mutex_unlock(&hle_lock);
+        return 0;
+    }
+    PPC_STORE32(base, ptr - 32, 0);
     PPC_STORE32(base, ptr - 20, hle_free_list);
     hle_free_list = ptr - 32;
     pthread_mutex_unlock(&hle_lock);
@@ -3705,8 +3713,9 @@ typedef struct HleObject {
     int io_pending;
     uint8_t *enum_items; /* host buffer of BE items (enumerators) */
     int enum_count, enum_index, enum_item_size;
+    void *owner; /* mutant owner thread (pthread_self) */
 } HleObject;
-#define HLE_MAX_OBJECTS 1024
+#define HLE_MAX_OBJECTS 4096
 static HleObject *hle_objects[HLE_MAX_OBJECTS];
 static uint32_t hle_next_thread_id = 2;
 
@@ -3762,38 +3771,63 @@ static HleObject *hle_from_guest(uint32_t addr, int create_kind) {
     if (!hle_handle_for(o)) { free(o); return NULL; }
     return o;
 }
+/* NT timeout -> relative ns: -1 infinite, 0 poll, else ns.
+ * Negative = relative 100ns; positive = absolute NT system time
+ * (100ns since 1601, ~1.3e17 today). Treating absolute as
+ * relative overflowed int64 in *100, produced an invalid
+ * deadline, pthread_cond_timedwait returned EINVAL, and the
+ * wait loop spun at 100% CPU holding/starving hle_lock
+ * (beta-88 hot hang shape). Cap any single wait at 1 day. */
+static int64_t hle_nt_timeout_ns(int64_t timeout_100ns,
+                                 int has_timeout) {
+    const int64_t cap = 86400ll * 1000000000ll;
+    int64_t rel;
+    if (!has_timeout) return -1;
+    if (timeout_100ns == 0) return 0;
+    if (timeout_100ns < 0) {
+        rel = timeout_100ns == INT64_MIN ? cap
+              : -timeout_100ns * 100;
+    } else {
+        struct timespec ts;
+        int64_t now_nt;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        now_nt = ((int64_t)ts.tv_sec + 11644473600ll) * 10000000ll
+                 + ts.tv_nsec / 100;
+        rel = (timeout_100ns - now_nt) * 100;
+        if (rel <= 0) return 0;
+    }
+    return rel > cap ? cap : rel;
+}
 static int hle_wait_object(HleObject *o, int64_t timeout_100ns,
                            int has_timeout) {
-    /* Returns 0 signaled, 1 timeout. timeout: NT convention,
-     * negative = relative 100ns, 0 = poll, positive = absolute
-     * (treated as relative cap for bring-up). */
+    /* Returns 0 signaled, 1 timeout. */
     struct timespec deadline;
-    int timed = 0;
-    if (has_timeout) {
-        if (timeout_100ns == 0) timed = 2; /* poll */
-        else {
-            int64_t ns = (timeout_100ns < 0 ? -timeout_100ns
-                                            : timeout_100ns) * 100;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += ns / 1000000000ll;
-            deadline.tv_nsec += ns % 1000000000ll;
-            if (deadline.tv_nsec >= 1000000000l) {
-                deadline.tv_sec++;
-                deadline.tv_nsec -= 1000000000l;
-            }
-            timed = 1;
+    int64_t ns = hle_nt_timeout_ns(timeout_100ns, has_timeout);
+    int timed = ns > 0 ? 1 : (ns == 0 ? 2 : 0);
+    if (timed == 1) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += ns / 1000000000ll;
+        deadline.tv_nsec += ns % 1000000000ll;
+        if (deadline.tv_nsec >= 1000000000l) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000l;
         }
     }
     pthread_mutex_lock(&hle_lock);
     for (;;) {
         int ready = 0;
         if (o->kind == HLE_OBJ_SEMAPHORE) ready = o->count > 0;
-        else if (o->kind == HLE_OBJ_MUTANT) ready = o->count == 0;
+        else if (o->kind == HLE_OBJ_MUTANT)
+            ready = o->count == 0
+                    || o->owner == (void *)pthread_self();
         else ready = o->signaled;
         if (ready) {
             if (o->kind == HLE_OBJ_SEMAPHORE) o->count--;
-            else if (o->kind == HLE_OBJ_MUTANT) o->count = 1;
-            else if (o->kind == HLE_OBJ_EVENT && !o->manual)
+            else if (o->kind == HLE_OBJ_MUTANT) {
+                o->owner = (void *)pthread_self();
+                o->count++;
+            } else if ((o->kind == HLE_OBJ_EVENT
+                        || o->kind == HLE_OBJ_TIMER) && !o->manual)
                 o->signaled = 0;
             pthread_mutex_unlock(&hle_lock);
             return 0;
@@ -3806,6 +3840,14 @@ static int hle_wait_object(HleObject *o, int64_t timeout_100ns,
             ? pthread_cond_timedwait(&o->cond, &hle_lock, &deadline)
             : pthread_cond_wait(&o->cond, &hle_lock);
         if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&hle_lock);
+            return 1;
+        }
+        if (rc != 0) {
+            /* EINVAL etc: never spin on a broken deadline. */
+            fprintf(stderr, "[applex360] hle wait rc=%d kind=%d "
+                            "timeout=%lld — returning timeout\n",
+                    rc, o->kind, (long long)timeout_100ns);
             pthread_mutex_unlock(&hle_lock);
             return 1;
         }
@@ -4091,8 +4133,21 @@ typedef struct {
     uint32_t startup, entry, context, stack_size;
     HleObject *object;
 } HleThreadStart;
+static _Thread_local HleObject *hle_current_thread;
+/* Every exit path signals the thread object: ExitThread /
+ * ExTerminateThread used to pthread_exit directly, so a joiner
+ * in WaitForSingleObject(thread) blocked/poll-spun forever. */
+static void hle_thread_exit(uint32_t code) {
+    HleObject *o = hle_current_thread;
+    if (o) {
+        o->exit_code = code;
+        hle_signal(o);
+    }
+    pthread_exit(NULL);
+}
 static void *hle_thread_main(void *arg) {
     HleThreadStart *s = (HleThreadStart *)arg;
+    hle_current_thread = s->object;
     PPCContext *ctx = (PPCContext *)calloc(1, sizeof(PPCContext));
     uint32_t stack = hle_alloc(s->base,
                                s->stack_size ? s->stack_size : 262144,
@@ -4313,7 +4368,7 @@ HLE_IMPL(NtResumeThread) {
 }
 HLE_IMPL(ExTerminateThread) {
     fprintf(stderr, "[applex360] ExTerminateThread(%u)\n", HLE_ARG(0));
-    pthread_exit(NULL);
+    hle_thread_exit(HLE_ARG(0));
     HLE_RET(0);
 }
 HLE_IMPL(KeInitializeEvent) {
@@ -4342,8 +4397,12 @@ HLE_IMPL(KePulseEvent) {
     HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_EVENT);
     int prev = o ? o->signaled : 0;
     if (o) {
-        hle_signal(o);
-        pthread_mutex_lock(&hle_lock); o->signaled = 0;
+        /* Signal+clear under one lock hold: separate holds let
+         * a waiter recheck after the clear and sleep forever. */
+        pthread_mutex_lock(&hle_lock);
+        o->signaled = 1;
+        pthread_cond_broadcast(&o->cond);
+        o->signaled = 0;
         pthread_mutex_unlock(&hle_lock);
     }
     HLE_RET(prev);
@@ -4371,7 +4430,8 @@ HLE_IMPL(KeReleaseSemaphore) {
 HLE_IMPL(KeInitializeMutant) {
     HleObject *o = hle_from_guest(HLE_ARG(0), HLE_OBJ_MUTANT);
     if (o) { o->kind = HLE_OBJ_MUTANT;
-             o->count = HLE_ARG(1) ? 1 : 0; }
+             o->count = HLE_ARG(1) ? 1 : 0;
+             o->owner = HLE_ARG(1) ? (void *)pthread_self() : NULL; }
     HLE_RET(0);
 }
 HLE_IMPL(KeReleaseMutant) {
@@ -4379,7 +4439,8 @@ HLE_IMPL(KeReleaseMutant) {
     int prev = o ? o->count : 0;
     if (o) {
         pthread_mutex_lock(&hle_lock);
-        o->count = 0;
+        if (o->count > 0) o->count--;
+        if (o->count == 0) o->owner = NULL;
         pthread_cond_broadcast(&o->cond);
         pthread_mutex_unlock(&hle_lock);
     }
@@ -4402,6 +4463,8 @@ HLE_IMPL(KeWaitForMultipleObjects) {
     uint32_t timeout_ptr = HLE_ARG(6);
     int64_t timeout = timeout_ptr
         ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
+    if (timeout_ptr && timeout > 0)
+        timeout = -(hle_nt_timeout_ns(timeout, 1) / 100);
     if (!count || count > 64) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     if (wait_type == 0) {
         uint32_t i;
@@ -4424,8 +4487,10 @@ HLE_IMPL(KeWaitForMultipleObjects) {
         if (timeout_ptr && timeout == 0) HLE_RET(HLE_STATUS_TIMEOUT);
         struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);
-        if (timeout_ptr && timeout < 0) {
-            timeout += 10000; /* 1ms in 100ns units */
+        if (timeout_ptr) {
+            /* Budget was normalized to negative-relative below
+             * before the loop; count 1ms per poll. */
+            timeout += 10000;
             if (timeout >= 0) HLE_RET(HLE_STATUS_TIMEOUT);
         }
     }
@@ -4491,8 +4556,10 @@ HLE_IMPL(NtPulseEvent) {
     HleObject *o = hle_from_handle(HLE_ARG(0));
     if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
     if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), o->signaled);
-    hle_signal(o);
-    pthread_mutex_lock(&hle_lock); o->signaled = 0;
+    pthread_mutex_lock(&hle_lock);
+    o->signaled = 1;
+    pthread_cond_broadcast(&o->cond);
+    o->signaled = 0;
     pthread_mutex_unlock(&hle_lock);
     HLE_RET(HLE_STATUS_OK);
 }
@@ -4511,7 +4578,8 @@ HLE_IMPL(NtReleaseMutant) {
     if (!o) HLE_RET(HLE_STATUS_INVALID_HANDLE);
     if (HLE_ARG(1)) PPC_STORE32(base, HLE_ARG(1), (uint32_t)o->count);
     pthread_mutex_lock(&hle_lock);
-    o->count = 0;
+    if (o->count > 0) o->count--;
+    if (o->count == 0) o->owner = NULL;
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&hle_lock);
     HLE_RET(HLE_STATUS_OK);
@@ -4527,6 +4595,17 @@ HLE_IMPL(NtClose) {
         if (o->kind == HLE_OBJ_FILE && o->fd >= 0) close(o->fd);
         o->fd = -1;
         if (o->dir) { closedir((DIR *)o->dir); o->dir = NULL; }
+        /* Recycle the table slot (threads/embedded objects may
+         * still be referenced by guest code / trampolines). */
+        if (o->kind != HLE_OBJ_THREAD && !o->guest_addr) {
+            int i;
+            pthread_mutex_lock(&hle_lock);
+            for (i = 0; i < HLE_MAX_OBJECTS; i++)
+                if (hle_objects[i] == o) hle_objects[i] = NULL;
+            pthread_mutex_unlock(&hle_lock);
+            free(o->enum_items);
+            free(o);
+        }
     }
     HLE_RET(HLE_STATUS_OK);
 }
@@ -4534,7 +4613,8 @@ HLE_IMPL(KeDelayExecutionThread) {
     uint32_t interval_ptr = HLE_ARG(2);
     int64_t interval = interval_ptr
         ? (int64_t)PPC_LOAD64(base, interval_ptr) : 0;
-    int64_t ns = (interval < 0 ? -interval : interval) * 100;
+    int64_t ns = interval_ptr
+        ? hle_nt_timeout_ns(interval, 1) : 0;
     if (ns > 0) {
         struct timespec ts = { ns / 1000000000ll, ns % 1000000000ll };
         nanosleep(&ts, NULL);
@@ -4595,6 +4675,7 @@ HLE_IMPL(KeTlsSetValue) {
 /* critical sections: host recursive mutex keyed by guest addr */
 static HleObject *hle_cs(uint32_t addr, int create) {
     HleObject *o = hle_from_guest(addr, create ? HLE_OBJ_MUTANT : 0);
+    pthread_mutex_lock(&hle_lock);
     if (o && !o->mutex_init) {
         pthread_mutexattr_t attr;
         pthread_mutexattr_init(&attr);
@@ -4603,6 +4684,7 @@ static HleObject *hle_cs(uint32_t addr, int create) {
         pthread_mutexattr_destroy(&attr);
         o->mutex_init = 1;
     }
+    pthread_mutex_unlock(&hle_lock);
     return o;
 }
 HLE_IMPL(RtlInitializeCriticalSection) {
@@ -4704,6 +4786,18 @@ static uint32_t hle_open_file(PPCContext *ctx, uint8_t *base,
 HLE_IMPL(NtCreateFile) { HLE_RET(hle_open_file(ctx, base, 1)); }
 HLE_IMPL(NtOpenFile) { HLE_RET(hle_open_file(ctx, base, 0)); }
 HLE_IMPL(IoCreateFile) { HLE_RET(hle_open_file(ctx, base, 1)); }
+static void hle_signal_handle(uint32_t handle) {
+    HleObject *o = hle_from_handle(handle);
+    if (!o) o = hle_from_guest(handle, 0);
+    if (o) hle_signal(o);
+}
+static void hle_complete_ov_status(uint8_t *base, uint32_t ov,
+                                    uint32_t status, uint32_t bytes) {
+    if (ov < 0x10000 || ov >= 0xF0000000u) return;
+    PPC_STORE32(base, ov, status);      /* Internal */
+    PPC_STORE32(base, ov + 4, bytes);   /* InternalHigh */
+    hle_signal_handle(PPC_LOAD32(base, ov + 16)); /* hEvent */
+}
 HLE_IMPL(NtReadFile) {
     /* (handle, event, apc, apc_ctx, io_status, buffer, length,
      *  byte_offset*) */
@@ -4712,6 +4806,7 @@ HLE_IMPL(NtReadFile) {
     uint32_t length = HLE_ARG(6), offset_ptr = HLE_ARG(7);
     if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0) {
         hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        hle_signal_handle(HLE_ARG(1));
         HLE_RET(HLE_STATUS_INVALID_HANDLE);
     }
     uint64_t off = offset_ptr ? PPC_LOAD64(base, offset_ptr)
@@ -4720,11 +4815,13 @@ HLE_IMPL(NtReadFile) {
     ssize_t n = pread(o->fd, base + buf, length, (off_t)off);
     if (n < 0) {
         hle_io_status(base, io_status, 0xC0000001u, 0);
+        hle_signal_handle(HLE_ARG(1));
         HLE_RET(0xC0000001u);
     }
     o->file_pos = off + (uint64_t)n;
     hle_io_status(base, io_status, n ? HLE_STATUS_OK : 0xC0000011u,
                   (uint32_t)n);
+    hle_signal_handle(HLE_ARG(1));
     HLE_RET(n ? HLE_STATUS_OK : 0xC0000011u /*STATUS_END_OF_FILE*/);
 }
 HLE_IMPL(NtWriteFile) {
@@ -4733,6 +4830,7 @@ HLE_IMPL(NtWriteFile) {
     uint32_t length = HLE_ARG(6), offset_ptr = HLE_ARG(7);
     if (!o || o->kind != HLE_OBJ_FILE || o->fd < 0) {
         hle_io_status(base, io_status, HLE_STATUS_INVALID_HANDLE, 0);
+        hle_signal_handle(HLE_ARG(1));
         HLE_RET(HLE_STATUS_INVALID_HANDLE);
     }
     uint64_t off = offset_ptr ? PPC_LOAD64(base, offset_ptr)
@@ -4741,10 +4839,12 @@ HLE_IMPL(NtWriteFile) {
     ssize_t n = pwrite(o->fd, base + buf, length, (off_t)off);
     if (n < 0) {
         hle_io_status(base, io_status, 0xC0000001u, 0);
+        hle_signal_handle(HLE_ARG(1));
         HLE_RET(0xC0000001u);
     }
     o->file_pos = off + (uint64_t)n;
     hle_io_status(base, io_status, HLE_STATUS_OK, (uint32_t)n);
+    hle_signal_handle(HLE_ARG(1));
     HLE_RET(HLE_STATUS_OK);
 }
 HLE_IMPL(NtFlushBuffersFile) {
@@ -5472,7 +5572,7 @@ HLE_IMPL(NtSignalAndWaitForSingleObjectEx) {
     if (!wait) wait = hle_from_guest(HLE_ARG(1), 0);
     if (!sig || !wait) HLE_RET(HLE_STATUS_INVALID_HANDLE);
     hle_signal(sig);
-    uint32_t timeout_ptr = HLE_ARG(4);
+    uint32_t timeout_ptr = HLE_ARG(3); /* (sig, wait, alert, timeout) */
     int64_t timeout = timeout_ptr
         ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
     int rc = hle_wait_object(wait, timeout, timeout_ptr != 0);
@@ -5484,6 +5584,8 @@ HLE_IMPL(NtWaitForMultipleObjectsEx) {
     uint32_t timeout_ptr = HLE_ARG(4);
     int64_t timeout = timeout_ptr
         ? (int64_t)PPC_LOAD64(base, timeout_ptr) : 0;
+    if (timeout_ptr && timeout > 0)
+        timeout = -(hle_nt_timeout_ns(timeout, 1) / 100);
     if (!count || count > 64) HLE_RET(HLE_STATUS_INVALID_PARAMETER);
     if (HLE_ARG(2) == 0) { /* WaitAll */
         uint32_t i;
@@ -5508,7 +5610,7 @@ HLE_IMPL(NtWaitForMultipleObjectsEx) {
         if (timeout_ptr && timeout == 0) HLE_RET(HLE_STATUS_TIMEOUT);
         struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);
-        if (timeout_ptr && timeout < 0) {
+        if (timeout_ptr) {
             timeout += 10000;
             if (timeout >= 0) HLE_RET(HLE_STATUS_TIMEOUT);
         }
@@ -5549,7 +5651,7 @@ HLE_IMPL(NtRemoveIoCompletion) {
     struct timespec deadline;
     int timed = timeout_ptr != 0;
     if (timed && timeout != 0) {
-        int64_t ns = (timeout < 0 ? -timeout : timeout) * 100;
+        int64_t ns = hle_nt_timeout_ns(timeout, 1);
         clock_gettime(CLOCK_REALTIME, &deadline);
         deadline.tv_sec += ns / 1000000000ll;
         deadline.tv_nsec += ns % 1000000000ll;
@@ -5566,7 +5668,7 @@ HLE_IMPL(NtRemoveIoCompletion) {
         int rc = timed ? pthread_cond_timedwait(&o->cond,
                                                 &hle_lock, &deadline)
                        : pthread_cond_wait(&o->cond, &hle_lock);
-        if (rc == ETIMEDOUT) {
+        if (rc != 0) { /* ETIMEDOUT/EINVAL: never spin */
             pthread_mutex_unlock(&hle_lock);
             HLE_RET(HLE_STATUS_TIMEOUT);
         }
@@ -8543,26 +8645,54 @@ HLE_IMPL(CloseHandle) {
     HLE_RET(1);
 }
 HLE_IMPL(ReadFile) {
-    /* (handle, buf, bytes, read*, overlapped) */
+    /* (handle, buf, bytes, read*, overlapped) — synchronous
+     * completion, but the overlapped event must still signal
+     * or the guest waits on it forever. */
     HleObject *o = hle_from_handle(HLE_ARG(0));
-    if (!o || o->fd < 0) { hle_last_error = 6; HLE_RET(0); }
+    if (!o || o->fd < 0) {
+        hle_last_error = 6;
+        hle_complete_ov_status(base, HLE_ARG(4), 0xC0000008u, 0);
+        HLE_RET(0);
+    }
+    uint64_t off = o->file_pos;
+    if (hle_ptr_ok(HLE_ARG(4)))
+        off = PPC_LOAD32(base, HLE_ARG(4) + 8)
+              | ((uint64_t)PPC_LOAD32(base, HLE_ARG(4) + 12) << 32);
     ssize_t n = pread(o->fd, base + HLE_ARG(1), HLE_ARG(2),
-                      (off_t)o->file_pos);
-    if (n < 0) { hle_last_error = 5; HLE_RET(0); }
-    o->file_pos += (uint64_t)n;
+                      (off_t)off);
+    if (n < 0) {
+        hle_last_error = 5;
+        hle_complete_ov_status(base, HLE_ARG(4), 0xC0000001u, 0);
+        HLE_RET(0);
+    }
+    o->file_pos = off + (uint64_t)n;
     if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3),
                                             (uint32_t)n);
+    hle_complete_ov_status(base, HLE_ARG(4), 0, (uint32_t)n);
     HLE_RET(1);
 }
 HLE_IMPL(WriteFile) {
     HleObject *o = hle_from_handle(HLE_ARG(0));
-    if (!o || o->fd < 0) { hle_last_error = 6; HLE_RET(0); }
+    if (!o || o->fd < 0) {
+        hle_last_error = 6;
+        hle_complete_ov_status(base, HLE_ARG(4), 0xC0000008u, 0);
+        HLE_RET(0);
+    }
+    uint64_t off = o->file_pos;
+    if (hle_ptr_ok(HLE_ARG(4)))
+        off = PPC_LOAD32(base, HLE_ARG(4) + 8)
+              | ((uint64_t)PPC_LOAD32(base, HLE_ARG(4) + 12) << 32);
     ssize_t n = pwrite(o->fd, base + HLE_ARG(1), HLE_ARG(2),
-                       (off_t)o->file_pos);
-    if (n < 0) { hle_last_error = 5; HLE_RET(0); }
-    o->file_pos += (uint64_t)n;
+                       (off_t)off);
+    if (n < 0) {
+        hle_last_error = 5;
+        hle_complete_ov_status(base, HLE_ARG(4), 0xC0000001u, 0);
+        HLE_RET(0);
+    }
+    o->file_pos = off + (uint64_t)n;
     if (hle_ptr_ok(HLE_ARG(3))) PPC_STORE32(base, HLE_ARG(3),
                                             (uint32_t)n);
+    hle_complete_ov_status(base, HLE_ARG(4), 0, (uint32_t)n);
     HLE_RET(1);
 }
 HLE_IMPL(FlushFileBuffers) {
@@ -8822,6 +8952,7 @@ HLE_IMPL(CreateMutexA) {
     HleObject *o = hle_new_object(HLE_OBJ_MUTANT);
     if (!o) HLE_RET(0);
     o->count = HLE_ARG(1) ? 1 : 0;
+    o->owner = HLE_ARG(1) ? (void *)pthread_self() : NULL;
     HLE_RET(hle_handle_for(o));
 }
 HLE_IMPL(OpenMutexA) { HLE_RET(0); }
@@ -8829,7 +8960,8 @@ HLE_IMPL(ReleaseMutex) {
     HleObject *o = hle_from_handle(HLE_ARG(0));
     if (!o) HLE_RET(0);
     pthread_mutex_lock(&hle_lock);
-    o->count = 0;
+    if (o->count > 0) o->count--;
+    if (o->count == 0) o->owner = NULL;
     pthread_cond_broadcast(&o->cond);
     pthread_mutex_unlock(&hle_lock);
     HLE_RET(1);
@@ -9313,7 +9445,7 @@ HLE_IMPL(ResumeThread) {
     HLE_RET(0);
 }
 HLE_IMPL(ExitThread) {
-    pthread_exit(NULL);
+    hle_thread_exit(HLE_ARG(0));
     HLE_RET(0);
 }
 HLE_IMPL(GetCurrentThreadId) {
@@ -9336,8 +9468,24 @@ HLE_IMPL(CreateWaitableTimerA) {
     HleObject *o = hle_new_object(HLE_OBJ_TIMER);
     HLE_RET(o ? hle_handle_for(o) : 0);
 }
-HLE_IMPL(SetWaitableTimer) { HLE_RET(1); }
-HLE_IMPL(CancelWaitableTimer) { HLE_RET(1); }
+HLE_IMPL(SetWaitableTimer) {
+    /* (handle, due_time*, period_ms, completion, arg, resume):
+     * arm for real — a never-signaling timer hangs any guest
+     * waiting on it. Completion APC not modelled. */
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(0);
+    int64_t due = HLE_ARG(1)
+        ? (int64_t)PPC_LOAD64(base, HLE_ARG(1)) : 0;
+    hle_arm_timer(o, due, HLE_ARG(2));
+    HLE_RET(1);
+}
+HLE_IMPL(CancelWaitableTimer) {
+    HleObject *o = hle_from_handle(HLE_ARG(0));
+    if (!o) HLE_RET(0);
+    pthread_mutex_lock(&hle_lock); o->timer_gen++;
+    pthread_mutex_unlock(&hle_lock);
+    HLE_RET(1);
+}
 
 /* ---- XAM local misc ---------------------------------------------- */
 HLE_IMPL(XamInputRawState) { HLE_RET(HLE_ERR_NOT_CONNECTED); }
@@ -9675,7 +9823,7 @@ HLE_IMPL(XexRegisterPatchDescriptor) { HLE_RET(0); }
 HLE_IMPL(XexSendDeferredNotifications) { HLE_RET(0); }
 HLE_IMPL(XexStartExecutable) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
 HLE_IMPL(XexUnloadImage) { HLE_RET(0); }
-HLE_IMPL(XexUnloadImageAndExitThread) { pthread_exit(NULL); HLE_RET(0); }
+HLE_IMPL(XexUnloadImageAndExitThread) { hle_thread_exit(HLE_ARG(1)); HLE_RET(0); }
 HLE_IMPL(XexUnloadTitleModules) { HLE_RET(0); }
 HLE_IMPL(XexVerifyImageHeaders) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
 HLE_IMPL(XexTransformImageKey) { HLE_RET(HLE_ERR_NOT_SUPPORTED); }
@@ -11455,13 +11603,24 @@ static void gpu_commit_reg_page(uint8_t *base) {
 }
 static void gpu_irq(uint32_t source) {
     if (!gpu.irq_callback || !gpu.base) return;
+    /* Persistent stack/PCR (was: fresh 256KB alloc leaked per
+     * vblank/swap, r13=0) + serialize: CP-thread and vblank
+     * delivery must not reenter the guest callback together. */
+    static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t stack, pcr;
+    if (pthread_mutex_trylock(&irq_lock) != 0) return;
+    if (!stack) {
+        stack = hle_alloc(gpu.base, 256 * 1024, 0x47505520u, 16);
+        pcr = hle_alloc(gpu.base, 0x1000, 0x50435220u, 16);
+    }
     PPCContext ctx;
     memset(&ctx, 0, sizeof(ctx));
-    uint32_t stack = hle_alloc(gpu.base, 256 * 1024, 0x47505520u, 16);
     ctx.r[1] = stack + 256 * 1024 - 0x70;
+    ctx.r[13] = pcr;
     ctx.r[3] = source;
     ctx.r[4] = gpu.irq_context;
     ppc_call_indirect(&ctx, gpu.base, gpu.irq_callback);
+    pthread_mutex_unlock(&irq_lock);
 }
 static uint32_t gpu_swap32(uint32_t v, uint32_t endian) {
     if (endian == 1)
@@ -11649,25 +11808,36 @@ bad:
             "count=%u — counted, not rendered\n", opcode, count);
 }
 static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
-                       int depth);
-/* Execute one PM4 stream. Returns dwords consumed, or -1 on an
- * unknown/short packet (logged, counted — stream stops honestly). */
+                       int depth, int *incomplete);
+/* Execute one PM4 stream. Returns dwords consumed (>=0), or -1
+ * only on indirect-buffer depth overflow. Unknown/malformed
+ * packets are logged, counted and SKIPPED by their header
+ * length so later fence packets still execute — stopping the
+ * stream (or skipping to wptr) lost the fence D3D polls and
+ * hung the title. *incomplete=1 when the tail packet extends
+ * past dwords (ring wrap / not yet published): consumed stops
+ * before it. Zero dwords are ring filler, not type-0 headers. */
 static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
-                       int depth) {
+                       int depth, int *incomplete) {
     uint32_t i = 0;
+    if (incomplete) *incomplete = 0;
     if (depth > 8) {
         fprintf(stderr, "[applex360] gpu indirect buffer depth>8\n");
         return -1;
     }
     while (i < dwords) {
         uint32_t h = PPC_LOAD32(base, addr + i * 4);
+        if (h == 0) { i++; continue; } /* ring padding */
         uint32_t type = h >> 30;
         gpu.packets++;
         if (type == 2) { i++; continue; }
         if (type == 0 || type == 1) {
             uint32_t count = type == 1 ? 2
                              : (((h >> 16) & 0x3FFF) + 1);
-            if (i + 1 + count > dwords) return -1;
+            if (i + 1 + count > dwords) {
+                if (incomplete) *incomplete = 1;
+                return (int)i;
+            }
             if (type == 0) {
                 uint32_t reg = h & 0x7FFF;
                 int one = (h >> 15) & 1;
@@ -11685,7 +11855,10 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
         }
         uint32_t opcode = (h >> 8) & 0x7F;
         uint32_t count = ((h >> 16) & 0x3FFF) + 1;
-        if (i + 1 + count > dwords) return -1;
+        if (i + 1 + count > dwords) {
+            if (incomplete) *incomplete = 1;
+            return (int)i;
+        }
         uint32_t p = addr + (i + 1) * 4; /* payload guest addr */
         switch (opcode) {
         case 0x10: /* NOP */
@@ -11695,15 +11868,14 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
             break;
         case 0x3F: /* INDIRECT_BUFFER */
         case 0x37: { /* INDIRECT_BUFFER_PFD */
-            if (count < 2) return -1;
+            if (count < 2) break;
             uint32_t ib = gpu_phys(PPC_LOAD32(base, p) & ~3u);
             uint32_t ib_dwords = PPC_LOAD32(base, p + 4) & 0xFFFFF;
-            if (gpu_execute(base, ib, ib_dwords, depth + 1) < 0)
-                return -1;
+            gpu_execute(base, ib, ib_dwords, depth + 1, NULL);
             break;
         }
         case 0x3D: { /* MEM_WRITE: addr, values... */
-            if (count < 2) return -1;
+            if (count < 2) break;
             uint32_t dst = gpu_phys(PPC_LOAD32(base, p) & ~3u);
             uint32_t k;
             for (k = 1; k < count; k++)
@@ -11762,27 +11934,27 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
             break;
         }
         case 0x27: { /* IM_LOAD: {addr|type, start<<16|size} */
-            if (count < 2) return -1;
+            if (count < 2) break;
             uint32_t a = PPC_LOAD32(base, p);
             uint32_t sz = PPC_LOAD32(base, p + 4) & 0xFFFF;
             gpu_shader_capture(base, a & 3, gpu_phys(a & ~3u), sz);
             break;
         }
         case 0x2B: { /* IM_LOAD_IMMEDIATE: {type, start<<16|size, ucode} */
-            if (count < 2) return -1;
+            if (count < 2) break;
             uint32_t type = PPC_LOAD32(base, p) & 3;
             uint32_t sz = PPC_LOAD32(base, p + 4) & 0xFFFF;
             if (sz != count - 2) {
                 fprintf(stderr, "[applex360] IM_LOAD_IMMEDIATE size "
                         "%u != payload %u — refused (misparse)\n",
                         sz, count - 2);
-                return -1;
+                break;
             }
             gpu_shader_capture(base, type, p + 8, sz);
             break;
         }
         case 0x2D: { /* SET_CONSTANT: index|type<<16, values... */
-            if (count < 2) return -1;
+            if (count < 2) break;
             uint32_t offset_type = PPC_LOAD32(base, p);
             uint32_t index = offset_type & 0x7FF;
             uint32_t ctype = (offset_type >> 16) & 0xFF;
@@ -11790,8 +11962,8 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
                                                0x4900, 0x4908 };
             if (ctype > 3) {
                 fprintf(stderr, "[applex360] SET_CONSTANT type %u "
-                        "unknown — stream stops\n", ctype);
-                return -1;
+                        "unknown — packet skipped\n", ctype);
+                break;
             }
             uint32_t k;
             for (k = 1; k < count; k++)
@@ -11824,10 +11996,11 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
             if (!gpu.unknown_warned) {
                 gpu.unknown_warned = 1;
                 fprintf(stderr, "[applex360] gpu unknown PM4 opcode "
-                        "0x%02x header=0x%08x at 0x%08x — stream stops\n",
+                        "0x%02x header=0x%08x at 0x%08x — packet "
+                        "skipped, stream continues\n",
                         opcode, h, addr + i * 4);
             }
-            return -1;
+            break;
         }
         i += 1 + count;
     }
@@ -11836,6 +12009,10 @@ static int gpu_execute(uint8_t *base, uint32_t addr, uint32_t dwords,
 /* Drain ring up to CP_RB_WPTR (guest reg page), publish rptr. */
 int applex360_gpu_pump(uint8_t *base) {
     if (!gpu.ring_base || !gpu.ring_dwords) return 0;
+    /* CP thread and VdBlockUntilGUIIdle both pump: serialize
+     * so ring_rptr/scratch never race. */
+    static pthread_mutex_t pump_lock = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&pump_lock) != 0) return 0;
     gpu.base = base;
     uint32_t wptr = PPC_LOAD32(base, GPU_REG_PAGE + GPU_CP_RB_WPTR * 4)
                     % gpu.ring_dwords;
@@ -11844,20 +12021,40 @@ int applex360_gpu_pump(uint8_t *base) {
         uint32_t chunk = wptr > gpu.ring_rptr
             ? wptr - gpu.ring_rptr
             : gpu.ring_dwords - gpu.ring_rptr;
-        int used = gpu_execute(base,
+        int incomplete = 0, used;
+        if (wptr < gpu.ring_rptr) {
+            /* Wrapped: a packet may straddle the ring end.
+             * Linearize tail+head into guest scratch and execute
+             * once — never discard up to wptr (lost fences). */
+            uint32_t avail = chunk + wptr;
+            static uint32_t scratch;
+            static uint32_t scratch_dwords;
+            if (avail > scratch_dwords) {
+                scratch = hle_alloc(base, avail * 4, 0x47505520u, 16);
+                scratch_dwords = scratch ? avail : 0;
+            }
+            if (!scratch) break;
+            memcpy(base + scratch,
+                   base + gpu.ring_base + gpu.ring_rptr * 4,
+                   chunk * 4);
+            memcpy(base + scratch + chunk * 4,
+                   base + gpu.ring_base, wptr * 4);
+            used = gpu_execute(base, scratch, avail, 0, &incomplete);
+        } else {
+            used = gpu_execute(base,
                                gpu.ring_base + gpu.ring_rptr * 4,
-                               chunk, 0);
-        if (used < 0) { /* honest stop: skip to wptr, logged above */
-            gpu.ring_rptr = wptr;
-            break;
+                               chunk, 0, &incomplete);
         }
-        if (used == 0) break;
+        if (used < 0) break; /* depth overflow: honest stop */
+        if (used == 0) break; /* tail packet not fully published */
         gpu.ring_rptr = (gpu.ring_rptr + (uint32_t)used)
                         % gpu.ring_dwords;
         total += used;
+        if (incomplete) break;
     }
     if (gpu.rptr_writeback)
         PPC_STORE32(base, gpu.rptr_writeback, gpu.ring_rptr);
+    pthread_mutex_unlock(&pump_lock);
     return total;
 }
 static void *gpu_cp_main(void *arg) {
