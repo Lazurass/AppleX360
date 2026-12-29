@@ -691,7 +691,7 @@ enum GuestLinker {
             let veneerOff = textOutOff + textSize + totalIslands
             let stubOff = veneerOff + 100
             func targetVM(_ key: String) -> Int {
-                let symbol = String(key.dropFirst(4))
+                let symbol = String(key.drop(while: { $0 != ":" }).dropFirst())
                 if key.hasPrefix("def:") {
                     return textOutOff
                         + mapped(defined[symbol] ?? 0, prefix)
@@ -780,7 +780,7 @@ enum GuestLinker {
         }
 
         func finalTargetVM(_ key: String) -> Int {
-            let symbol = String(key.dropFirst(4))
+            let symbol = String(key.drop(while: { $0 != ":" }).dropFirst())
             if key.hasPrefix("def:") {
                 return textOutOff
                     + mapped(defined[symbol] ?? 0, prefix)
