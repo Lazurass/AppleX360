@@ -433,8 +433,42 @@ static void *hle_thread_main(void *arg) {
     uint32_t target = s->startup ? s->startup : s->entry;
     ctx->r[3] = s->startup ? s->entry : s->context;
     ctx->r[4] = s->context;
+#ifdef AX360RT_H
+    /* Guest runtime: recover a fault / loud-stub abort on this
+     * thread instead of killing the app. The siglongjmp may skip
+     * HLE mutex unlocks, so the process is poisoned afterwards
+     * (ax360rt_crash_status carries the diag; relaunch to retry,
+     * never same-process). Mac-route hle.c has no ax360rt.h and
+     * keeps the old re-raise behavior. */
+    int crashed = 0;
+    Ax360Recovery rec;
+    AX360RT_GUARD_BEGIN(rec);
     ax360rt_call_indirect(ctx, s->base, target);
     s->object->exit_code = (uint32_t)ctx->r[3];
+    AX360RT_GUARD_RECOVERED(rec);
+    crashed = 1;
+    s->object->exit_code = 0xC0000005u; /* STATUS_ACCESS_VIOLATION */
+    AX360RT_GUARD_END(rec);
+    if (crashed) {
+        /* hle_signal would deadlock if the crash left hle_lock
+         * held by this thread: trylock, else best-effort signal
+         * (waiters on a poisoned process may never wake; the UI
+         * crash status is the evidence). Leak ctx/s: malloc locks
+         * may also be held, freeing is not safe here. */
+        if (pthread_mutex_trylock(&hle_lock) == 0) {
+            s->object->signaled = 1;
+            pthread_cond_broadcast(&s->object->cond);
+            pthread_mutex_unlock(&hle_lock);
+        } else {
+            s->object->signaled = 1;
+            pthread_cond_broadcast(&s->object->cond);
+        }
+        return NULL;
+    }
+#else
+    ax360rt_call_indirect(ctx, s->base, target);
+    s->object->exit_code = (uint32_t)ctx->r[3];
+#endif
     hle_signal(s->object);
     free(ctx);
     free(s);

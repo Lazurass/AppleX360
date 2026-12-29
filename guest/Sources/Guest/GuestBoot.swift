@@ -4,9 +4,14 @@ import Foundation
 /// docs/LINK.md Build A). Boot dlopens Frameworks/GuestCode.dylib
 /// (on-device linker output), loads GameData/basefile.pe +
 /// GameData/imports.bin, and dispatches the guest entry on a
-/// background thread. Loud HLE stubs / crash diag abort by design
-/// — first-boot diag is the evidence, not a playable claim
-/// (playable:false until a signed guest boots on device).
+/// background thread. A guest fault / loud HLE stub is recovered
+/// in-process by the runtime guard and surfaced here as a CRASH
+/// status + Documents/applex360-crash.log (Files-visible) instead
+/// of killing the app with invisible stderr diag. Recovery
+/// poisons the process (HLE mutexes may stay locked): no
+/// same-process retry, relaunch to retry. First-boot diag is the
+/// evidence, not a playable claim (playable:false until a signed
+/// guest boots on device).
 ///
 /// States, honestly distinguished:
 ///  - bare-template: no GameData/basefile.pe, no GuestCode.dylib
@@ -25,6 +30,9 @@ private func ax360rtBoot(
 
 @_silgen_name("ax360rt_last_error")
 private func ax360rtLastError() -> UnsafePointer<CChar>?
+
+@_silgen_name("ax360rt_crash_status")
+private func ax360rtCrashStatus() -> UnsafePointer<CChar>?
 
 enum GuestBoot {
 
@@ -58,7 +66,30 @@ enum GuestBoot {
         return unsafeBitCast(sym, to: MacBootFn.self)
     }
 
+    /// Crash dump target, handed to the runtime via
+    /// $APPLEX360_CRASH_LOG before boot. Documents is exposed in
+    /// Files (UIFileSharingEnabled in project.yml).
+    static let crashLogName = "applex360-crash.log"
+    private static var crashLogURL: URL? {
+        FileManager.default.urls(for: .documentDirectory,
+                                 in: .userDomainMask).first?
+            .appendingPathComponent(crashLogName)
+    }
+
+    /// Recovered-crash line, or nil. Deliberately does NOT start
+    /// with STOP: GuestView offers "Play again" on STOP, and a
+    /// recovered crash poisons the process — retry means
+    /// relaunching the app, not pressing Play again.
+    private static var crashStatusLine: String? {
+        guard let summary = ax360rtCrashStatus()
+            .map({ String(cString: $0) }), !summary.isEmpty
+        else { return nil }
+        return "CRASH recovered: \(summary) — relaunch app to "
+            + "retry. Log: \(crashLogName) (Files). playable:false"
+    }
+
     static var status: String {
+        if let crash = crashStatusLine { return crash }
         lock.lock()
         let result = lastResult
         lock.unlock()
@@ -85,8 +116,8 @@ enum GuestBoot {
                 + "write it (guest/README.md format)."
         case (true, true):
             return "code-present: GuestCode.dylib + basefile.pe + "
-                + "imports.bin packaged — boot is bring-up, loud "
-                + "stubs abort, playable:false"
+                + "imports.bin packaged — boot is bring-up, crash "
+                + "diag is recovered + logged, playable:false"
         }
     }
 
@@ -100,8 +131,11 @@ enum GuestBoot {
     /// guest entry never returns on success. Synchronous STOPs are
     /// returned directly; runtime failures (dlopen/dlerror, bad
     /// title info, reserve) land in `status` via ax360rt_last_error
-    /// and the [applex360] boot log lines.
+    /// and the [applex360] boot log lines. A recovered guest crash
+    /// (boot code -9) lands as the CRASH line and keeps
+    /// started=true: the process is poisoned, relaunch to retry.
     static func start() -> String {
+        if let crash = crashStatusLine { return crash }
         lock.lock()
         if started {
             let result = lastResult
@@ -124,6 +158,11 @@ enum GuestBoot {
         // $APPLEX360_GAME_DIR: read-only in the bundle; HLE writes
         // there fail loudly until a Documents copy lands.
         setenv("APPLEX360_GAME_DIR", dataDir.path, 1)
+        // Crash dump -> Documents/applex360-crash.log (Files).
+        // Must be set before ax360rt_boot installs its handler.
+        if let crashLogURL {
+            setenv("APPLEX360_CRASH_LOG", crashLogURL.path, 1)
+        }
 
         if exists(dylibURL) {
             guard exists(importsURL), let imports = importsURL else {
@@ -149,7 +188,15 @@ enum GuestBoot {
                         }
                     }
                 }
-                if code == 0 {
+                if code == -9 || crashStatusLine != nil {
+                    // Recovered crash: keep started=true so Play
+                    // cannot retry into the poisoned process.
+                    record(crashStatusLine
+                           ?? "CRASH recovered: guest crash "
+                           + "(boot code -9) — relaunch app to "
+                           + "retry. Log: \(crashLogName) (Files). "
+                           + "playable:false")
+                } else if code == 0 {
                     record("Guest entry returned (boot code 0) — "
                            + "bring-up only, playable:false")
                 } else {

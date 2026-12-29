@@ -45,7 +45,23 @@ import SwiftUI
 /// tfetch-instruction filter overrides are not decoded.
 /// Present untiles a tiled frontbuffer or uploads linear
 /// BGRA8 (documented assumption); with no frontbuffer yet the
-/// last EDRAM target is blitted so real draws are visible.
+/// last EDRAM target is presented so real draws are visible.
+/// Present is a fullscreen-triangle render pass sampling that
+/// source (bgra8 only, as before) into the drawable with the
+/// user's upscale filter + aspect mode (fit letterbox / fill
+/// crop / stretch); if pipeline creation fails it falls back
+/// to the old unscaled top-left blit.
+///
+/// Graphics settings (host-side only, honest scope):
+/// resolutionScale scales the OUTPUT drawable vs native
+/// pixels (bounds * contentScaleFactor * scale, capped
+/// 4096) — the guest frontbuffer and internal EDRAM targets
+/// stay at guest resolution, so >1x is output upscaling, not
+/// internal rendering at higher res. msaa raises EDRAM
+/// color/depth sample counts above the guest's (never below:
+/// effective = max(guest, setting)). textureFiltering
+/// overrides guest sampler min/mag/mip filters (+aniso).
+/// upscaleFilter/aspectMode affect only the present pass.
 struct MetalGuestView: UIViewRepresentable {
     let settings: GameSettings
 
@@ -58,23 +74,47 @@ struct MetalGuestView: UIViewRepresentable {
         view.clearColor = MTLClearColor(red: 0.02, green: 0.05,
                                         blue: 0.02, alpha: 1)
         view.colorPixelFormat = .bgra8Unorm
-        view.framebufferOnly = false  // blit destination
+        view.framebufferOnly = false  // present target + blit fb
+        // We own drawableSize (resolutionScale); MTKView's
+        // auto-resize would override it back to bounds*scale.
+        view.autoResizeDrawable = false
+        context.coordinator.settings = settings
         apply(to: view)
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
+        context.coordinator.settings = settings
         apply(to: view)
     }
 
     private func apply(to view: MTKView) {
         view.preferredFramesPerSecond = settings.fpsCap
         view.sampleCount = 1
-        if view.bounds.width > 0 {
-            let scale = CGFloat(settings.resolutionScale)
-            view.drawableSize = CGSize(
-                width: view.bounds.width * scale,
-                height: view.bounds.height * scale)
+        guard view.bounds.width > 0, view.bounds.height > 0
+        else { return }
+        // 1x = native pixels, not points: bounds are points,
+        // contentScaleFactor is the native pixel ratio.
+        let csf = view.contentScaleFactor > 0
+            ? view.contentScaleFactor : 1
+        var w = view.bounds.width * csf
+            * CGFloat(settings.resolutionScale)
+        var h = view.bounds.height * csf
+            * CGFloat(settings.resolutionScale)
+        // Cap the max dimension at 4096, aspect preserved.
+        let maxDim = max(w, h)
+        if maxDim > 4096 {
+            w *= 4096 / maxDim
+            h *= 4096 / maxDim
+        }
+        let size = CGSize(width: max(1, w.rounded()),
+                          height: max(1, h.rounded()))
+        // updateUIView fires constantly (control drags);
+        // resizing the drawable reallocates it, so only
+        // assign on a real (>1px) change.
+        if abs(size.width - view.drawableSize.width) > 1
+            || abs(size.height - view.drawableSize.height) > 1 {
+            view.drawableSize = size
         }
     }
 
@@ -110,6 +150,29 @@ struct MetalGuestView: UIViewRepresentable {
         private var colorTargets: [String: ColorTarget] = [:]
         private var depthTargets: [String: MTLTexture] = [:]
         private var lastColorKey: String?
+        /// Latest user graphics settings, pushed from
+        /// make/updateUIView (same main thread as draw).
+        var settings = GameSettings()
+        private var presentPipeline: MTLRenderPipelineState?
+        private var presentPipelineFailed = false
+        private var presentSamplers: [Int: MTLSamplerState] = [:]
+        private var defaultSamplerMode: Int?
+
+        /// Host MSAA override: never below the guest's own
+        /// sample count, stepped down to a count the device
+        /// supports (all current iOS GPUs do 2x/4x; stepping
+        /// below guest would only happen on hardware that
+        /// cannot do the guest count at all).
+        private func effectiveSamples(
+            device: MTLDevice, guest: Int) -> Int {
+            var want = max(guest,
+                           settings.msaa == 0 ? 1 : settings.msaa)
+            while want > 1
+                && !device.supportsTextureSampleCount(want) {
+                want /= 2
+            }
+            return max(want, 1)
+        }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
@@ -242,6 +305,11 @@ struct MetalGuestView: UIViewRepresentable {
             state: GuestRasterState.RenderState,
             formats: [Int: MTLPixelFormat], active: [Int]
         ) -> MTLRenderPipelineState? {
+            // Pipeline rasterSampleCount must match the color/
+            // depth attachments, which use the same effective
+            // (host-overridden) count — see colorTarget.
+            let samples = effectiveSamples(device: device,
+                                           guest: state.samples)
             let mask = active.reduce(0) { $0 | (1 << $1) }
             let key = "\(vsHash)/\(psHash)/\(mask)/"
                 + active.map {
@@ -249,7 +317,7 @@ struct MetalGuestView: UIViewRepresentable {
                         + "\(state.blendControls[$0])/"
                         + "\(state.writeMasks[$0])"
                 }.joined(separator: ",")
-                + "/\(state.samples)"
+                + "/\(samples)"
             if let p = pipelines[key] { return p }
             if failedPipelines.contains(key) { return nil }
             let raster = GuestRasterState.shared
@@ -272,7 +340,7 @@ struct MetalGuestView: UIViewRepresentable {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vfn
             desc.fragmentFunction = pfn
-            desc.rasterSampleCount = state.samples
+            desc.rasterSampleCount = samples
             desc.depthAttachmentPixelFormat = .depth32Float_stencil8
             desc.stencilAttachmentPixelFormat =
                 .depth32Float_stencil8
@@ -354,7 +422,12 @@ struct MetalGuestView: UIViewRepresentable {
             guard width > 0, width <= 8192,
                   let format = hostFormat(state.colorFormats[rt])
             else { return nil }
+            let samples = effectiveSamples(device: device,
+                                           guest: state.samples)
+            // Append host-effective samples: same guest surface
+            // at a different override is a different texture.
             let key = state.colorKey(rt: rt, height: height)
+                + "/h\(samples)"
             if let cached = colorTargets[key] {
                 return (key, cached)
             }
@@ -365,9 +438,9 @@ struct MetalGuestView: UIViewRepresentable {
             td.storageMode = .shared
             let resolved: MTLTexture
             let color: MTLTexture
-            if state.samples > 1 {
+            if samples > 1 {
                 td.textureType = .type2DMultisample
-                td.sampleCount = state.samples
+                td.sampleCount = samples
                 td.storageMode = .private  // MSAA tile memory
                 guard let msaa = device.makeTexture(descriptor: td)
                 else { return nil }
@@ -391,7 +464,7 @@ struct MetalGuestView: UIViewRepresentable {
             }
             let target = ColorTarget(
                 color: color, resolved: resolved, width: width,
-                height: height, samples: state.samples,
+                height: height, samples: samples,
                 format: format,
                 guestFormat: state.colorFormats[rt])
             colorTargets[key] = target
@@ -403,16 +476,19 @@ struct MetalGuestView: UIViewRepresentable {
             state: GuestRasterState.RenderState,
             width: Int, height: Int
         ) -> MTLTexture? {
+            let samples = effectiveSamples(device: device,
+                                           guest: state.samples)
             let key = state.depthKey(height: height)
+                + "/h\(samples)"
             if let cached = depthTargets[key] { return cached }
             let td = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .depth32Float_stencil8,
                 width: width, height: height, mipmapped: false)
             td.usage = [.renderTarget]
             td.storageMode = .private
-            if state.samples > 1 {
+            if samples > 1 {
                 td.textureType = .type2DMultisample
-                td.sampleCount = state.samples
+                td.sampleCount = samples
             }
             guard let tex = device.makeTexture(descriptor: td)
             else { return nil }
@@ -447,10 +523,14 @@ struct MetalGuestView: UIViewRepresentable {
         private func samplerState(
             device: MTLDevice, fetch: GuestTexture.Fetch
         ) -> MTLSamplerState? {
+            // Host texture-filtering override is part of the
+            // key: flipping the setting must not hit a sampler
+            // cached under the old mode.
             let key = "\(fetch.clampModes)/\(fetch.magFilter)/"
                 + "\(fetch.minFilter)/\(fetch.mipFilter)/"
                 + "\(fetch.aniso)/\(fetch.mipMin)/"
                 + "\(fetch.mipMax)/\(fetch.borderColor)"
+                + "/tf\(settings.textureFiltering)"
             if let hit = samplerCache[key] { return hit }
             let raster = GuestRasterState.shared
             let desc = MTLSamplerDescriptor()
@@ -518,6 +598,26 @@ struct MetalGuestView: UIViewRepresentable {
             if fetch.lodBias != 0 {
                 // No sampler LOD bias in Metal (per-sample only).
                 raster.samplerApprox += 1
+            }
+            // User override wins over the guest fetch-constant
+            // filters (clamp/border/LOD clamps stay guest).
+            // 0 nearest, 1 linear, 2 linear + 8x aniso.
+            switch settings.textureFiltering {
+            case 0:
+                desc.minFilter = .nearest
+                desc.magFilter = .nearest
+                desc.mipFilter = .nearest
+                desc.maxAnisotropy = 1
+            case 2:
+                desc.minFilter = .linear
+                desc.magFilter = .linear
+                desc.mipFilter = .linear
+                desc.maxAnisotropy = 8
+            default:  // 1 linear
+                desc.minFilter = .linear
+                desc.magFilter = .linear
+                desc.mipFilter = .linear
+                desc.maxAnisotropy = 1
             }
             let made = device.makeSamplerState(descriptor: desc)
             if let made { samplerCache[key] = made }
@@ -720,6 +820,23 @@ struct MetalGuestView: UIViewRepresentable {
                 sd.mipFilter = .linear
                 defaultSampler = device.makeSamplerState(
                     descriptor: sd)
+                // defaultSamplerMode left nil: the check below
+                // rebuilds it under the current filter mode.
+            }
+            if defaultSamplerMode != settings.textureFiltering {
+                let sd = MTLSamplerDescriptor()
+                let nearest = settings.textureFiltering == 0
+                sd.minFilter = nearest ? .nearest : .linear
+                sd.magFilter = nearest ? .nearest : .linear
+                sd.mipFilter = nearest ? .nearest : .linear
+                sd.maxAnisotropy =
+                    settings.textureFiltering == 2 ? 8 : 1
+                if let made = device.makeSamplerState(
+                    descriptor: sd) {
+                    defaultSampler = made
+                    defaultSamplerMode =
+                        settings.textureFiltering
+                }
             }
             var buffer: MTLCommandBuffer?
             var encoder: MTLRenderCommandEncoder?
@@ -805,6 +922,7 @@ struct MetalGuestView: UIViewRepresentable {
                     }.joined(separator: ",") + "|"
                         + renderState.depthKey(
                             height: target.height)
+                        + "/h\(target.samples)"
                     if encoder == nil || encoderKey != passKey {
                         encoder?.endEncoding()
                         encoder = nil
@@ -1033,13 +1151,27 @@ struct MetalGuestView: UIViewRepresentable {
             let prefix = "\(resolve.colorBase)/"
                 + "\(GuestRasterState.RenderState.baseFormat(resolve.colorFormat))/"
                 + "\(resolve.surfacePitch)x"
-            let suffix = "/\(resolve.samples)"
+            // Key is base/fmt/pitchxheight/guestSamples/h<eff>:
+            // guest samples are the second-to-last component
+            // (host override may differ from the guest count;
+            // the resolved texture read below is single-sample
+            // either way). Prefer the current override's target
+            // when several exist.
+            let eff = effectiveSamples(device: device,
+                                       guest: resolve.samples)
             let target = colorTargets
-                .filter { $0.key.hasPrefix(prefix)
-                          && $0.key.hasSuffix(suffix)
-                          && $0.value.width >= w
-                          && $0.value.height >= h }
-                .values.min(by: { $0.height < $1.height })
+                .filter { entry in
+                    let parts = entry.key.split(separator: "/")
+                    return entry.key.hasPrefix(prefix)
+                        && parts.count == 5
+                        && Int(parts[3]) == resolve.samples
+                        && entry.value.width >= w
+                        && entry.value.height >= h
+                }
+                .values.min(by: {
+                    ($0.samples == eff ? 0 : 1, $0.height)
+                        < ($1.samples == eff ? 0 : 1, $1.height)
+                })
             var executed = false
             if !resolve.copies {
                 guard resolve.clearsColor else {
@@ -1114,10 +1246,13 @@ struct MetalGuestView: UIViewRepresentable {
                 // differ from the resolve dest height h; the
                 // clear pass attaches depth beside target.color,
                 // so dimensions must match the target exactly.
+                // Depth attaches beside target.color in the
+                // clear pass, so its sample count must equal
+                // the target's effective count exactly.
                 let depthKey = target.map {
                     "\(resolve.depthBase)/"
                         + "\(resolve.surfacePitch)x\($0.height)"
-                        + "/\(resolve.samples)"
+                        + "/\(resolve.samples)/h\($0.samples)"
                 }
                 if let depthKey, let depth = depthTargets[depthKey],
                    let target {
@@ -1195,6 +1330,140 @@ struct MetalGuestView: UIViewRepresentable {
             cmd.waitUntilCompleted()
         }
 
+        /// Present pipeline: fullscreen triangle sampling the
+        /// guest source into the drawable. Built once; on any
+        /// failure present falls back to the old blit (counted
+        /// by the flag, never retried per frame).
+        private func presentState(device: MTLDevice)
+            -> MTLRenderPipelineState? {
+            if let presentPipeline { return presentPipeline }
+            if presentPipelineFailed { return nil }
+            let msl = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct PresentOut {
+                float4 pos [[position]];
+                float2 uv;
+            };
+            vertex PresentOut present_vs(uint vid [[vertex_id]]) {
+                float2 p = float2((vid << 1) & 2, vid & 2);
+                PresentOut o;
+                o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+                o.uv = float2(p.x, 1.0 - p.y);
+                return o;
+            }
+            fragment float4 present_fs(
+                PresentOut in [[stage_in]],
+                texture2d<float> tex [[texture(0)]],
+                sampler samp [[sampler(0)]],
+                constant float4 &uvRect [[buffer(0)]]) {
+                return tex.sample(samp,
+                                  in.uv * uvRect.xy + uvRect.zw);
+            }
+            """
+            guard let lib = try? device.makeLibrary(
+                      source: msl, options: nil),
+                  let vfn = lib.makeFunction(name: "present_vs"),
+                  let ffn = lib.makeFunction(name: "present_fs")
+            else {
+                presentPipelineFailed = true
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vfn
+            desc.fragmentFunction = ffn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.rasterSampleCount = 1  // view.sampleCount = 1
+            guard let pipe = try? device.makeRenderPipelineState(
+                descriptor: desc) else {
+                presentPipelineFailed = true
+                return nil
+            }
+            presentPipeline = pipe
+            return pipe
+        }
+
+        private func presentSampler(device: MTLDevice)
+            -> MTLSamplerState? {
+            // upscaleFilter: 0 nearest, 1 linear (default).
+            let mode = settings.upscaleFilter == 0 ? 0 : 1
+            if let hit = presentSamplers[mode] { return hit }
+            let desc = MTLSamplerDescriptor()
+            desc.minFilter = mode == 0 ? .nearest : .linear
+            desc.magFilter = mode == 0 ? .nearest : .linear
+            desc.mipFilter = .notMipmapped  // source has no mips
+            desc.sAddressMode = .clampToEdge
+            desc.tAddressMode = .clampToEdge
+            let made = device.makeSamplerState(descriptor: desc)
+            if let made { presentSamplers[mode] = made }
+            return made
+        }
+
+        /// Scale `source` into the drawable per aspectMode:
+        /// 0 fit (letterbox, clear shows around), 1 fill
+        /// (crop source via uvRect), 2 stretch. Returns false
+        /// when the pipeline/sampler is unavailable so the
+        /// caller can fall back to the blit.
+        private func presentScaled(
+            device: MTLDevice, buffer: MTLCommandBuffer,
+            source: MTLTexture, drawable: CAMetalDrawable,
+            clearColor: MTLClearColor) -> Bool {
+            guard let pipe = presentState(device: device),
+                  let sampler = presentSampler(device: device)
+            else { return false }
+            let dst = drawable.texture
+            let dw = Double(dst.width), dh = Double(dst.height)
+            let srcAspect = Double(source.width)
+                / Double(max(source.height, 1))
+            let dstAspect = dw / max(dh, 1)
+            var viewport = MTLViewport(
+                originX: 0, originY: 0, width: dw, height: dh,
+                znear: 0, zfar: 1)
+            // uvRect: uv' = uv * xy + zw (fill crop; else 1/0).
+            var uvRect = SIMD4<Float>(1, 1, 0, 0)
+            switch settings.aspectMode {
+            case 1:  // fill: crop the overflowing axis
+                if srcAspect > dstAspect {
+                    let fx = Float(dstAspect / srcAspect)
+                    uvRect = SIMD4(fx, 1, (1 - fx) / 2, 0)
+                } else {
+                    let fy = Float(srcAspect / dstAspect)
+                    uvRect = SIMD4(1, fy, 0, (1 - fy) / 2)
+                }
+            case 2:  // stretch: full viewport, full uv
+                break
+            default:  // 0 fit: letterbox viewport
+                if srcAspect > dstAspect {
+                    let h = dw / srcAspect
+                    viewport = MTLViewport(
+                        originX: 0, originY: (dh - h) / 2,
+                        width: dw, height: h, znear: 0, zfar: 1)
+                } else {
+                    let w = dh * srcAspect
+                    viewport = MTLViewport(
+                        originX: (dw - w) / 2, originY: 0,
+                        width: w, height: dh, znear: 0, zfar: 1)
+                }
+            }
+            let pass = MTLRenderPassDescriptor()
+            let att = pass.colorAttachments[0]!
+            att.texture = dst
+            att.loadAction = .clear
+            att.clearColor = clearColor
+            att.storeAction = .store
+            guard let enc = buffer.makeRenderCommandEncoder(
+                descriptor: pass) else { return false }
+            enc.setRenderPipelineState(pipe)
+            enc.setViewport(viewport)
+            enc.setFragmentTexture(source, index: 0)
+            enc.setFragmentSamplerState(sampler, index: 0)
+            enc.setFragmentBytes(&uvRect, length: 16, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0,
+                               vertexCount: 3)
+            enc.endEncoding()
+            return true
+        }
+
         func draw(in view: MTKView) {
             guard let device = view.device,
                   let drawable = view.currentDrawable else { return }
@@ -1249,10 +1518,11 @@ struct MetalGuestView: UIViewRepresentable {
             guard let buffer = queue?.makeCommandBuffer() else {
                 return
             }
-            // Blit frontbuffer if the guest swapped one; else the
-            // last EDRAM target (real drawn pixels, RGBA -> BGRA
-            // drawable needs a format-matching blit, so only
-            // blit when formats match; otherwise clear frame).
+            // Present frontbuffer if the guest swapped one;
+            // else the last EDRAM target (real drawn pixels).
+            // Source stays bgra8-only as before (frontbuffer is
+            // bgra8 by construction; other EDRAM formats would
+            // need a format-aware shader = clear frame).
             var blitSource: MTLTexture?
             if let frontbuffer {
                 blitSource = frontbuffer
@@ -1261,13 +1531,22 @@ struct MetalGuestView: UIViewRepresentable {
                       target.format == .bgra8Unorm {
                 blitSource = target.resolved
             }
-            if blitSource == nil,
+            var presented = false
+            if let source = blitSource {
+                presented = presentScaled(
+                    device: device, buffer: buffer,
+                    source: source, drawable: drawable,
+                    clearColor: view.clearColor)
+            }
+            if !presented, blitSource == nil,
                let descriptor = view.currentRenderPassDescriptor,
                let clear = buffer.makeRenderCommandEncoder(
                    descriptor: descriptor) {
                 clear.endEncoding()  // clear-only frame
             }
-            if let source = blitSource,
+            // Fallback only (pipeline creation failed): old
+            // unscaled top-left blit, min(source, dst).
+            if !presented, let source = blitSource,
                let blit = buffer.makeBlitCommandEncoder() {
                 let dst = drawable.texture
                 blit.copy(from: source, sourceSlice: 0,

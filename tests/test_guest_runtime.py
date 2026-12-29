@@ -10,6 +10,7 @@ imports.bin writer byte layout matches the spec in guest/README.md
 (the runtime parser in ax360rt_runtime.c reads the same layout).
 """
 import importlib.util
+import os
 import re
 import shutil
 import struct
@@ -114,7 +115,11 @@ class RuntimeContract(unittest.TestCase):
         for needle in ("0x41583336", "offsetof(PPCContext, lr) == 2560",
                        "offsetof(PPCContext, res_valid) == 2680",
                        "sizeof(PPCContext) == 2688",
-                       "ax360rt_boot", "APPLEX360_WEAK_STUBS"):
+                       "ax360rt_boot", "APPLEX360_WEAK_STUBS",
+                       "AX360RT_ERR_CRASH = -9",
+                       "ax360rt_crash_status",
+                       "AX360RT_GUARD_BEGIN",
+                       "ax360rt_recovery_tls"):
             assert needle in header, needle
         # Hook order is contractual: call_indirect, trap, external.
         hooks = header.split("AppleX360RuntimeHooks")[0] \
@@ -131,6 +136,23 @@ class RuntimeContract(unittest.TestCase):
                  "-fsyntax-only", str(RUNTIME_DIR / name)],
                 capture_output=True, text=True)
             assert proc.returncode == 0, (name, proc.stderr[-2000:])
+
+    def test_guest_boot_surfaces_recovered_crash(self):
+        # Play crash (beta-81): diag must reach the UI status and a
+        # Files-visible log, and the CRASH line must not start with
+        # STOP (GuestView offers Play again on STOP; a recovered
+        # crash poisons the process, relaunch is the only retry).
+        boot = (ROOT / "guest/Sources/Guest/GuestBoot.swift") \
+            .read_text()
+        assert "ax360rt_crash_status" in boot
+        assert 'setenv("APPLEX360_CRASH_LOG"' in boot
+        assert "applex360-crash.log" in boot
+        assert '"CRASH recovered:' in boot
+        assert "relaunch app to" in boot
+        assert "code == -9" in boot
+        project = (ROOT / "guest/project.yml").read_text()
+        assert "UIFileSharingEnabled: true" in project
+        assert "LSSupportsOpeningDocumentsInPlace: true" in project
 
 
 if __name__ == "__main__":
@@ -256,3 +278,208 @@ int main(int argc, char **argv) {
             assert "guest entry returned r3=0x0000002a" \
                 in proc.stderr, proc.stderr[-3000:]
             assert "section .reloc raw data truncated" in proc.stderr
+
+
+def _flat_image():
+    """Same flat image as FlatImageBoot: entry 0x82001000, .text
+    span 0x100, .reloc raw data truncated by EOF."""
+    image = bytearray(0x2800)
+    image[0:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    pe = 0x80
+    image[pe:pe + 4] = b"PE\0\0"
+    struct.pack_into("<HH", image, pe + 4, 0x01F2, 2)
+    struct.pack_into("<H", image, pe + 20, 224)
+    opt = pe + 24
+    struct.pack_into("<H", image, opt, 0x10B)
+    struct.pack_into("<I", image, opt + 16, 0x1000)
+    struct.pack_into("<I", image, opt + 28, 0x82000000)
+    struct.pack_into("<I", image, opt + 60, 0x1000)
+    for i, (name, vsize, va, raw_size, raw_ptr) in enumerate([
+            (b".text", 0x100, 0x1000, 0x100, 0x1000),
+            (b".reloc", 0x10000, 0x2000, 0x10000, 0x2000)]):
+        off = opt + 224 + i * 40
+        image[off:off + len(name)] = name
+        struct.pack_into("<IIII", image, off + 8,
+                         vsize, va, raw_size, raw_ptr)
+    return bytes(image)
+
+
+def _compile_boot(td, guest_code, harness, imports=None):
+    """Build fake GuestCode.dylib + host boot harness in td.
+    Returns (exe, dylib) paths; basefile.pe/imports.bin written."""
+    (td / "basefile.pe").write_bytes(_flat_image())
+    (td / "imports.bin").write_bytes(
+        sync.build_imports_bin(imports) if imports else
+        struct.pack("<4s7I", b"AXIM", 1, 0, 32, 32, 0, 0, 0))
+    (td / "guest.c").write_text(guest_code)
+    (td / "main.c").write_text(harness)
+    dylib = td / "GuestCode.dylib"
+    proc = subprocess.run(
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-shared", "-fPIC",
+         "-I", str(RUNTIME_DIR), str(td / "guest.c"),
+         "-o", str(dylib), "-ldl"],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    exe = td / "boot-test"
+    proc = subprocess.run(
+        ["cc", "-std=c11", "-Wall", "-Wextra",
+         "-I", str(RUNTIME_DIR), str(td / "main.c"),
+         str(RUNTIME_DIR / "ax360rt_runtime.c"),
+         str(RUNTIME_DIR / "ax360rt_hle.c"),
+         "-o", str(exe), "-ldl", "-lpthread", "-lm"],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    return exe, dylib
+
+
+class CrashRecovery(unittest.TestCase):
+    """Play crash (beta-81): guest fault / loud stub killed the
+    app with stderr-only diag. Boot must recover in-process,
+    return AX360RT_ERR_CRASH=-9, expose the exact diag via
+    ax360rt_crash_status(), append it to $APPLEX360_CRASH_LOG,
+    poison same-process retry, and exit normally (no signal)."""
+
+    GUEST = r"""
+#if defined(__linux__)
+#define _GNU_SOURCE 1
+#endif
+#include "ax360rt.h"
+#include <dlfcn.h>
+static AppleX360RuntimeHooks hooks;
+static void entry(PPCContext *ctx, uint8_t *base, uint32_t target) {
+    const char *mode = getenv("FAKE_CRASH");
+    (void)target;
+    if (mode && strcmp(mode, "thread") == 0
+        && ctx->r[3] == 0xdead) {
+        /* Spawned guest thread: crash on the HLE trampoline. */
+        volatile uint8_t v = base[0x82020000u];
+        ctx->r[3] = v;
+    } else if (mode && strcmp(mode, "thread") == 0) {
+        uint32_t handle;
+        ctx->r[3] = 0x820010f0u;  /* &handle */
+        ctx->r[4] = 262144;       /* stack size */
+        ctx->r[5] = 0x820010f4u;  /* &thread id */
+        ctx->r[6] = 0;            /* startup */
+        ctx->r[7] = 0x82001000u;  /* entry */
+        ctx->r[8] = 0xdead;       /* context marker */
+        ctx->r[9] = 0;            /* flags */
+        hooks.external(ctx, base, 0x82f00000u); /* ExCreateThread */
+        handle = PPC_LOAD32(base, 0x820010f0u);
+        ctx->r[3] = handle;
+        ctx->r[4] = 0; ctx->r[5] = 0; ctx->r[6] = 0;
+        ctx->r[7] = 0;            /* no timeout */
+        hooks.external(ctx, base, 0x82f00004u); /* KeWait... */
+        ctx->r[3] = 0x1234;
+    } else if (mode && strcmp(mode, "external") == 0)
+        hooks.external(ctx, base, 0x82f00008u); /* unlisted */
+    else if (mode && strcmp(mode, "indirect") == 0)
+        hooks.call_indirect(ctx, base, 0x82009999u);
+    else {
+        /* Uncommitted guest VA past every section: SIGSEGV. */
+        volatile uint8_t v = base[0x82020000u];
+        ctx->r[3] = v;
+    }
+}
+AppleX360TitleInfo applex360_title_info = {
+    AX360RT_TITLE_MAGIC, AX360RT_TITLE_VERSION,
+    0x82001000, 0x82000000, 1, 0
+};
+AppleX360DispatchEntry applex360_dispatch_table[1] = {
+    { 0x82001000, 0, 0 }
+};
+void applex360_set_runtime_hooks(const AppleX360RuntimeHooks *h) {
+    hooks = *h;
+}
+__attribute__((constructor)) static void patch_dispatch(void) {
+    Dl_info info;
+    if (dladdr((void *)entry, &info) && info.dli_fbase)
+        applex360_dispatch_table[0].textOffset =
+            (uint64_t)((uintptr_t)entry
+                       - (uintptr_t)info.dli_fbase);
+}
+"""
+    HARNESS = r"""
+#include "ax360rt.h"
+int main(int argc, char **argv) {
+    FILE *f = fopen(argv[1], "rb");
+    static uint8_t image[65536];
+    size_t size;
+    int rc, rc2;
+    const char *crash;
+    if (!f) return 90;
+    size = fread(image, 1, sizeof(image), f);
+    fclose(f);
+    rc = ax360rt_boot(image, size, argv[2], argv[3]);
+    crash = ax360rt_crash_status();
+    printf("BOOT_RC=%d ERROR=%s\nCRASH=%s\n", rc,
+           ax360rt_last_error(), crash ? crash : "(null)");
+    fflush(stdout);
+    /* Poisoned: same-process retry must be refused. */
+    rc2 = ax360rt_boot(image, size, argv[2], argv[3]);
+    printf("BOOT2_RC=%d\n", rc2);
+    return rc == -9 ? 0 : 1;
+}
+"""
+    EXPECT = {
+        "segv": ("SIGSEGV", "guestVA=0x82020000",
+                 "nearest=sub_82001000+0x0001f000",
+                 "lastIndirect=0x82001000"),
+        "external": ("loud HLE stub", "sub_82f00008", "SIGABRT"),
+        "indirect": ("loud stub: indirect call to untranslated "
+                     "target", "addr=0x82009999", "SIGABRT",
+                     "lastIndirect=0x82009999"),
+        # Crash on an HLE guest thread: trampoline guard recovers,
+        # signals the thread object, main entry returns, boot
+        # still reports -9 (never a clean boot after a crash).
+        "thread": ("SIGSEGV", "guestVA=0x82020000",
+                   "lastIndirect=0x82001000"),
+    }
+    IMPORTS = [
+        {"thunkAddress": 0x82F00000, "ordinal": 13,
+         "isFunction": True, "library": "xboxkrnl.exe",
+         "name": "ExCreateThread"},
+        {"thunkAddress": 0x82F00004, "ordinal": 0,
+         "isFunction": True, "library": "xboxkrnl.exe",
+         "name": "KeWaitForSingleObject"},
+    ]
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_guest_crash_recovers_with_diag(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            exe, dylib = _compile_boot(td, self.GUEST, self.HARNESS,
+                                       self.IMPORTS)
+            for mode, needles in self.EXPECT.items():
+                log = td / f"crash-{mode}.log"
+                env = dict(os.environ, FAKE_CRASH=mode,
+                           APPLEX360_CRASH_LOG=str(log))
+                proc = subprocess.run(
+                    [str(exe), str(td / "basefile.pe"), str(dylib),
+                     str(td / "imports.bin")],
+                    capture_output=True, text=True, timeout=30,
+                    env=env)
+                # Exits normally: recovered, not killed by signal
+                # (returncode would be -11 / -6 otherwise).
+                assert proc.returncode == 0, (
+                    mode, proc.returncode, proc.stdout,
+                    proc.stderr[-3000:])
+                assert "BOOT_RC=-9" in proc.stdout, proc.stdout
+                assert "BOOT2_RC=-7" in proc.stdout, proc.stdout
+                assert "guest crash recovered" in proc.stdout
+                if mode == "thread":
+                    assert "on a guest thread" in proc.stdout
+                assert "relaunch app to retry" in proc.stdout
+                assert "playable:false" in proc.stdout
+                crash_line = [ln for ln in proc.stdout.splitlines()
+                              if ln.startswith("CRASH=")][0]
+                assert "(null)" not in crash_line, crash_line
+                for needle in needles:
+                    assert needle in crash_line, (mode, needle,
+                                                  crash_line)
+                log_text = log.read_text()
+                assert "crash summary:" in log_text, log_text
+                for needle in needles:
+                    assert needle in log_text, (mode, needle,
+                                                log_text)
+                assert "indirect-call trace" in log_text

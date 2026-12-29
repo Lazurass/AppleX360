@@ -14,15 +14,33 @@
  *
  * Compile stays orange / playable:false until a signed guest IPA
  * boots to its first loud stub or crash-diag line on device.
+ *
+ * Crash recovery: guest code runs under a sigsetjmp guard (below).
+ * A fault / loud-stub abort inside the guard is recovered in
+ * process and surfaced via ax360rt_crash_status() + the
+ * $APPLEX360_CRASH_LOG file instead of killing the guest app with
+ * only invisible stderr diag. Recovery is NOT a resume: the
+ * siglongjmp may skip HLE mutex unlocks, so the process is
+ * poisoned afterwards — no same-process retry, relaunch to retry.
  */
 #ifndef AX360RT_H
 #define AX360RT_H
+
+/* sigjmp_buf/sigsetjmp are POSIX: glibc hides them under strict
+ * -std=c11 without a feature macro (Darwin always exposes them).
+ * Only effective when this header precedes other libc headers. */
+#if defined(__linux__) && !defined(_GNU_SOURCE) \
+    && !defined(_POSIX_C_SOURCE) && !defined(_DEFAULT_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+#include <signal.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -183,16 +201,74 @@ enum {
     AX360RT_ERR_IMAGE = -5,       /* PE parse/commit/load failed */
     AX360RT_ERR_IMPORTS = -6,     /* imports.bin missing/bad */
     AX360RT_ERR_ALREADY = -7,     /* boot already ran/running */
-    AX360RT_ERR_ARGS = -8         /* null/empty arguments */
+    AX360RT_ERR_ARGS = -8,        /* null/empty arguments */
+    AX360RT_ERR_CRASH = -9        /* guest crash recovered in
+                                   * process; see crash status.
+                                   * Boot state stays poisoned:
+                                   * relaunch app to retry. */
 };
 
 int ax360rt_boot(const uint8_t *image, size_t size,
                  const char *dylibPath, const char *importsPath);
 const char *ax360rt_last_error(void);
 
+/* One-line summary of the first recovered (or fatal) guest crash:
+ * signal, fault address, guest VA + section when the fault is in
+ * guest space, nearest dispatch sub_+offset, last indirect-call
+ * target; loud stubs name the stub instead. NULL when no crash
+ * has been recorded. The buffer is static and never freed; later
+ * crashes append to the crash log but do not replace the first
+ * summary (root cause wins over cascade). */
+const char *ax360rt_crash_status(void);
+
+/* ---- crash recovery guard -----------------------------------------
+ * Per-thread sigsetjmp recovery point. The crash handler
+ * (ax360rt_runtime.c) siglongjmps to the innermost armed guard on
+ * the faulting thread; with none armed it re-raises as before.
+ *
+ *   Ax360Recovery rec;
+ *   AX360RT_GUARD_BEGIN(rec);
+ *       guest_code();            // fault/abort lands below
+ *   AX360RT_GUARD_RECOVERED(rec);
+ *       recovery_code();         // only on crash
+ *   AX360RT_GUARD_END(rec);
+ *
+ * Locals modified between BEGIN and a crash are indeterminate in
+ * the recovery block unless volatile (setjmp rules); `prev` is
+ * written before sigsetjmp precisely so it survives. Recovery
+ * poisons the process (HLE mutexes may stay locked): report the
+ * diag, never retry guest code in-process. */
+typedef struct Ax360Recovery {
+    sigjmp_buf env;
+    struct Ax360Recovery *prev;
+    volatile sig_atomic_t armed;
+} Ax360Recovery;
+
+/* Innermost armed guard on this thread; defined in
+ * ax360rt_runtime.c, touched only via the macros + handler. */
+extern _Thread_local Ax360Recovery *ax360rt_recovery_tls;
+
+#define AX360RT_GUARD_BEGIN(rec)                                     \
+    do {                                                             \
+        (rec).prev = ax360rt_recovery_tls;                           \
+        (rec).armed = 0;                                             \
+        if (sigsetjmp((rec).env, 1) == 0) {                          \
+            (rec).armed = 1;                                         \
+            ax360rt_recovery_tls = &(rec);
+#define AX360RT_GUARD_RECOVERED(rec)                                 \
+            ax360rt_recovery_tls = (rec).prev;                       \
+            (rec).armed = 0;                                         \
+        } else {                                                     \
+            ax360rt_recovery_tls = (rec).prev;                       \
+            (rec).armed = 0;
+#define AX360RT_GUARD_END(rec)                                       \
+        }                                                            \
+    } while (0)
+
 /* Runtime hooks handed to the dylib (also used by the HLE core for
  * guest thread starts / callbacks). Unknown indirect targets and
- * unresolved externals abort loudly with crash diag — never a fake
+ * unresolved externals record a loud-stub crash summary and abort
+ * (recovered by the guard above when armed) — never a fake
  * return. Sole exception: APPLEX360_WEAK_STUBS=1 in the environment
  * makes unresolved *externals* log + return 0 (bring-up only,
  * loudly logged at boot; unknown indirect targets still abort). */

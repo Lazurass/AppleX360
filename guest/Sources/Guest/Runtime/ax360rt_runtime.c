@@ -10,6 +10,17 @@
  * externals abort loudly with diag; nothing returns a fake value.
  * APPLEX360_WEAK_STUBS=1 is the single bring-up exception for
  * unresolved externals (log + r3=0), logged loudly at boot.
+ *
+ * Crash recovery: the entry dispatch and HLE guest threads run
+ * under the ax360rt.h sigsetjmp guard. The signal handler builds
+ * a one-line summary (ax360rt_crash_status), appends the full
+ * dump to $APPLEX360_CRASH_LOG when set, and siglongjmps back to
+ * the faulting thread's guard instead of killing the app with
+ * stderr-only diag (invisible on iOS). No guard armed on the
+ * faulting thread = re-raise exactly as before. A recovered
+ * crash poisons the process: siglongjmp can skip HLE mutex
+ * unlocks, so boot state is never reset for a same-process
+ * retry — the UI tells the user to relaunch. playable:false.
  */
 #if defined(__linux__)
 #define _GNU_SOURCE 1 /* dladdr */
@@ -18,6 +29,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -37,8 +49,11 @@ static uint32_t ax360rt_entry;
 static const AppleX360DispatchEntry *ax360rt_dispatch;
 static uint32_t ax360rt_dispatch_count;
 static uintptr_t ax360rt_dylib_base;
-static int ax360rt_boot_state; /* 0 idle, 1 booting/booted */
-static char ax360rt_error[512];
+static int ax360rt_boot_state; /* 0 idle, 1 booting/booted/poisoned */
+static char ax360rt_error[1024];
+
+/* Innermost armed recovery guard on this thread (ax360rt.h). */
+_Thread_local Ax360Recovery *ax360rt_recovery_tls;
 
 typedef struct {
     char name[9];
@@ -74,14 +89,39 @@ static int ax360rt_fail(int code, const char *fmt, ...) {
     return code;
 }
 
-/* ---- crash diagnostics ---------------------------------------------
+/* ---- crash diagnostics + recovery ----------------------------------
  * Adapted generically from Runtime.swift's generated handler:
  * fault address, guest VA, containing section, nearest dispatch
- * symbol, recent indirect-call trace. write(2) + manual hex only
- * in the handler (async-signal-safe enough), then re-raise. */
+ * symbol, recent indirect-call trace. The handler additionally
+ * (a) finalizes a one-line summary for ax360rt_crash_status(),
+ * (b) appends summary + dump to $APPLEX360_CRASH_LOG when set
+ * (stderr is invisible on iOS; GuestBoot points the env var at
+ * Documents/applex360-crash.log, visible in Files), and
+ * (c) siglongjmps to the faulting thread's armed recovery guard.
+ * No guard armed: re-raise, exactly the old behavior.
+ *
+ * Handler code is async-signal-safe-ish: manual hex/string append
+ * into fixed buffers, write(2)/open(2)/close(2) only, no malloc,
+ * no stdio, no getenv on the hot path (log path cached at
+ * install/boot; getenv only as a fallback if the cache is empty).
+ * Summary state machine (atomic): 0 none, 1 loud-stub summary
+ * recorded pre-abort awaiting the signal, 2 finalized (readable),
+ * 3 being built. First crash wins; later crashes still append
+ * their dump to the log but never replace the root-cause summary. */
 static uint32_t ax360rt_trace[AX360RT_TRACE_LEN];
 static unsigned ax360rt_trace_pos;
-static volatile sig_atomic_t ax360rt_in_diag;
+static volatile sig_atomic_t ax360rt_in_diag; /* dump already sent */
+static volatile sig_atomic_t ax360rt_in_handler;
+static int ax360rt_crash_state; /* atomic, see above */
+static char ax360rt_crash_summary[512];
+static size_t ax360rt_crash_summary_len;
+static char ax360rt_crash_log_path[1024];
+
+const char *ax360rt_crash_status(void) {
+    if (__atomic_load_n(&ax360rt_crash_state, __ATOMIC_ACQUIRE) != 2)
+        return NULL;
+    return ax360rt_crash_summary;
+}
 
 static void ax360rt_trace_push(uint32_t target) {
     unsigned pos = __atomic_fetch_add(&ax360rt_trace_pos, 1,
@@ -89,107 +129,326 @@ static void ax360rt_trace_push(uint32_t target) {
     ax360rt_trace[pos % AX360RT_TRACE_LEN] = target;
 }
 
-static void ax360rt_diag_write(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    (void)!write(STDERR_FILENO, s, n);
+/* Bounded append-only buffer; always NUL-terminated, truncates
+ * instead of overflowing. Safe to use from the signal handler. */
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+} Ax360Buf;
+
+static void ax360rt_buf_init(Ax360Buf *b, char *buf, size_t cap,
+                             size_t len) {
+    b->buf = buf;
+    b->cap = cap;
+    b->len = len < cap ? len : (cap ? cap - 1 : 0);
+    if (cap) buf[b->len] = '\0';
 }
-static void ax360rt_diag_hex(uint64_t v, int digits) {
-    char buf[17];
+static void ax360rt_buf_puts(Ax360Buf *b, const char *s) {
+    if (!s) s = "?";
+    while (*s && b->len + 1 < b->cap) b->buf[b->len++] = *s++;
+    if (b->cap) b->buf[b->len] = '\0';
+}
+static void ax360rt_buf_hex(Ax360Buf *b, uint64_t v, int digits) {
+    char tmp[17];
     int i;
     for (i = digits - 1; i >= 0; i--) {
-        buf[i] = "0123456789abcdef"[v & 0xF];
+        tmp[i] = "0123456789abcdef"[v & 0xF];
         v >>= 4;
     }
-    buf[digits] = 0;
-    ax360rt_diag_write(buf);
+    tmp[digits] = '\0';
+    ax360rt_buf_puts(b, tmp);
 }
-/* Nearest dispatch entry at or below va: sub_XXXXXXXX+0xOFFSET. */
-static void ax360rt_diag_nearest(uint32_t va) {
-    size_t lo = 0, hi = ax360rt_dispatch_count;
-    ax360rt_diag_write("sub_");
-    if (!ax360rt_dispatch || ax360rt_dispatch_count == 0
-        || va < ax360rt_dispatch[0].guestAddr) {
-        ax360rt_diag_write("???????? (no dispatch entry <= va)");
-        return;
+static void ax360rt_buf_dec(Ax360Buf *b, unsigned v) {
+    char tmp[12];
+    int i = (int)sizeof(tmp) - 1;
+    tmp[i] = '\0';
+    if (v == 0) tmp[--i] = '0';
+    while (v) {
+        tmp[--i] = (char)('0' + v % 10);
+        v /= 10;
     }
+    ax360rt_buf_puts(b, tmp + i);
+}
+static void ax360rt_write_all(int fd, const char *buf, size_t len) {
+    while (len) {
+        ssize_t n = write(fd, buf, len);
+        if (n <= 0) return;
+        buf += n;
+        len -= (size_t)n;
+    }
+}
+
+/* Nearest dispatch entry at or below va. 0 when none. */
+static int ax360rt_nearest(uint32_t va, uint32_t *sub,
+                           uint32_t *offset) {
+    size_t lo = 0, hi = ax360rt_dispatch_count;
+    if (!ax360rt_dispatch || ax360rt_dispatch_count == 0
+        || va < ax360rt_dispatch[0].guestAddr)
+        return 0;
     while (lo + 1 < hi) {
         size_t mid = lo + (hi - lo) / 2;
         if (ax360rt_dispatch[mid].guestAddr <= va) lo = mid;
         else hi = mid;
     }
-    ax360rt_diag_hex(ax360rt_dispatch[lo].guestAddr, 8);
-    ax360rt_diag_write("+0x");
-    ax360rt_diag_hex(va - ax360rt_dispatch[lo].guestAddr, 8);
+    *sub = ax360rt_dispatch[lo].guestAddr;
+    *offset = va - ax360rt_dispatch[lo].guestAddr;
+    return 1;
+}
+static void ax360rt_buf_nearest(Ax360Buf *b, uint32_t va) {
+    uint32_t sub, offset;
+    ax360rt_buf_puts(b, "sub_");
+    if (!ax360rt_nearest(va, &sub, &offset)) {
+        ax360rt_buf_puts(b, "????????");
+        return;
+    }
+    ax360rt_buf_hex(b, sub, 8);
+    ax360rt_buf_puts(b, "+0x");
+    ax360rt_buf_hex(b, offset, 8);
+}
+static void ax360rt_buf_last_indirect(Ax360Buf *b) {
+    unsigned pos = __atomic_load_n(&ax360rt_trace_pos,
+                                   __ATOMIC_RELAXED);
+    uint32_t target;
+    ax360rt_buf_puts(b, " lastIndirect=");
+    if (pos == 0) {
+        ax360rt_buf_puts(b, "none");
+        return;
+    }
+    target = ax360rt_trace[(pos - 1) % AX360RT_TRACE_LEN];
+    ax360rt_buf_puts(b, "0x");
+    ax360rt_buf_hex(b, target, 8);
+    ax360rt_buf_puts(b, " (");
+    ax360rt_buf_nearest(b, target);
+    ax360rt_buf_puts(b, ")");
+}
+static const char *ax360rt_signal_name(int sig) {
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS: return "SIGBUS";
+    case SIGILL: return "SIGILL";
+    case SIGFPE: return "SIGFPE";
+    case SIGABRT: return "SIGABRT";
+    default: return "SIG?";
+    }
 }
 
-static void ax360rt_diag_dump_sig(int sig, const void *fault) {
+/* Append "SIGSEGV(11) fault=0x.. guestVA=0x.. section=.text
+ * nearest=sub_..+0x.. lastIndirect=.." to the summary buffer. */
+static void ax360rt_summary_append_signal(Ax360Buf *b, int sig,
+                                          const void *fault,
+                                          int first) {
     size_t i;
-    unsigned shown, start, pos;
-    ax360rt_diag_write("\n[applex360] crash diag: signal=");
-    ax360rt_diag_hex((uint64_t)sig, 2);
-    ax360rt_diag_write(" fault=0x");
-    ax360rt_diag_hex((uint64_t)(uintptr_t)fault, 16);
-    ax360rt_diag_write(" guest_base=0x");
-    ax360rt_diag_hex((uint64_t)(uintptr_t)ax360rt_guest_base, 16);
-    ax360rt_diag_write(" image_base=0x");
-    ax360rt_diag_hex(ax360rt_image_base, 8);
-    ax360rt_diag_write(" entry=0x");
-    ax360rt_diag_hex(ax360rt_entry, 8);
-    ax360rt_diag_write("\n");
+    if (!first) ax360rt_buf_puts(b, "; ");
+    ax360rt_buf_puts(b, ax360rt_signal_name(sig));
+    ax360rt_buf_puts(b, "(");
+    ax360rt_buf_dec(b, (unsigned)sig);
+    ax360rt_buf_puts(b, ") fault=0x");
+    ax360rt_buf_hex(b, (uint64_t)(uintptr_t)fault, 16);
     if (ax360rt_guest_base && fault
         && (const uint8_t *)fault >= ax360rt_guest_base
         && (const uint8_t *)fault
                < ax360rt_guest_base + AX360RT_GUEST_SPACE) {
         uint32_t va = (uint32_t)((const uint8_t *)fault
                                  - ax360rt_guest_base);
-        ax360rt_diag_write("[applex360] guest VA=0x");
-        ax360rt_diag_hex(va, 8);
-        ax360rt_diag_write(" nearest ");
-        ax360rt_diag_nearest(va);
-        ax360rt_diag_write("\n");
+        ax360rt_buf_puts(b, " guestVA=0x");
+        ax360rt_buf_hex(b, va, 8);
         for (i = 0; i < ax360rt_section_count; i++) {
             const Ax360Section *s = &ax360rt_sections[i];
             if (va >= s->va && va - s->va < s->span) {
-                ax360rt_diag_write("[applex360] section ");
-                ax360rt_diag_write(s->name);
-                ax360rt_diag_write(" va=0x");
-                ax360rt_diag_hex(s->va, 8);
-                ax360rt_diag_write(" offset=0x");
-                ax360rt_diag_hex(va - s->va, 8);
-                ax360rt_diag_write("\n");
+                ax360rt_buf_puts(b, " section=");
+                ax360rt_buf_puts(b, s->name);
+                break;
+            }
+        }
+        ax360rt_buf_puts(b, " nearest=");
+        ax360rt_buf_nearest(b, va);
+    } else {
+        ax360rt_buf_puts(b, " guestVA=n/a");
+    }
+    ax360rt_buf_last_indirect(b);
+}
+
+/* Loud stub, normal context, just before abort(): record what
+ * was hit so the recovered summary names the stub, not only
+ * SIGABRT. Handler appends the signal part and finalizes. */
+static void ax360rt_record_loud_stub(const char *detail,
+                                     uint32_t addr) {
+    int expected = 0;
+    Ax360Buf b;
+    if (!__atomic_compare_exchange_n(&ax360rt_crash_state, &expected,
+                                     3, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED))
+        return; /* first crash already recorded/building */
+    ax360rt_buf_init(&b, ax360rt_crash_summary,
+                     sizeof(ax360rt_crash_summary), 0);
+    ax360rt_buf_puts(&b, detail);
+    ax360rt_buf_puts(&b, " nearest=");
+    ax360rt_buf_nearest(&b, addr);
+    ax360rt_buf_last_indirect(&b);
+    ax360rt_crash_summary_len = b.len;
+    __atomic_store_n(&ax360rt_crash_state, 1, __ATOMIC_RELEASE);
+}
+
+/* Handler context: claim the summary (fresh, or the loud-stub
+ * pending one) and finalize it for ax360rt_crash_status(). */
+static void ax360rt_finalize_crash_summary(int sig,
+                                           const void *fault) {
+    int state = __atomic_load_n(&ax360rt_crash_state,
+                                __ATOMIC_ACQUIRE);
+    Ax360Buf b;
+    if (state == 2 || state == 3) return; /* first crash wins */
+    if (!__atomic_compare_exchange_n(&ax360rt_crash_state, &state,
+                                     3, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_RELAXED))
+        return;
+    ax360rt_buf_init(&b, ax360rt_crash_summary,
+                     sizeof(ax360rt_crash_summary),
+                     state == 1 ? ax360rt_crash_summary_len : 0);
+    ax360rt_summary_append_signal(&b, sig, fault, state == 0);
+    ax360rt_crash_summary_len = b.len;
+    __atomic_store_n(&ax360rt_crash_state, 2, __ATOMIC_RELEASE);
+}
+
+/* Full dump, same lines the old stderr-only handler printed. */
+static size_t ax360rt_build_diag_dump(char *out, size_t cap,
+                                      int sig, const void *fault) {
+    Ax360Buf b;
+    size_t i;
+    unsigned shown, start, pos;
+    ax360rt_buf_init(&b, out, cap, 0);
+    ax360rt_buf_puts(&b, "\n[applex360] crash diag: signal=");
+    ax360rt_buf_hex(&b, (uint64_t)sig, 2);
+    ax360rt_buf_puts(&b, " fault=0x");
+    ax360rt_buf_hex(&b, (uint64_t)(uintptr_t)fault, 16);
+    ax360rt_buf_puts(&b, " guest_base=0x");
+    ax360rt_buf_hex(&b, (uint64_t)(uintptr_t)ax360rt_guest_base, 16);
+    ax360rt_buf_puts(&b, " image_base=0x");
+    ax360rt_buf_hex(&b, ax360rt_image_base, 8);
+    ax360rt_buf_puts(&b, " entry=0x");
+    ax360rt_buf_hex(&b, ax360rt_entry, 8);
+    ax360rt_buf_puts(&b, "\n");
+    if (ax360rt_guest_base && fault
+        && (const uint8_t *)fault >= ax360rt_guest_base
+        && (const uint8_t *)fault
+               < ax360rt_guest_base + AX360RT_GUEST_SPACE) {
+        uint32_t va = (uint32_t)((const uint8_t *)fault
+                                 - ax360rt_guest_base);
+        ax360rt_buf_puts(&b, "[applex360] guest VA=0x");
+        ax360rt_buf_hex(&b, va, 8);
+        ax360rt_buf_puts(&b, " nearest ");
+        ax360rt_buf_nearest(&b, va);
+        {
+            uint32_t sub, offset;
+            if (!ax360rt_nearest(va, &sub, &offset))
+                ax360rt_buf_puts(&b, " (no dispatch entry <= va)");
+        }
+        ax360rt_buf_puts(&b, "\n");
+        for (i = 0; i < ax360rt_section_count; i++) {
+            const Ax360Section *s = &ax360rt_sections[i];
+            if (va >= s->va && va - s->va < s->span) {
+                ax360rt_buf_puts(&b, "[applex360] section ");
+                ax360rt_buf_puts(&b, s->name);
+                ax360rt_buf_puts(&b, " va=0x");
+                ax360rt_buf_hex(&b, s->va, 8);
+                ax360rt_buf_puts(&b, " offset=0x");
+                ax360rt_buf_hex(&b, va - s->va, 8);
+                ax360rt_buf_puts(&b, "\n");
                 break;
             }
         }
         if (i == ax360rt_section_count)
-            ax360rt_diag_write("[applex360] guest VA outside all "
-                               "image sections (uncommitted/MMIO?)\n");
+            ax360rt_buf_puts(&b, "[applex360] guest VA outside all "
+                                 "image sections "
+                                 "(uncommitted/MMIO?)\n");
     } else if (fault) {
-        ax360rt_diag_write("[applex360] fault outside guest address "
-                           "space (host bug?)\n");
+        ax360rt_buf_puts(&b, "[applex360] fault outside guest "
+                             "address space (host bug?)\n");
     }
     pos = __atomic_load_n(&ax360rt_trace_pos, __ATOMIC_RELAXED);
     shown = pos < 16 ? pos : 16;
     start = pos - shown;
-    ax360rt_diag_write("[applex360] indirect-call trace "
-                       "(oldest..newest):\n");
+    ax360rt_buf_puts(&b, "[applex360] indirect-call trace "
+                         "(oldest..newest):\n");
     for (i = 0; i < shown; i++) {
         uint32_t t = ax360rt_trace[(start + i) % AX360RT_TRACE_LEN];
-        ax360rt_diag_write("  -> 0x");
-        ax360rt_diag_hex(t, 8);
-        ax360rt_diag_write(" ");
-        ax360rt_diag_nearest(t);
-        ax360rt_diag_write("\n");
+        ax360rt_buf_puts(&b, "  -> 0x");
+        ax360rt_buf_hex(&b, t, 8);
+        ax360rt_buf_puts(&b, " ");
+        ax360rt_buf_nearest(&b, t);
+        ax360rt_buf_puts(&b, "\n");
     }
-    if (shown == 0) ax360rt_diag_write("  (none recorded)\n");
+    if (shown == 0) ax360rt_buf_puts(&b, "  (none recorded)\n");
+    return b.len;
+}
+
+/* Cache $APPLEX360_CRASH_LOG in normal context so the handler
+ * does not need getenv (not async-signal-safe). Called at
+ * handler install and at every boot attempt. */
+static void ax360rt_refresh_crash_log_path(void) {
+    const char *path = getenv("APPLEX360_CRASH_LOG");
+    size_t i = 0;
+    if (!path) path = "";
+    while (path[i] && i + 1 < sizeof(ax360rt_crash_log_path)) {
+        ax360rt_crash_log_path[i] = path[i];
+        i++;
+    }
+    ax360rt_crash_log_path[i] = '\0';
+}
+
+/* Append summary + dump to the crash log, if configured. */
+static void ax360rt_append_crash_log(const char *dump,
+                                     size_t dump_len) {
+    const char *path = ax360rt_crash_log_path;
+    char payload[sizeof(ax360rt_crash_summary) + 4096 + 64];
+    Ax360Buf b;
+    int fd;
+    if (!path[0]) path = getenv("APPLEX360_CRASH_LOG");
+    if (!path || !path[0]) return;
+    ax360rt_buf_init(&b, payload, sizeof(payload), 0);
+    if (__atomic_load_n(&ax360rt_crash_state, __ATOMIC_ACQUIRE) == 2) {
+        ax360rt_buf_puts(&b, "[applex360] crash summary: ");
+        ax360rt_buf_puts(&b, ax360rt_crash_summary);
+        ax360rt_buf_puts(&b, "\n");
+    }
+    if (dump_len > sizeof(payload) - b.len - 1)
+        dump_len = sizeof(payload) - b.len - 1;
+    memcpy(payload + b.len, dump, dump_len);
+    b.len += dump_len;
+    payload[b.len] = '\0';
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    ax360rt_write_all(fd, payload, b.len);
+    close(fd);
 }
 
 static void ax360rt_crash_handler(int sig, siginfo_t *info,
                                   void *uctx) {
+    char dump[4096];
+    size_t dump_len;
+    const void *fault = info ? info->si_addr : NULL;
+    Ax360Recovery *rec;
     (void)uctx;
-    if (!ax360rt_in_diag) {
-        ax360rt_in_diag = 1;
-        ax360rt_diag_dump_sig(sig, info ? info->si_addr : NULL);
+    if (ax360rt_in_handler) {
+        /* Fault inside the handler itself: die honestly rather
+         * than loop or longjmp on half-built state. */
+        signal(sig, SIG_DFL);
+        raise(sig);
+        _exit(128 + sig);
+    }
+    ax360rt_in_handler = 1;
+    ax360rt_finalize_crash_summary(sig, fault);
+    dump_len = ax360rt_build_diag_dump(dump, sizeof(dump), sig,
+                                       fault);
+    if (!ax360rt_in_diag)
+        ax360rt_write_all(STDERR_FILENO, dump, dump_len);
+    ax360rt_append_crash_log(dump, dump_len);
+    rec = ax360rt_recovery_tls;
+    ax360rt_in_diag = 0;
+    ax360rt_in_handler = 0;
+    if (rec && rec->armed) {
+        rec->armed = 0;
+        siglongjmp(rec->env, 1);
     }
     signal(sig, SIG_DFL);
     raise(sig);
@@ -201,6 +460,7 @@ static void ax360rt_install_crash_diag(void) {
     struct sigaction sa;
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
     size_t i;
+    ax360rt_refresh_crash_log_path();
     if (installed) return;
     installed = 1;
     memset(&sa, 0, sizeof(sa));
@@ -212,16 +472,29 @@ static void ax360rt_install_crash_diag(void) {
 }
 
 void ax360rt_diag_dump(const char *why) {
-    ax360rt_diag_write("[applex360] diag dump: ");
-    ax360rt_diag_write(why ? why : "?");
-    ax360rt_diag_dump_sig(0, NULL);
+    char dump[4096];
+    size_t dump_len;
+    Ax360Buf b;
+    char header[256];
+    ax360rt_buf_init(&b, header, sizeof(header), 0);
+    ax360rt_buf_puts(&b, "[applex360] diag dump: ");
+    ax360rt_buf_puts(&b, why ? why : "?");
+    ax360rt_write_all(STDERR_FILENO, header, b.len);
+    dump_len = ax360rt_build_diag_dump(dump, sizeof(dump), 0, NULL);
+    ax360rt_write_all(STDERR_FILENO, dump, dump_len);
 }
 
 static void ax360rt_fatal(const char *what, uint32_t addr) {
-    fprintf(stderr, "[applex360] FATAL: %s addr=0x%08x\n", what, addr);
+    char detail[320];
+    snprintf(detail, sizeof(detail), "loud stub: %s addr=0x%08x",
+             what, addr);
+    fprintf(stderr, "[applex360] FATAL: %s addr=0x%08x\n", what,
+            addr);
     fflush(stderr);
+    ax360rt_refresh_crash_log_path();
+    ax360rt_record_loud_stub(detail, addr);
     ax360rt_diag_dump(what);
-    ax360rt_in_diag = 1; /* handler re-raises without re-dumping */
+    ax360rt_in_diag = 1; /* handler: log + recover, no re-dump */
     abort();
 }
 
@@ -312,25 +585,33 @@ void ax360rt_external(PPCContext *ctx, uint8_t *base,
         ctx->r[3] = 0;
         return;
     }
-    if (!imp)
-        fprintf(stderr, "[applex360] HLE stub hit: external "
-                        "sub_%08x is not in imports.bin — "
-                        "unresolved target, not implemented\n",
-                guestAddr);
-    else if (!imp->is_function)
-        fprintf(stderr, "[applex360] HLE stub hit: %s ordinal %u "
-                        "name=%s thunk=0x%08x is a VARIABLE import "
-                        "called as a function\n",
-                imp->library, imp->ordinal,
-                imp->name[0] ? imp->name : "?", guestAddr);
-    else
-        fprintf(stderr, "[applex360] HLE stub hit: %s ordinal %u "
-                        "name=%s thunk=0x%08x — not implemented yet\n",
-                imp->library, imp->ordinal,
-                imp->name[0] ? imp->name : "?", guestAddr);
-    fflush(stderr);
+    {
+        char detail[384];
+        if (!imp)
+            snprintf(detail, sizeof(detail),
+                     "loud HLE stub: external sub_%08x is not in "
+                     "imports.bin — unresolved target, not "
+                     "implemented", guestAddr);
+        else if (!imp->is_function)
+            snprintf(detail, sizeof(detail),
+                     "loud HLE stub: %s ordinal %u name=%s "
+                     "thunk=0x%08x is a VARIABLE import called "
+                     "as a function",
+                     imp->library, imp->ordinal,
+                     imp->name[0] ? imp->name : "?", guestAddr);
+        else
+            snprintf(detail, sizeof(detail),
+                     "loud HLE stub: %s ordinal %u name=%s "
+                     "thunk=0x%08x — not implemented yet",
+                     imp->library, imp->ordinal,
+                     imp->name[0] ? imp->name : "?", guestAddr);
+        fprintf(stderr, "[applex360] %s\n", detail);
+        fflush(stderr);
+        ax360rt_refresh_crash_log_path();
+        ax360rt_record_loud_stub(detail, guestAddr);
+    }
     ax360rt_diag_dump("unresolved HLE external");
-    ax360rt_in_diag = 1;
+    ax360rt_in_diag = 1; /* handler: log + recover, no re-dump */
     abort();
 }
 
@@ -753,9 +1034,42 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                     "expected bring-up evidence; playable:false)\n",
             pe.entry);
     fflush(stderr);
-    ax360rt_call_indirect(ctx, ax360rt_guest_base, pe.entry);
+    /* Guard the entry dispatch: a guest fault / loud-stub abort
+     * is recovered here and reported, not fatal to the app.
+     * ax360rt_boot_state deliberately stays 1 (poisoned): the
+     * siglongjmp may have skipped HLE mutex unlocks, so a
+     * same-process retry could deadlock or run on corrupt state.
+     * Relaunch the app to retry. */
+    {
+        Ax360Recovery rec;
+        AX360RT_GUARD_BEGIN(rec);
+        ax360rt_call_indirect(ctx, ax360rt_guest_base, pe.entry);
+        AX360RT_GUARD_RECOVERED(rec);
+        {
+            const char *summary = ax360rt_crash_status();
+            return ax360rt_fail(
+                AX360RT_ERR_CRASH,
+                "guest crash recovered: %s — relaunch app to "
+                "retry (boot state poisoned; HLE mutexes may be "
+                "locked, same-process retry unsafe); "
+                "playable:false",
+                summary ? summary
+                        : "unknown guest crash (see crash log)");
+        }
+        AX360RT_GUARD_END(rec);
+    }
     fprintf(stderr, "[applex360] boot: guest entry returned "
                     "r3=0x%08llx\n",
             (unsigned long long)ctx->r[3]);
+    /* Entry returning after a guest-thread crash was recovered
+     * is still a crash, never a clean/playable boot. */
+    if (ax360rt_crash_status())
+        return ax360rt_fail(
+            AX360RT_ERR_CRASH,
+            "guest crash recovered on a guest thread: %s — "
+            "relaunch app to retry (boot state poisoned; HLE "
+            "mutexes may be locked, same-process retry unsafe); "
+            "playable:false",
+            ax360rt_crash_status());
     return AX360RT_OK;
 }

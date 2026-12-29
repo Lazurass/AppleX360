@@ -1,17 +1,59 @@
 import Foundation
 
 /// Per-game guest settings, persisted in the guest app keyed by
-/// title ID. Graphics options are stored now and applied by the
-/// Xenos→Metal layer when it lands — nothing here fakes rendering.
-struct GameSettings: Codable {
-    var resolutionScale: Double = 1.0   // 0.5 ... 2.0
+/// title ID. `resolutionScale` is an OUTPUT upscale: it scales
+/// the presented drawable (see MetalGuestView), while internal
+/// EDRAM rendering stays at guest resolution — it does not
+/// re-render the game at a higher internal resolution, and
+/// nothing here makes a game playable (playable:false).
+struct GameSettings: Codable, Equatable {
+    var resolutionScale: Double = 1.0   // output upscale 0.5 ... 2.0
     var fpsCap: Int = 60                // 30 / 60 / 120
     var msaa: Int = 0                   // 0 / 2 / 4
     var textureFiltering: Int = 1       // 0 nearest, 1 linear, 2 aniso
+    var upscaleFilter: Int = 1          // 0 nearest, 1 linear
+    var aspectMode: Int = 0             // 0 fit, 1 fill, 2 stretch
     var touchOpacity: Double = 0.55
     var touchEnabled: Bool = true
+    var controlScale: Double = 1.0      // touch control size 0.7 ... 1.5
     /// Button centre offsets (points) from default layout, by button id.
     var buttonOffsets: [String: [Double]] = [:]
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case resolutionScale, fpsCap, msaa, textureFiltering
+        case upscaleFilter, aspectMode
+        case touchOpacity, touchEnabled, controlScale, buttonOffsets
+    }
+
+    /// Backward-compatible decode: every field is optional in the
+    /// stored JSON, so settings saved by older builds (which lack
+    /// upscaleFilter / aspectMode / controlScale) still load with
+    /// the defaults above instead of resetting the whole record.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        resolutionScale = try container.decodeIfPresent(
+            Double.self, forKey: .resolutionScale) ?? 1.0
+        fpsCap = try container.decodeIfPresent(
+            Int.self, forKey: .fpsCap) ?? 60
+        msaa = try container.decodeIfPresent(
+            Int.self, forKey: .msaa) ?? 0
+        textureFiltering = try container.decodeIfPresent(
+            Int.self, forKey: .textureFiltering) ?? 1
+        upscaleFilter = try container.decodeIfPresent(
+            Int.self, forKey: .upscaleFilter) ?? 1
+        aspectMode = try container.decodeIfPresent(
+            Int.self, forKey: .aspectMode) ?? 0
+        touchOpacity = try container.decodeIfPresent(
+            Double.self, forKey: .touchOpacity) ?? 0.55
+        touchEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .touchEnabled) ?? true
+        controlScale = try container.decodeIfPresent(
+            Double.self, forKey: .controlScale) ?? 1.0
+        buttonOffsets = try container.decodeIfPresent(
+            [String: [Double]].self, forKey: .buttonOffsets) ?? [:]
+    }
 
     static func load(titleID: String) -> GameSettings {
         let key = "guestSettings.\(titleID)"

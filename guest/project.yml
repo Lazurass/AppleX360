@@ -14,6 +14,10 @@ targets:
       properties:
         CFBundleDisplayName: Guest
         UILaunchStoryboardName: ""
+        # Documents visible in Files so applex360-crash.log
+        # (recovered guest crash dump) is reachable on device.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
