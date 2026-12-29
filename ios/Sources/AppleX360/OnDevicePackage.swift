@@ -9,9 +9,12 @@ import Foundation
 ///   manifest; the shell becomes that game's player because
 ///   ExportedGame/manifest.json exists. No compiler runs.
 /// - Atomic staging: build in a staging folder, verify, then
-///   move into place. A failed/cancelled package never touches
-///   the previous IPA (iBuilder: "a build that is cancelled or
-///   fails leaves the playable game as it was").
+///   move into place. A failed/cancelled package leaves the
+///   previous IPA as it was (iBuilder) — with one logged
+///   exception: when free space only fits the new IPA after
+///   removing the previous one, the preflight removes it first
+///   instead of dying mid-zip (beta-87: silent restart ~3.5 min
+///   into zipping a ~5.5 GB IPA, no progress logged).
 /// - Ad-hoc-export stamp: with no signing identity the package
 ///   is stamped signature=adhoc-export and is export-only; an
 ///   external signer (SideStore/AltStore/LiveContainer) re-signs
@@ -83,14 +86,26 @@ enum OnDevicePackage {
         return nil
     }
 
+    /// Fallback only: the IPA digest normally comes from
+    /// ZipWriter hashing bytes as it writes them, so packaging
+    /// no longer re-reads the whole multi-GB IPA afterwards.
+    /// This re-reads a finished file when the staged size does
+    /// not match what ZipWriter wrote.
     private static func sha256(_ url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return nil
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 1024 * 1024),
-              !chunk.isEmpty {
+        while true {
+            // autoreleasepool per chunk: FileHandle.read bridges
+            // through NSData, and without draining per chunk a
+            // multi-GB pass piles up autoreleased buffers until
+            // jetsam kills the app mid-package.
+            let chunk = autoreleasepool {
+                try? handle.read(upToCount: 4 * 1024 * 1024)
+            }
+            guard let chunk, !chunk.isEmpty else { break }
             hasher.update(data: chunk)
         }
         return hasher.finalize()
@@ -98,11 +113,17 @@ enum OnDevicePackage {
     }
 
     /// Package an unsigned guest IPA in Documents. Call OFF the
-    /// main thread (copying basefile.pe + zipping).
+    /// main thread (copying basefile.pe + zipping). `progress`
+    /// receives "[package] …" lines from this (background)
+    /// thread — start, free-space preflight, throttled zip
+    /// progress — so a multi-GB package is never silent; the
+    /// caller hops to the main thread to display them.
     static func package(profile: Profiles.Profile,
                         titleID: String,
                         translated: Translator.Result,
-                        hle: Hle.Result?) -> Outcome {
+                        hle: Hle.Result?,
+                        progress: ((String) -> Void)? = nil)
+        -> Outcome {
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory,
                                  in: .userDomainMask).first else {
@@ -223,7 +244,123 @@ enum OnDevicePackage {
             ".package-staging-\(titleID)")
         let payload = staging.appendingPathComponent("Payload")
         let app = payload.appendingPathComponent("\(appName).app")
-        try? fm.removeItem(at: staging)
+        let fileName = "\(appName)-unsigned.ipa"
+        let destination = docs.appendingPathComponent(fileName)
+
+        progress?("[package] packaging \(gameFiles) game files, "
+                  + "\(gameBytes) bytes into GameData/"
+                  + (linked
+                     ? " + linked GuestCode.dylib "
+                         + "(\(dylibBytes) bytes)"
+                     : " (export-only)")
+                  + "…")
+
+        // A crashed/killed run can leave a multi-GB staged IPA
+        // behind; it is deleted before staging anyway, so do it
+        // before the free-space preflight or its bytes would
+        // count against us (and could cost the previous IPA).
+        func treeBytes(_ url: URL) -> Int64 {
+            // Manual walk, not fm.enumerator: the enumerator
+            // does not descend into .app packages on iOS.
+            guard let children = try? fm.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []) else {
+                return fileSize(url)
+            }
+            var total: Int64 = 0
+            for child in children {
+                let isDir = (try? child.resourceValues(
+                    forKeys: [.isDirectoryKey]))?.isDirectory
+                    == true
+                total += isDir ? treeBytes(child)
+                    : fileSize(child)
+            }
+            return total
+        }
+        if fm.fileExists(atPath: staging.path) {
+            progress?("[package] removing stale staging from a "
+                      + "previous run (\(treeBytes(staging)) "
+                      + "bytes)…")
+            try? fm.removeItem(at: staging)
+        }
+
+        // Free-space preflight: peak extra disk is the staged
+        // copies (template + basefile.pe + dylib + imports.bin)
+        // PLUS the IPA being zipped beside them; the extracted
+        // game tree already exists and is not counted. Store
+        // method, so the IPA is the payload sum plus per-entry
+        // headers — estimated generously, then padded.
+        let templateBytes = treeBytes(template)
+        let basefileBytes = fileSize(basefile)
+        let overhead = Int64(gameFiles + 1024) * 512
+            + 16 * 1024 * 1024
+        let estimatedIPA = gameBytes + basefileBytes
+            + dylibBytes + importsBytes + templateBytes + overhead
+        let stagedCopies = templateBytes + basefileBytes
+            + dylibBytes + importsBytes
+        let needed = estimatedIPA + stagedCopies
+        let volume = try? docs.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ])
+        var freeBytes: Int64? = nil
+        if let volume {
+            freeBytes =
+                volume.volumeAvailableCapacityForImportantUsage
+                ?? volume.volumeAvailableCapacity
+                    .map { Int64($0) }
+        }
+        if let freeBytes {
+            if freeBytes >= needed {
+                progress?("[package] free space \(freeBytes) "
+                          + "bytes, need ~\(needed) bytes "
+                          + "(IPA ~\(estimatedIPA) + staged "
+                          + "copies ~\(stagedCopies))")
+            } else {
+                let oldBytes = fileSize(destination)
+                if oldBytes > 0,
+                   freeBytes + oldBytes >= needed {
+                    // Only fits without the previous IPA (next
+                    // run that is ~5.5 GB, not 144 MB): remove
+                    // it up front and say so, instead of dying
+                    // mid-zip with both half-written.
+                    progress?("[package] free space "
+                              + "\(freeBytes) bytes < need "
+                              + "~\(needed) bytes; removing "
+                              + "previous IPA (\(oldBytes) "
+                              + "bytes) to fit — it will not "
+                              + "survive a failed package")
+                    do {
+                        try fm.removeItem(at: destination)
+                    } catch {
+                        return .failed(
+                            "not enough free space: need "
+                            + "~\(needed) bytes, free "
+                            + "\(freeBytes) bytes, and removing "
+                            + "the previous IPA failed: "
+                            + error.localizedDescription)
+                    }
+                } else {
+                    return .failed(
+                        "not enough free space to package: need "
+                        + "~\(needed) bytes (IPA "
+                        + "~\(estimatedIPA) + staged copies "
+                        + "~\(stagedCopies)), free "
+                        + "\(freeBytes) bytes"
+                        + (oldBytes > 0
+                           ? "; previous IPA is \(oldBytes) "
+                               + "bytes and removing it still "
+                               + "would not fit, left untouched"
+                           : "")
+                        + " — free up space and retry")
+                }
+            }
+        } else {
+            progress?("[package] free space unknown (volume "
+                      + "capacity unavailable), need ~\(needed) "
+                      + "bytes; proceeding")
+        }
         defer { try? fm.removeItem(at: staging) }
         do {
             try fm.createDirectory(at: payload,
@@ -369,12 +506,15 @@ enum OnDevicePackage {
 
             // Zip Payload/ -> staging IPA, verify the archive,
             // then move into place atomically. Previous IPA is
-            // untouched until the new one is proven.
+            // untouched until the new one is proven, unless the
+            // free-space preflight already removed it to fit.
             let stagedIPA = staging.appendingPathComponent(
                 "staged.ipa")
-            let entries = try ZipWriter.zip(
+            let zipped = try ZipWriter.zip(
                 directory: staging, rootName: "Payload",
-                to: stagedIPA, extraEntries: gameExtras)
+                to: stagedIPA, extraEntries: gameExtras,
+                progress: { progress?("[package] " + $0) })
+            let entries = zipped.entries
             var required = [
                 "Payload/\(appName).app/Info.plist",
                 "Payload/\(appName).app/\(executable)",
@@ -402,14 +542,27 @@ enum OnDevicePackage {
                     "IPA missing \(name) "
                     + "(\(entries.count) entries: \(sample))")
             }
-            let fileName = "\(appName)-unsigned.ipa"
-            let destination = docs.appendingPathComponent(fileName)
-            let size = ((try? fm.attributesOfItem(
-                atPath: stagedIPA.path))?[.size] as? NSNumber)?
-                .int64Value ?? 0
-            guard size > 0, let digest = sha256(stagedIPA) else {
+            let size = fileSize(stagedIPA)
+            guard size > 0 else {
                 return .failed("staged IPA unreadable")
             }
+            // Digest was computed during the zip write; only
+            // re-read the whole IPA if its size disagrees with
+            // what ZipWriter wrote (truncated/corrupt staging).
+            let digest: String
+            if UInt64(size) == zipped.bytes {
+                digest = zipped.sha256
+            } else if let fallback = sha256(stagedIPA) {
+                progress?("[package] staged IPA size \(size) "
+                          + "!= zipped \(zipped.bytes) bytes; "
+                          + "re-hashed from disk")
+                digest = fallback
+            } else {
+                return .failed("staged IPA unreadable")
+            }
+            progress?("[package] zip done: \(entries.count) "
+                      + "entries, \(size) bytes, sha256 "
+                      + "\(digest.prefix(16))…; moving into place")
             try? fm.removeItem(at: destination)
             try fm.moveItem(at: stagedIPA, to: destination)
             return .packaged(fileName: fileName, bytes: size,
@@ -438,19 +591,66 @@ enum ZipWriter {
         case sizeMismatch(String)
     }
 
-    private static let crcTable: [UInt32] = (0..<256).map { i in
-        var crc = UInt32(i)
-        for _ in 0..<8 {
-            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1
+    /// Slicing-by-8 CRC32 tables (reflected polynomial
+    /// 0xEDB88320, same CRC as the old byte-at-a-time loop —
+    /// that loop over ~5.5 GB was one of the beta-87 package
+    /// costs). Table 0 is the standard table; table k advances
+    /// a byte k extra positions:
+    ///   table[k][i] = (table[k-1][i] >> 8)
+    ///                 ^ table[0][table[k-1][i] & 0xFF]
+    private static let crcTables: [[UInt32]] = {
+        let base: [UInt32] = (0..<256).map { i in
+            var crc = UInt32(i)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0
+                    ? (crc >> 1) ^ 0xEDB88320 : crc >> 1
+            }
+            return crc
         }
-        return crc
-    }
+        var tables = [base]
+        for _ in 1..<8 {
+            let previous = tables[tables.count - 1]
+            tables.append(previous.map {
+                ($0 >> 8) ^ base[Int($0 & 0xFF)]
+            })
+        }
+        return tables
+    }()
 
-    private static func crc32(_ data: Data, seed: UInt32) -> UInt32 {
+    /// CRC32 update, seed/final XOR handled by the caller
+    /// (seed 0xFFFFFFFF in, ^ 0xFFFFFFFF out, as before).
+    /// Eight bytes per step: XOR the running CRC into the low
+    /// 4 bytes of a little-endian 64-bit load, then combine
+    /// one table per byte, furthest-advanced byte (first in
+    /// the stream, lowest address) through table 7 down to
+    /// table 0. Tail bytes use the standard table-0 step.
+    private static func crc32(_ data: Data, seed: UInt32)
+        -> UInt32 {
         var crc = seed
-        for byte in data {
-            crc = crcTable[Int((crc ^ UInt32(byte)) & 0xFF)]
-                ^ (crc >> 8)
+        data.withUnsafeBytes { raw in
+            let count = raw.count
+            var index = 0
+            while index + 8 <= count {
+                let word = UInt64(littleEndian:
+                    raw.loadUnaligned(fromByteOffset: index,
+                                      as: UInt64.self))
+                let mixed = UInt64(crc) ^ word
+                crc = crcTables[7][Int(mixed & 0xFF)]
+                    ^ crcTables[6][Int((mixed >> 8) & 0xFF)]
+                    ^ crcTables[5][Int((mixed >> 16) & 0xFF)]
+                    ^ crcTables[4][Int((mixed >> 24) & 0xFF)]
+                    ^ crcTables[3][Int((mixed >> 32) & 0xFF)]
+                    ^ crcTables[2][Int((mixed >> 40) & 0xFF)]
+                    ^ crcTables[1][Int((mixed >> 48) & 0xFF)]
+                    ^ crcTables[0][Int((mixed >> 56) & 0xFF)]
+                index += 8
+            }
+            while index < count {
+                crc = crcTables[0][
+                    Int((crc ^ UInt32(raw[index])) & 0xFF)]
+                    ^ (crc >> 8)
+                index += 1
+            }
         }
         return crc
     }
@@ -473,11 +673,21 @@ enum ZipWriter {
     /// the staged entry wins over an extra, and the first extra
     /// wins over later extras — duplicate names in one archive
     /// would extract unpredictably.
+    ///
+    /// Every byte written is fed to a SHA-256 hasher as it goes
+    /// out, and the digest + byte count are returned with the
+    /// entry names: the caller never re-reads the finished
+    /// multi-GB archive just to hash it. `progress` is called
+    /// on the caller's thread, throttled to every 256 MB
+    /// written or 100 entries finished (plus once at the
+    /// start), so packaging is never silent for minutes.
     static func zip(directory: URL, rootName: String,
                     to output: URL,
                     extraEntries: [(zipName: String,
                                     sourceURL: URL,
-                                    isDir: Bool)] = []) throws -> [String] {
+                                    isDir: Bool)] = [],
+                    progress: ((String) -> Void)? = nil) throws
+        -> (entries: [String], bytes: UInt64, sha256: String) {
         let fm = FileManager.default
         let root = directory.appendingPathComponent(rootName)
         var files: [(name: String, url: URL, isDir: Bool)] = []
@@ -536,10 +746,30 @@ enum ZipWriter {
         defer { try? handle.close() }
         var offset: UInt64 = 0
         var central = Data()
+        var hasher = SHA256()
+        var entriesDone = 0
+        var lastProgressOffset: UInt64 = 0
+        var lastProgressEntry = 0
+        func reportProgress(force: Bool = false) {
+            guard force
+                || offset - lastProgressOffset
+                    >= 256 * 1024 * 1024
+                || entriesDone - lastProgressEntry >= 100
+            else { return }
+            lastProgressOffset = offset
+            lastProgressEntry = entriesDone
+            progress?("zipping \(entriesDone)/\(files.count) "
+                      + "entries, \(offset) bytes written…")
+        }
         func write(_ data: Data) throws {
             try handle.write(contentsOf: data)
+            // Hash exactly what was written, in write order:
+            // headers, file bytes, central directory, EOCD.
+            hasher.update(data: data)
             offset += UInt64(data.count)
+            reportProgress()
         }
+        reportProgress(force: true)
         func u16(_ value: UInt16) -> Data {
             var v = value.littleEndian
             return Data(bytes: &v, count: 2)
@@ -586,10 +816,31 @@ enum ZipWriter {
                 try reader.seek(toOffset: 0)
                 crc = 0xFFFF_FFFF
                 var counted: UInt64 = 0
-                while let chunk = try? reader.read(
-                    upToCount: 1024 * 1024), !chunk.isEmpty {
+                var lastCRCReport: UInt64 = 0
+                while true {
+                    // autoreleasepool per chunk (see sha256
+                    // fallback): draining here keeps one chunk
+                    // alive at a time instead of autoreleased
+                    // buffers for the whole file. The chunk
+                    // itself is retained by the local and
+                    // released at the end of the iteration.
+                    let chunk = try autoreleasepool {
+                        try reader.read(
+                            upToCount: 4 * 1024 * 1024)
+                    }
+                    guard let chunk, !chunk.isEmpty else {
+                        break
+                    }
                     crc = crc32(chunk, seed: crc)
                     counted += UInt64(chunk.count)
+                    // Heartbeat inside one huge file's CRC pass,
+                    // where no bytes are written yet.
+                    if counted - lastCRCReport
+                        >= 512 * 1024 * 1024 {
+                        lastCRCReport = counted
+                        progress?("CRC \(file.name): "
+                                  + "\(counted)/\(size) bytes…")
+                    }
                 }
                 try? reader.close()
                 crc ^= 0xFFFF_FFFF
@@ -629,8 +880,14 @@ enum ZipWriter {
                 let copier = try FileHandle(
                     forReadingFrom: file.url)
                 var copied: UInt64 = 0
-                while let chunk = try? copier.read(
-                    upToCount: 1024 * 1024), !chunk.isEmpty {
+                while true {
+                    let chunk = try autoreleasepool {
+                        try copier.read(
+                            upToCount: 4 * 1024 * 1024)
+                    }
+                    guard let chunk, !chunk.isEmpty else {
+                        break
+                    }
                     try write(chunk)
                     copied += UInt64(chunk.count)
                 }
@@ -668,6 +925,8 @@ enum ZipWriter {
             entry += nameData
             entry += centralExtra
             central += entry
+            entriesDone += 1
+            reportProgress()
         }
         let centralOffset = offset
         let centralSize = UInt64(central.count)
@@ -707,6 +966,9 @@ enum ZipWriter {
         end += u32(sat32(centralOffset))
         end += u16(0)
         try write(end)
-        return files.map { $0.name }
+        let digest = hasher.finalize()
+            .map { String(format: "%02x", $0) }.joined()
+        return (entries: files.map { $0.name },
+                bytes: offset, sha256: digest)
     }
 }

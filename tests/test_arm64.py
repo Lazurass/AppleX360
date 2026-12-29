@@ -695,8 +695,9 @@ class TestFpVmxCoverage(unittest.TestCase):
                 result = compile_function([word, BLR], 0x1000)
                 self.assertEqual(len(result.unsupported), 1)
                 self.assertIn(name, result.unsupported[0][2])
-                self.assertEqual(
-                    words_of(result.code).count(arm64.a64_brk()), 1)
+                # data trap: brk #0x361 + guest pc + guest word
+                code = words_of(result.code)
+                self.assertEqual(code.count(arm64.a64_brk()), 1)
 
 
 class TestV3(unittest.TestCase):
@@ -1114,12 +1115,26 @@ class TestExpLogAndPadding(unittest.TestCase):
                 self.assertEqual(result.padding, 1)
                 self.assertEqual(result.supported, 1)   # BLR only
                 self.assertTrue(result.complete)
-                self.assertEqual(
-                    words_of(result.code).count(arm64.a64_brk()), 1)
+                # data trap: brk #0x361 + guest pc + guest word
+                code = words_of(result.code)
+                self.assertEqual(code.count(arm64.a64_brk(0x361)), 1)
+                i = code.index(arm64.a64_brk(0x361))
+                self.assertEqual(code[i + 1:i + 3], [0x1000, word])
         # Zero word: padding without a trap (fallthrough NOP).
         result = compile_function([0, BLR], 0x1000)
         self.assertEqual(result.padding, 1)
         self.assertNotIn(arm64.a64_brk(), words_of(result.code))
+
+    def test_import_thunk_routes_to_hle(self):
+        # XEX thunk record/mtctr/bctr -> tail _ppc_call_indirect
+        # with x2 = thunk pc, not a data BRK (beta-85 crash).
+        words = [0x01000123, 0x00000000, 0x7D6903A6, 0x4E800420]
+        result = compile_function(words, 0x835027C4)
+        self.assertEqual(result.unsupported, [])
+        self.assertIn("_ppc_call_indirect",
+                      [sym for _off, sym in result.relocations])
+        self.assertNotIn(arm64.a64_brk(0x361),
+                         words_of(result.code)[:12])
 
     def test_shift10_11_lookalikes_are_real_instructions(self):
         # Only the marker=1 fallthrough is data.  Code4 10/11
@@ -1175,8 +1190,8 @@ class TestExpLogAndPadding(unittest.TestCase):
         self.assertEqual(result.padding, 12)    # rld + shift data
         self.assertEqual(result.supported, 12)  # 11 real + BLR
         self.assertTrue(result.complete)
-        self.assertEqual(words_of(result.code).count(arm64.a64_brk()),
-                         12)
+        self.assertEqual(
+            words_of(result.code).count(arm64.a64_brk(0x361)), 12)
 
 
 def parse_macho(data):

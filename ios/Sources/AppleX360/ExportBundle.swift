@@ -51,9 +51,24 @@ enum ExportBundle {
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 1024 * 1024),
-              !chunk.isEmpty {
-            hasher.update(data: chunk)
+        // Per-chunk pool: generate() hashes ~400 MB across all
+        // sources through here, so each chunk's autoreleased
+        // read temporaries must drain per MiB (jetsam). Read
+        // error / EOF / empty chunk still ends the loop and
+        // returns the hash of what was read, exactly as before.
+        while true {
+            let step = autoreleasepool {
+                () -> (count: Int, hasher: SHA256) in
+                guard let chunk = try? handle.read(
+                    upToCount: 1024 * 1024), !chunk.isEmpty else {
+                    return (0, hasher)
+                }
+                var updatedHasher = hasher
+                updatedHasher.update(data: chunk)
+                return (chunk.count, updatedHasher)
+            }
+            if step.count == 0 { break }
+            hasher = step.hasher
         }
         return hasher.finalize()
             .map { String(format: "%02x", $0) }.joined()

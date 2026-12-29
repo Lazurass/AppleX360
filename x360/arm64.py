@@ -650,6 +650,14 @@ class _Emitter:
         self.materialize(3, word & 0xFFFFFFFF)
         self.bl_reloc("_ppc_trap")
 
+    def data_trap(self, pc, word):
+        """brk #0x361 + guest pc + guest word (crash handler
+        reads the two words after the BRK; Arm64Backend.swift
+        dataTrap mirror)."""
+        self.emit(a64_brk(0x361))
+        self.emit(pc & 0xFFFFFFFF)
+        self.emit(word & 0xFFFFFFFF)
+
     def bl_reloc(self, symbol, target=None):
         if target is not None:
             # _sub_ call: x2 = exact entry target, so the callee's
@@ -2161,7 +2169,7 @@ def _vec_pkd3d128(e, vd, vb, type_, mask, shift):
     e.store_vr(1, vd)
 
 
-def _compile_vmx(e, word, op, rt, ra, rb):
+def _compile_vmx(e, word, pc, op, rt, ra, rb):
     vd128 = rt | (((word >> 2) & 3) << 5)
     va128 = ra | (((word >> 10) & 1) << 6) | (((word >> 5) & 1) << 5)
     vb128 = rb | ((word & 3) << 5)
@@ -2182,7 +2190,7 @@ def _compile_vmx(e, word, op, rt, ra, rb):
         if xo in names:
             return _vec_load_store(e, names[xo], vd128, ra, rb)
     if op in (5, 6):
-        return _compile_vmx128(e, word, op, ra, vd128, va128, vb128)
+        return _compile_vmx128(e, word, pc, op, ra, vd128, va128, vb128)
     if op == 4 and (word >> 4) & 1:
         # vsldoi128 (marker bit4; AltiVec forms below have bit4=0)
         shb = (word >> 6) & 15
@@ -2373,7 +2381,7 @@ def _compile_vmx(e, word, op, rt, ra, rb):
     return f"vmx-xo{xo} not implemented"
 
 
-def _compile_vmx128(e, word, op, ra, vd, va, vb):
+def _compile_vmx128(e, word, pc, op, ra, vd, va, vb):
     code4 = (word >> 6) & 0xF
     marker = (word >> 4) & 1
     if op == 5 and marker == 1:
@@ -2571,14 +2579,14 @@ def _compile_vmx128(e, word, op, ra, vd, va, vb):
         # matching vcsxwfp128/vcuxwfp128, vexptefp128/
         # vlogefp128 (ra == 0) or vpermwi128 were already
         # decoded above, exactly as in Translator's ordering.
-        e.emit(a64_brk())
+        e.data_trap(pc, word)
         return "padding"
     return f"vmx128-op6-shift{code4} not implemented"
 
 
 # --- rld* (op30) ----------------------------------------------------------------
 
-def _compile_rld(e, word, rt, ra, rb):
+def _compile_rld(e, word, pc, rt, ra, rb):
     """64-bit rotate-and-mask, Translator decodeRld mask formulas.
     Rc records CR0 from the full 64-bit result (not low32)."""
     rc = word & 1
@@ -2618,7 +2626,7 @@ def _compile_rld(e, word, rt, ra, rb):
         # Invalid rld form (xo_md/xo_mds combo hardware does not
         # define): embedded data word, padding-counted, BRK if
         # executed (Translator.swift; Deadpool rld:10).
-        e.emit(a64_brk())
+        e.data_trap(pc, word)
         return "padding"
     e.materialize(10, mask)
     e.emit(a64_reg(0x8A000000, 10, 8, 8))                # and x8, x8, x10
@@ -2633,7 +2641,7 @@ def _compile_rld(e, word, rt, ra, rb):
     return None
 
 
-def _compile_word(e: _Emitter, word: int, pc: int):
+def _compile_word(e: _Emitter, word: int, pc: int, lookahead=()):
     """Translate one guest word. Returns None / 'padding' / reason.
 
     'padding' covers zero words (NOP) and embedded data words
@@ -2651,11 +2659,21 @@ def _compile_word(e: _Emitter, word: int, pc: int):
     if word == 0:
         e.emit(A64_NOP)
         return "padding"
+    # XEX import thunk: record 0x01, second data word, mtctr
+    # r11, bctr. Route thunk address to HLE (Arm64Backend.swift).
+    if (word >> 24 == 1 and len(lookahead) >= 3
+            and lookahead[1] == 0x7D6903A6
+            and lookahead[2] == 0x4E800420):
+        e.materialize(2, pc & 0xFFFFFFFF)
+        e.call_args()
+        e.emit_all(EPILOGUE)
+        e.b_reloc("_ppc_call_indirect")
+        return None
     if op == 0:
         # Nonzero op0 is not an instruction: embedded data in
         # .pdata ranges, padding-counted, BRK if executed
         # (Translator.swift / Arm64Backend.swift).
-        e.emit(a64_brk())
+        e.data_trap(pc, word)
         return "padding"
     if word == 0x60000000:                               # nop (ori 0,0,0)
         e.emit(A64_NOP)
@@ -2966,11 +2984,11 @@ def _compile_word(e: _Emitter, word: int, pc: int):
 
     # --- VMX128 / AltiVec ---
     if op in (4, 5, 6):
-        return _compile_vmx(e, word, op, rt, ra, rb)
+        return _compile_vmx(e, word, pc, op, rt, ra, rb)
 
     # --- 64-bit rotate-and-mask ---
     if op == 30:
-        return _compile_rld(e, word, rt, ra, rb)
+        return _compile_rld(e, word, pc, rt, ra, rb)
 
     if op == 31:
         return _compile_op31(e, word, pc, rt, ra, rb)
@@ -3150,7 +3168,8 @@ def compile_function(words, pc: int, known_entries=None,
     for i, word in enumerate(words):
         guest_pc = (pc + 4 * i) & 0xFFFFFFFF
         pc_map[guest_pc] = emitter.offset
-        status = _compile_word(emitter, word, guest_pc)
+        status = _compile_word(emitter, word, guest_pc,
+                               words[i + 1:i + 4])
         if status is None:
             result.supported += 1
         elif status == "padding":

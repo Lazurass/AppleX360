@@ -141,9 +141,18 @@ enum GuestLinker {
         try handle.seek(toOffset: UInt64(offset))
         var data = Data()
         while data.count < count {
-            guard let chunk = try handle.read(
-                upToCount: count - data.count), !chunk.isEmpty else {
-                throw Failure(reason: "short read at \(offset)")
+            // Cap each read at 1 MiB and drain per chunk: the
+            // symtab/strtab/reloc reads accumulate into `data`,
+            // and an uncapped read would transiently hold a
+            // second whole copy plus its autoreleased
+            // temporaries. Short-read error is unchanged.
+            let chunk = try autoreleasepool { () throws -> Data in
+                guard let chunk = try handle.read(
+                    upToCount: min(1024 * 1024, count - data.count)),
+                      !chunk.isEmpty else {
+                    throw Failure(reason: "short read at \(offset)")
+                }
+                return chunk
             }
             data.append(chunk)
         }
@@ -770,41 +779,58 @@ enum GuestLinker {
             var patchIndex = 0
             var patched = 0
             while remaining > 0 {
-                let want = min(1024 * 1024, remaining)
-                guard var chunk = try reader.read(upToCount: want),
-                      chunk.count == want else {
-                    throw Failure(reason: "short read streaming __text")
-                }
-                while patchIndex < patches.count
-                        && patches[patchIndex].offset
-                            < textPos + chunk.count {
-                    let patch = patches[patchIndex]
-                    let at = patch.offset - textPos
-                    let old = UInt32(chunk[at])
-                        | UInt32(chunk[at + 1]) << 8
-                        | UInt32(chunk[at + 2]) << 16
-                        | UInt32(chunk[at + 3]) << 24
-                    guard old >> 26 == 0b000101
-                            || old >> 26 == 0b100101 else {
+                // Per-chunk pool: __text is ~122 MB streamed in
+                // 1 MiB chunks, so each chunk's autoreleased
+                // read/write temporaries must drain per chunk
+                // (jetsam). Patch counters are threaded through
+                // the return value and applied outside the pool;
+                // short-read / non-branch errors throw unchanged.
+                let step = try autoreleasepool {
+                    () throws -> (count: Int, patchIndex: Int,
+                                  patched: Int) in
+                    let want = min(1024 * 1024, remaining)
+                    guard var chunk = try reader.read(upToCount: want),
+                          chunk.count == want else {
                         throw Failure(
-                            reason: "reloc at __text+\(patch.offset) "
-                                + "patches non-branch word "
-                                + "\(String(old, radix: 16))")
+                            reason: "short read streaming __text")
                     }
-                    // Preserve BL vs B opcode bit.
-                    let imm = UInt32(bitPattern: Int32(patch.delta / 4))
-                        & 0x3FF_FFFF
-                    let newWord = (old & 0xFC00_0000) | imm
-                    for i in 0..<4 {
-                        chunk[at + i] = UInt8(
-                            (newWord >> (8 * i)) & 0xFF)
+                    var nextPatchIndex = patchIndex
+                    var nextPatched = patched
+                    while nextPatchIndex < patches.count
+                            && patches[nextPatchIndex].offset
+                                < textPos + chunk.count {
+                        let patch = patches[nextPatchIndex]
+                        let at = patch.offset - textPos
+                        let old = UInt32(chunk[at])
+                            | UInt32(chunk[at + 1]) << 8
+                            | UInt32(chunk[at + 2]) << 16
+                            | UInt32(chunk[at + 3]) << 24
+                        guard old >> 26 == 0b000101
+                                || old >> 26 == 0b100101 else {
+                            throw Failure(
+                                reason: "reloc at __text+\(patch.offset) "
+                                    + "patches non-branch word "
+                                    + "\(String(old, radix: 16))")
+                        }
+                        // Preserve BL vs B opcode bit.
+                        let imm = UInt32(
+                            bitPattern: Int32(patch.delta / 4))
+                            & 0x3FF_FFFF
+                        let newWord = (old & 0xFC00_0000) | imm
+                        for i in 0..<4 {
+                            chunk[at + i] = UInt8(
+                                (newWord >> (8 * i)) & 0xFF)
+                        }
+                        nextPatchIndex += 1
+                        nextPatched += 1
                     }
-                    patchIndex += 1
-                    patched += 1
+                    try write(chunk)
+                    return (chunk.count, nextPatchIndex, nextPatched)
                 }
-                try write(chunk)
-                textPos += chunk.count
-                remaining -= chunk.count
+                patchIndex = step.patchIndex
+                patched = step.patched
+                textPos += step.count
+                remaining -= step.count
             }
             guard patched == relocCount else {
                 throw Failure(

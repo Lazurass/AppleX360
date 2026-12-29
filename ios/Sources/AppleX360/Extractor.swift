@@ -114,12 +114,24 @@ enum DumpExtractor {
         var written = 0
         var hasher = SHA256()
         while remaining > 0 {
-            let chunk = try handle.read(upToCount: min(1024 * 1024, remaining)) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-            try outHandle.write(contentsOf: chunk)
-            written += chunk.count
-            remaining -= chunk.count
+            // Per-chunk pool: a >100 MiB xex must not let each
+            // chunk's autoreleased read/write temporaries pile up
+            // for the whole loop (jetsam). Counters/hasher are
+            // updated outside the pool from the returned values.
+            let step = try autoreleasepool {
+                () throws -> (count: Int, hasher: SHA256) in
+                let chunk = try handle.read(
+                    upToCount: min(1024 * 1024, remaining)) ?? Data()
+                if chunk.isEmpty { return (0, hasher) }
+                var updatedHasher = hasher
+                updatedHasher.update(data: chunk)
+                try outHandle.write(contentsOf: chunk)
+                return (chunk.count, updatedHasher)
+            }
+            if step.count == 0 { break }
+            hasher = step.hasher
+            written += step.count
+            remaining -= step.count
         }
         return (files.count, written, hasher.finalize().map { String(format: "%02x", $0) }.joined())
     }
@@ -368,10 +380,30 @@ extension DumpExtractor {
             var remaining = Int64(item.entry.size)
             var written: Int64 = 0
             while remaining > 0 {
-                let chunk = try handle.read(
-                    upToCount: Int(min(Int64(1024 * 1024), remaining)))
-                    ?? Data()
-                if chunk.isEmpty {
+                // Per-chunk pool: this loop streams the whole
+                // multi-GB image, so each chunk's autoreleased
+                // read/write temporaries must drain per MiB, not
+                // accumulate until extractAll returns (jetsam).
+                // Counters/hasher/progress stay outside the pool,
+                // updated from the returned values; a 0 count is
+                // the truncated-image case handled below exactly
+                // as before (close both handles, then throw).
+                let step = try autoreleasepool {
+                    () throws -> (count: Int, hasher: SHA256) in
+                    let chunk = try handle.read(
+                        upToCount: Int(
+                            min(Int64(1024 * 1024), remaining)))
+                        ?? Data()
+                    if chunk.isEmpty { return (0, hasher) }
+                    try outHandle.write(contentsOf: chunk)
+                    var updatedHasher = hasher
+                    if let xexHandle {
+                        try xexHandle.write(contentsOf: chunk)
+                        updatedHasher.update(data: chunk)
+                    }
+                    return (chunk.count, updatedHasher)
+                }
+                if step.count == 0 {
                     try? outHandle.close()
                     if let xexHandle { try? xexHandle.close() }
                     throw NSError(domain: "AppleX360", code: 4,
@@ -380,14 +412,10 @@ extension DumpExtractor {
                                       + "\(item.entry.path) ended "
                                       + "\(remaining) bytes early"])
                 }
-                try outHandle.write(contentsOf: chunk)
-                if let xexHandle {
-                    try xexHandle.write(contentsOf: chunk)
-                    hasher.update(data: chunk)
-                }
-                written += Int64(chunk.count)
-                bytesDone += Int64(chunk.count)
-                remaining -= Int64(chunk.count)
+                hasher = step.hasher
+                written += Int64(step.count)
+                bytesDone += Int64(step.count)
+                remaining -= Int64(step.count)
                 if bytesDone - lastReportedBytes >= 256 * 1024 * 1024 {
                     lastReportedBytes = bytesDone
                     progress(filesDone, filesTotal,

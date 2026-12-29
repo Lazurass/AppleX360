@@ -867,9 +867,18 @@ struct ContentView: View {
                             // orange (linked != boot-proven); IPA
                             // is stamped playable:false,
                             // adhoc-export.
+                            await uiLog("[package] starting on-device packaging (\(result.files) extracted game files, \(result.bytes) bytes)…")
                             switch OnDevicePackage.package(
                                 profile: profile, titleID: titleIDHex,
-                                translated: translated, hle: hle) {
+                                translated: translated, hle: hle,
+                                progress: { line in
+                                    // Called on the packaging
+                                    // (background) thread; hop
+                                    // to main like [extract].
+                                    DispatchQueue.main.async {
+                                        appendLog(line)
+                                    }
+                                }) {
                             case .packaged(let fileName, let bytes,
                                            let digest, let linked,
                                            let gameFiles, let gameBytes):
@@ -886,7 +895,7 @@ struct ContentView: View {
                                 await uiLog("[package] STOP: no guest template embedded in this build — CI must run tools/embed_guest_template.sh (docs/PACKAGE.md); Mac/CI route: tools/package_guest_ipa.sh. No fake build.")
                             case .failed(let reason):
                                 await uiStage(6, "stop")
-                                await uiLog("[package] STOP: on-device packaging failed (\(reason)); previous IPA untouched. No fake build.")
+                                await uiLog("[package] STOP: on-device packaging failed (\(reason)). No fake build.")
                             }
                         } else {
                             await uiLog("[lift] translator failed: no functions discovered")

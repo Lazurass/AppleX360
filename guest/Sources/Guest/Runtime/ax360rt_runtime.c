@@ -294,6 +294,15 @@ static void ax360rt_buf_guest_code(Ax360Buf *b, uintptr_t pc) {
         return;
     off = (uint64_t)(pc - ax360rt_dylib_base);
     if (off > AX360RT_MAX_TEXT_OFFSET) return;
+    {
+        const uint32_t *insn = (const uint32_t *)pc;
+        if (*insn == 0xD4206C20u) { /* data trap, see Arm64Backend */
+            ax360rt_buf_puts(b, " guestPC=0x");
+            ax360rt_buf_hex(b, insn[1], 8);
+            ax360rt_buf_puts(b, " ppcWord=0x");
+            ax360rt_buf_hex(b, insn[2], 8);
+        }
+    }
     for (i = 0; i < ax360rt_dispatch_count; i++) {
         uint64_t t = ax360rt_dispatch[i].textOffset;
         if (t <= off && (!found || t >= best)) {
@@ -627,14 +636,15 @@ void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
                            uint32_t target) {
     AppleX360NativeSub fn;
     ax360rt_trace_push(target);
+    /* Imports first: a thunk inside a .pdata range also has a
+     * dispatch entry, which would loop back into the thunk. */
+    if (ax360rt_import_lookup(target)) {
+        ax360rt_external(ctx, base, target);
+        return;
+    }
     fn = ax360rt_dispatch_lookup(target);
     if (fn) {
         fn(ctx, base, target);
-        return;
-    }
-    /* Import thunks reached indirectly route to HLE, not fatal. */
-    if (ax360rt_import_lookup(target)) {
-        ax360rt_external(ctx, base, target);
         return;
     }
     ax360rt_fatal("indirect call to untranslated target", target);

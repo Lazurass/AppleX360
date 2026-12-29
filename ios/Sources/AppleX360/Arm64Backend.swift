@@ -155,6 +155,14 @@ enum Arm64Backend {
 
         func e(_ word: UInt32) { words.append(word) }
 
+        /// brk #0x361 + guest pc + guest word. BRK never returns,
+        /// so the two words are only read by the crash handler.
+        func dataTrap(pc: UInt32, word: UInt32) {
+            e(0xD420_6C20)
+            e(pc)
+            e(word)
+        }
+
         // Register-register op: base | rm<<16 | rn<<5 | rd.
         // 32-bit form clears bit 31 (W register operation).
         func rr(_ base: UInt32, _ rd: Int, _ rn: Int, _ rm: Int,
@@ -868,11 +876,22 @@ enum Arm64Backend {
             if word == 0 {
                 return .padding // alignment padding, skipped
             }
+            // XEX import thunk: record 0x01, second data word,
+            // mtctr r11, bctr. The loader never patches r11 here,
+            // so route the thunk address to HLE instead.
+            let at = Int(pc &- fn.address)
+            if word >> 24 == 1, at + 16 <= fn.size,
+               be32(fn.fileOffset + at + 8) == 0x7D69_03A6,
+               be32(fn.fileOffset + at + 12) == 0x4E80_0420 {
+                em.movImm(2, UInt64(pc))
+                em.tailReloc(.helper)
+                return .ok
+            }
             if op == 0 {
                 // Nonzero op0 is data embedded in .pdata ranges
                 // (jump tables / constants), counted with padding
                 // like Translator; BRK if ever executed.
-                em.e(0xD420_6C00)
+                em.dataTrap(pc: pc, word: word)
                 return .padding
             }
             if word == 0x6000_0000 {
@@ -1068,10 +1087,10 @@ enum Arm64Backend {
                 return decodeFp(em, word: word, op: op, rt: rt,
                                 ra: ra, rb: rb)
             case 4, 5, 6: // VMX AltiVec + VMX128
-                return decodeVmx(em, word: word, op: op, rt: rt,
+                return decodeVmx(em, word: word, pc: pc, op: op, rt: rt,
                                  ra: ra, rb: rb)
             case 30: // rldicl/rldicr/rldic/rldimi + rldcl/rldcr
-                return decodeRld(em, word: word, rt: rt, ra: ra,
+                return decodeRld(em, word: word, pc: pc, rt: rt, ra: ra,
                                  rb: rb)
             case 17: // sc: trap helper, always
                 em.trapCall(pc: pc, word: word)
@@ -2144,7 +2163,7 @@ enum Arm64Backend {
 
         // MARK: rld (op30)
 
-        func decodeRld(_ em: Emitter, word: UInt32, rt: Int,
+        func decodeRld(_ em: Emitter, word: UInt32, pc: UInt32, rt: Int,
                        ra: Int, rb: Int) -> Outcome {
             let rc = word & 1 != 0
             let xoMd = Int((word >> 3) & 7)
@@ -2187,7 +2206,7 @@ enum Arm64Backend {
                 // does not define): embedded data word,
                 // padding-counted, BRK if executed
                 // (Translator; Deadpool rld:10).
-                em.e(0xD420_6C00) // brk #0x360
+                em.dataTrap(pc: pc, word: word)
                 return .padding
             }
             em.loadG(8, rt)
@@ -2943,7 +2962,7 @@ enum Arm64Backend {
 
         // MARK: VMX (op4 AltiVec + VMX128 loads, op5/op6)
 
-        func decodeVmx(_ em: Emitter, word: UInt32, op: Int,
+        func decodeVmx(_ em: Emitter, word: UInt32, pc: UInt32, op: Int,
                        rt: Int, ra: Int, rb: Int) -> Outcome {
             // VMX128 split 7-bit register fields.
             let vd128 = rt | (Int((word >> 2) & 3) << 5)
@@ -2971,7 +2990,7 @@ enum Arm64Backend {
                 }
             }
             if op == 5 || op == 6 {
-                return decodeVmx128(em, word: word, op: op,
+                return decodeVmx128(em, word: word, pc: pc, op: op,
                                     ra: ra, vd: vd128, va: va128,
                                     vb: vb128)
             }
@@ -3439,7 +3458,7 @@ enum Arm64Backend {
         /// vupkd3d128/vpkd3d128/vslo128/vsro128 from
         /// Translator; op6 shift code4 10/11 fallthrough is
         /// embedded data, padding-counted).
-        func decodeVmx128(_ em: Emitter, word: UInt32, op: Int,
+        func decodeVmx128(_ em: Emitter, word: UInt32, pc: UInt32, op: Int,
                           ra: Int, vd: Int, va: Int,
                           vb: Int) -> Outcome {
             let code4 = Int((word >> 6) & 0xF)
@@ -3749,7 +3768,7 @@ enum Arm64Backend {
                 // vlogefp128 (ra == 0) or vpermwi128 were
                 // already decoded above, exactly as in
                 // Translator's ordering.
-                em.e(0xD420_6C00) // brk #0x360
+                em.dataTrap(pc: pc, word: word)
                 return .padding
             default:
                 return unsupported(em, "vmx128")
