@@ -1,0 +1,54 @@
+import hashlib, subprocess, sys, unittest
+from pathlib import Path
+sys.path.insert(0, "rexglue/tools")
+from verify_inputs import verify
+
+ROOT = Path(__file__).resolve().parent.parent
+
+class VerifyInputs(unittest.TestCase):
+    def _xex(self, tmp, magic=b"XEX2"):
+        p = Path(tmp) / "default.xex"
+        p.write_bytes(magic + b"\0" * 100)
+        return p, hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def test_ok(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            xex, sha = self._xex(t)
+            self.assertEqual(verify(xex, {"xex_sha256": sha, "title_id": "415608EC"}), [])
+
+    def test_hash_mismatch_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            xex, _ = self._xex(t)
+            errs = verify(xex, {"xex_sha256": "b" * 64, "title_id": "415608EC"})
+            self.assertTrue(any("mismatch" in e for e in errs))
+
+    def test_non_xex_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            xex, sha = self._xex(t, magic=b"MZ\0\0")
+            errs = verify(xex, {"xex_sha256": sha, "title_id": "415608EC"})
+            self.assertTrue(any("XEX2" in e for e in errs))
+
+class M1Scaffolding(unittest.TestCase):
+    def test_codegen_script_syntax_and_loud_stages(self):
+        s = ROOT / "tools/rexglue_codegen.sh"
+        subprocess.run(["sh", "-n", str(s)], check=True)
+        text = s.read_text()
+        self.assertIn("REXGLUE_TOOL unset", text)   # unproven stage fails loud
+        self.assertIn("playable:false", text)
+        self.assertIn('sdk_version = "0.13.1"', text)  # pin guard
+
+    def test_template_is_private_and_game_free(self):
+        t = (ROOT / "rexglue/private-ci/template-workflow.yml").read_text()
+        self.assertIn("PRIVATE", t)
+        self.assertIn("macos-26", t)
+        self.assertNotIn("releases", t)  # private artifact, never published
+
+    def test_no_generated_code_in_public_tree(self):
+        for p in (ROOT / "rexglue").rglob("*"):
+            self.assertNotIn(p.suffix, {".xex", ".iso"}, str(p))
+
+if __name__ == "__main__":
+    unittest.main()

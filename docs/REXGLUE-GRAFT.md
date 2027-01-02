@@ -32,7 +32,11 @@ stripping on free accounts possible; detect + degrade.
 ## Milestones
 M0 toolchain proof in public CI (this PR): pins, generator+tests,
 profiles-as-data, generic shell IPA green. No game data.
-M1 private-CI codegen proof (Deadpool pin first). M2 boot + ISO import.
+M1 private-CI codegen: public-safe scaffolding landed (template workflow
++ `tools/rexglue_codegen.sh` + input verification in
+`rexglue/private-ci/`); proof wiring (REXGLUE_TOOL/GUEST_BUILD_CMD) runs
+in a user's private repo with their dump — no private repo created by
+AppleX360, no game file uploaded. M2 boot + ISO import.
 M3 first present. M4 title screen + input. M5 gameplay/save/soak.
 M6 second unknown game via auto-manifest only (proves generic).
 
