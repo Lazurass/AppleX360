@@ -709,10 +709,38 @@ enum Arm64Backend {
             em.e(0xA901_53F3) // stp x19, x20, [sp, #16]
             em.rr(0xAA00_0000, 19, 31, 0) // mov x19, x0 (ctx)
             em.rr(0xAA00_0000, 20, 31, 1) // mov x20, x1 (base)
-            for target in interior {
-                em.movImm(8, UInt64(target))
-                em.rr(0xEB00_0000, 31, 2, 8) // cmp x2, x8
-                em.branchCondToPc(0, target) // b.eq interior
+            // Interior-entry jump table (beta-99): x2 may be ANY
+            // aligned pc in [address, end] -- computed/runtime-
+            // built function pointers (base+0x1c alternate
+            // entries) are invisible to static candidate
+            // discovery, so dispatch must not depend on the
+            // pre-registered interior set. Out-of-range/unaligned
+            // x2 falls through to the function start (stale-x2
+            // safety). Table (after epilogue): one s32 host
+            // offset per guest instruction, relative to the table
+            // base; guest byte offset x8 indexes it directly.
+            var adrIndex: Int? = nil
+            if fn.size >= 4 {
+                em.movImm(8, UInt64(fn.address))
+                em.rr(0xCB00_0000, 8, 2, 8) // sub x8, x2, x8
+                em.movImm(9, UInt64(fn.size))
+                em.rr(0xEB00_0000, 31, 8, 9) // cmp x8, size
+                let hiIndex = em.words.count
+                em.e(0x5400_0008) // b.hi start (patched below)
+                em.e(0xF240_051F) // tst x8, #3
+                let neIndex = em.words.count
+                em.e(0x5400_0001) // b.ne start (patched below)
+                adrIndex = em.words.count
+                em.e(0x1000_0009) // adr x9, table (patched below)
+                em.e(0xB868_692A) // ldr w10, [x9, x8]
+                em.e(0x8B2A_C12A) // add x10, x9, w10, sxtw
+                em.e(0xD61F_0140) // br x10
+                for (index, cond) in [(hiIndex, 8), (neIndex, 1)] {
+                    let delta = em.words.count - index
+                    em.words[index] = 0x5400_0000
+                        | (UInt32(delta) & 0x7_FFFF) << 5
+                        | UInt32(cond)
+                }
             }
 
             var i = 0
@@ -736,6 +764,21 @@ enum Arm64Backend {
                 = em.words.count
             em.epilogue() // fall off the end = return
             em.finish()
+            if let adrIndex {
+                let tableIndex = em.words.count
+                let delta = (tableIndex - adrIndex) * 4
+                em.words[adrIndex] = 0x1000_0000
+                    | (UInt32(delta) & 3) << 29
+                    | ((UInt32(delta) >> 2) & 0x7_FFFF) << 5 | 9
+                var offset = 0
+                while offset <= fn.size {
+                    let pc = fn.address &+ UInt32(offset)
+                    let label = em.pcLabels[pc] ?? tableIndex
+                    em.e(UInt32(bitPattern: Int32(
+                        (label - tableIndex) * 4)))
+                    offset += 4
+                }
+            }
 
             var chunk = Data(count: em.words.count * 4)
             chunk.withUnsafeMutableBytes { dst in
@@ -754,6 +797,16 @@ enum Arm64Backend {
             if !definedNames.contains(fnName) {
                 definedNames.insert(fnName)
                 defined.append((fnName, baseOffset))
+            }
+            // Body range for the linker's dispatch end field, so
+            // the runtime can route an exact-match miss inside
+            // [address, end] here with x2 = target.
+            let endName = "_subend_"
+                + String(format: "%08x_%08x", fn.address,
+                         UInt32(truncatingIfNeeded: fn.end))
+            if !definedNames.contains(endName) {
+                definedNames.insert(endName)
+                defined.append((endName, baseOffset))
             }
             // Interior-entry wrappers: x2 = target, then B to
             // the containing function (its prologue dispatch

@@ -157,6 +157,36 @@ def validate_export(export_dir: str) -> dict:
             raise PackageError(f"chunk empty: {name}")
     total = sum(os.path.getsize(os.path.join(export_dir, name))
                 for name in chunks)
+    # Linked guest code (beta-100): an export claiming linked
+    # must carry a valid GuestCode.dylib + imports.bin, and
+    # packaging must inject them -- never silently drop them.
+    linked_claim = False
+    if os.path.isfile(export_manifest):
+        with open(export_manifest) as f:
+            linked_claim = bool(json.load(f).get("linked"))
+    dylib_path = os.path.join(export_dir, "GuestCode.dylib")
+    imports_path = os.path.join(export_dir, "imports.bin")
+    linked = linked_claim or os.path.isfile(dylib_path)
+    guest_code_bytes = 0
+    if linked:
+        if not os.path.isfile(dylib_path):
+            raise PackageError(
+                "export claims linked but GuestCode.dylib missing")
+        if not os.path.isfile(imports_path) or \
+                os.path.getsize(imports_path) == 0:
+            raise PackageError(
+                "export claims linked but imports.bin missing/empty")
+        with open(dylib_path, "rb") as f:
+            header = f.read(16)
+        if len(header) != 16 or header[:4] != b"\xcf\xfa\xed\xfe" \
+                or header[4:8] != b"\x0c\x00\x00\x01" \
+                or header[12:16] != b"\x06\x00\x00\x00":
+            raise PackageError(
+                "GuestCode.dylib is not an arm64 MH_DYLIB")
+        with open(imports_path, "rb") as f:
+            if f.read(4) != b"AXIM":
+                raise PackageError("imports.bin bad AXIM magic")
+        guest_code_bytes = os.path.getsize(dylib_path)
     return {
         "dir": export_dir,
         "chunks": chunks,
@@ -165,6 +195,8 @@ def validate_export(export_dir: str) -> dict:
         "functions": manifest.get("functions"),
         "unimplemented": manifest.get("unimplemented"),
         "weak_stubs": bool(manifest.get("weakStubs")),
+        "linked": linked,
+        "guest_code_bytes": guest_code_bytes,
     }
 
 
@@ -265,6 +297,21 @@ def package_ipa(app_dir: str, out_path: str, *,
             shutil.copy2(os.path.join(export_dir, "basefile.pe"),
                          os.path.join(data_dir, "basefile.pe"))
             data_files += 1
+            # Template must never ship stale guest code.
+            stale = os.path.join(staged, "Frameworks",
+                                 "GuestCode.dylib")
+            if os.path.lexists(stale):
+                os.remove(stale)
+            if export and export.get("linked"):
+                frameworks = os.path.join(staged, "Frameworks")
+                os.makedirs(frameworks, exist_ok=True)
+                dest = os.path.join(frameworks, "GuestCode.dylib")
+                shutil.copy2(os.path.join(export_dir,
+                                          "GuestCode.dylib"), dest)
+                os.chmod(dest, 0o755)
+                shutil.copy2(os.path.join(export_dir, "imports.bin"),
+                             os.path.join(data_dir, "imports.bin"))
+                data_files += 2
 
         entitlements = {key: True for key in ENTITLEMENTS}
         with open(os.path.join(staged, "AppleX360.entitlements"),
@@ -281,6 +328,12 @@ def package_ipa(app_dir: str, out_path: str, *,
                     "HLE are not built; loud stubs abort at boot by "
                     "design. Weak-stub boots are bring-up only.",
             "compiled_lifted_code": compiled,
+            "linked": bool(export and export.get("linked")),
+            "guest_code": ("Frameworks/GuestCode.dylib"
+                           if export and export.get("linked")
+                           else "none"),
+            "guest_code_bytes": (export.get("guest_code_bytes", 0)
+                                 if export else 0),
             "weak_stubs": export["weak_stubs"] if export else None,
             "functions": export["functions"] if export else None,
             "unimplemented": export["unimplemented"] if export else None,
@@ -317,13 +370,15 @@ def package_ipa(app_dir: str, out_path: str, *,
                         with open(full, "rb") as fh, \
                                 zf.open(entry, "w") as dst:
                             shutil.copyfileobj(fh, dst, 1024 * 1024)
-            verify_ipa(tmp_ipa)  # never replace a good IPA with bad
+            verify_ipa(tmp_ipa, expect_linked=bool(
+                export and export.get("linked")))
             os.replace(tmp_ipa, out_path)
         finally:
             if os.path.exists(tmp_ipa):
                 os.remove(tmp_ipa)
 
-    facts = verify_ipa(out_path)
+    facts = verify_ipa(out_path, expect_linked=bool(
+        export and export.get("linked")))
     facts.update({
         "out": out_path,
         "bytes": os.path.getsize(out_path),
@@ -335,7 +390,7 @@ def package_ipa(app_dir: str, out_path: str, *,
     return facts
 
 
-def verify_ipa(path: str) -> dict:
+def verify_ipa(path: str, expect_linked: bool = False) -> dict:
     """Structural check: one Payload/*.app, plist parses, executable
     present with exec bit, manifest + entitlements inside, no
     signature pretending this is signed."""
@@ -378,6 +433,28 @@ def verify_ipa(path: str) -> dict:
     manifest = json.loads(zf.read(f"{app}/BUILD-MANIFEST.json"))
     if not isinstance(manifest, dict) or manifest.get("playable") is not False:
         raise PackageError("BUILD-MANIFEST playable must be false")
+    if expect_linked or manifest.get("linked"):
+        dylib_name = f"{app}/Frameworks/GuestCode.dylib"
+        imports_name = f"{app}/GameData/imports.bin"
+        for required in (dylib_name, imports_name):
+            if required not in names:
+                raise PackageError(
+                    f"linked IPA missing {required} -- signer/"
+                    "package must not strip guest code")
+        dylib_entry = next(i for i in zf.infolist()
+                           if i.filename == dylib_name)
+        if not (dylib_entry.external_attr >> 16) & 0o100:
+            raise PackageError("GuestCode.dylib lost its exec bit")
+        if manifest.get("guest_code_bytes") not in (
+                None, 0, dylib_entry.file_size):
+            raise PackageError(
+                "BUILD-MANIFEST guest_code_bytes mismatch vs IPA")
+        with zf.open(dylib_name) as f:
+            header = f.read(16)
+        if len(header) != 16 or header[:4] != b"\xcf\xfa\xed\xfe" \
+                or header[12:16] != b"\x06\x00\x00\x00":
+            raise PackageError(
+                "IPA GuestCode.dylib is not an arm64 MH_DYLIB")
     try:
         ent = plistlib.loads(zf.read(f"{app}/AppleX360.entitlements"))
     except Exception as exc:

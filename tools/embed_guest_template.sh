@@ -14,8 +14,13 @@
 #   3. Strip _CodeSignature / embedded.mobileprovision (builder
 #      is unsigned; the install-time signer re-signs nested too,
 #      and MUST keep both entitlements — see Guest.entitlements).
-#   4. Stamp AX360Template.json (provenance: commit, playable
+#   4. Stamp AX360Template.json format 2 (provenance: commit,
+#      builder/template commit, runtime_build_id = sha256 of
+#      the guest executable, dispatch_format_version 2, playable
 #      false, compiled guest code false) inside the template.
+#      OnDevicePackage + GuestBoot validate/read this stamp;
+#      a stale or unstamped template must never package/boot
+#      silently (beta99-102 version-skew crash).
 #   5. Copy atomically into <Builder.app>/GuestTemplate.app
 #      (staging dir + verify + move; a failed embed never leaves
 #      a half template), then verify the embedded copy.
@@ -59,14 +64,20 @@ esac
   echo "STOP: $BUILDER has no Info.plist (not a built app?)" >&2; exit 2; }
 DEST="$BUILDER/GuestTemplate.app"
 
-# verify_template DIR: plist parses, executable + exec bit,
-# guest bundle id, no game code/data, no signature. Python for
-# plist parsing (binary plists included); no heredoc-in-$() so
-# macOS bash 3.2 stays happy.
+# verify_template DIR [require-stamp]: plist parses, executable
+# + exec bit, guest bundle id, no game code/data, no signature,
+# and stamp provenance. A present AX360Template.json must always
+# be a valid format-2 stamp; an absent stamp is allowed only in
+# the pre-stamp stage (no second arg). Post-stamp and
+# --verify-only paths pass require-stamp, so the embedded copy
+# can never be unstamped/stale. Python for plist parsing
+# (binary plists included); no heredoc-in-$() so macOS bash 3.2
+# stays happy.
 verify_template() {
-  python3 - "$1" <<'PYEOF'
-import os, plistlib, sys
+  python3 - "$1" "${2:-}" <<'PYEOF'
+import json, os, plistlib, re, sys
 app = sys.argv[1]
+require_stamp = len(sys.argv) > 2 and sys.argv[2] == "require-stamp"
 def stop(msg):
     print("STOP: template verify: " + msg, file=sys.stderr)
     sys.exit(2)
@@ -96,14 +107,50 @@ for junk in ("_CodeSignature", "embedded.mobileprovision"):
 # Taint guard: template ships in every builder IPA.
 for root, dirs, files in os.walk(app):
     for name in dirs + files:
-        if name in ("GameData", "basefile.pe", "default.xex") or \
+        if name in ("GameData", "basefile.pe", "default.xex",
+                     "GuestCode.dylib", "imports.bin") or \
                 (name.startswith("lifted-") and name.endswith(".c")):
             stop("game code/data inside template: " +
                  os.path.join(root, name))
+# Stamp provenance: present stamp must be format 2 with a
+# known commit, dispatch_format_version 2 and a sha256
+# runtime_build_id; absent stamp only pre-stamp.
+stamp_path = os.path.join(app, "AX360Template.json")
+stamp_info = "stamp=absent(pre-stamp)"
+if os.path.isfile(stamp_path):
+    try:
+        with open(stamp_path) as f:
+            stamp = json.load(f)
+    except Exception as exc:
+        stop("AX360Template.json unreadable: %s" % exc)
+    if not isinstance(stamp, dict):
+        stop("AX360Template.json is not a JSON object")
+    if stamp.get("format") != 2:
+        stop("stale template stamp: format %r != 2; rebuild "
+             "the guest template with the current builder"
+             % (stamp.get("format"),))
+    if stamp.get("dispatch_format_version") != 2:
+        stop("stale template stamp: dispatch_format_version "
+             "%r != 2" % (stamp.get("dispatch_format_version"),))
+    commit = stamp.get("commit")
+    if not isinstance(commit, str) or not commit \
+            or commit == "unknown":
+        stop("template stamp commit %r is missing/unknown; "
+             "provenance must name the CI checkout" % (commit,))
+    runtime_id = stamp.get("runtime_build_id")
+    if not isinstance(runtime_id, str) \
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", runtime_id):
+        stop("template stamp runtime_build_id %r is not a "
+             "sha256 hex digest" % (runtime_id,))
+    stamp_info = "stamp=format2 commit=%s runtime=%s" \
+        % (commit[:12], runtime_id[:12])
+elif require_stamp:
+    stop("AX360Template.json missing; embedded template must "
+         "carry a format-2 provenance stamp")
 total = sum(os.path.getsize(os.path.join(r, f))
             for r, _, fs in os.walk(app) for f in fs)
-print("template ok: %s bundle=%s exe=%s bytes=%d"
-      % (app, bundle, exe, total))
+print("template ok: %s bundle=%s exe=%s bytes=%d %s"
+      % (app, bundle, exe, total, stamp_info))
 PYEOF
 }
 
@@ -113,7 +160,7 @@ if [ "$VERIFY_ONLY" = 1 ]; then
     echo "CI must run tools/embed_guest_template.sh before zipping" >&2
     echo "the builder IPA (docs/PACKAGE.md). Package stays orange." >&2
     exit 2; }
-  verify_template "$DEST" || exit 2
+  verify_template "$DEST" require-stamp || exit 2
   echo "embedded template verified (bare shell, playable:false)"
   exit 0
 fi
@@ -173,18 +220,41 @@ esac
 cp -R "$GUEST" "$STAGE/GuestTemplate.app" || exit 2
 rm -rf "$STAGE/GuestTemplate.app/_CodeSignature" \
        "$STAGE/GuestTemplate.app/embedded.mobileprovision"
+# Pre-stamp verify: absent stamp allowed here only; a present
+# stamp must already be valid format 2.
 verify_template "$STAGE/GuestTemplate.app" || exit 2
 
-# Provenance stamp: travels with the template into packaged
-# guest IPAs (harmless extra file, honest status).
+# Provenance stamp format 2: travels with the template into
+# packaged guest IPAs. Builder and template come from the same
+# CI checkout, so builder_commit == template_commit == commit;
+# runtime_build_id pins the exact guest executable bytes.
+# OnDevicePackage refuses a template whose stamp is not this.
 COMMIT=${GITHUB_SHA:-}
 [ -n "$COMMIT" ] || COMMIT=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
-python3 - "$STAGE/GuestTemplate.app/AX360Template.json" "$COMMIT" <<'PYEOF'
-import json, sys
+case "$COMMIT" in
+  ""|unknown)
+    echo "STOP: cannot determine checkout commit for template" >&2
+    echo "stamp (GITHUB_SHA unset, git rev-parse failed);" >&2
+    echo "refusing to embed an unprovenanced template" >&2
+    exit 2 ;;
+esac
+python3 - "$STAGE/GuestTemplate.app" "$COMMIT" <<'PYEOF' || exit 2
+import hashlib, json, os, plistlib, sys
+app, commit = sys.argv[1], sys.argv[2]
+with open(os.path.join(app, "Info.plist"), "rb") as f:
+    exe = plistlib.load(f)["CFBundleExecutable"]
+hasher = hashlib.sha256()
+with open(os.path.join(app, exe), "rb") as f:
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        hasher.update(chunk)
 stamp = {
-    "format": 1,
+    "format": 2,
+    "dispatch_format_version": 2,
     "template": "GuestTemplate.app (bare guest shell)",
-    "commit": sys.argv[2],
+    "commit": commit,
+    "template_commit": commit,
+    "builder_commit": commit,
+    "runtime_build_id": hasher.hexdigest(),
     "playable": False,
     "compiled_guest_code": False,
     "note": "No applex360_boot linked; on-device packaged IPAs "
@@ -195,8 +265,10 @@ stamp = {
         "com.apple.developer.kernel.increased-memory-limit",
     ],
 }
-with open(sys.argv[1], "w") as f:
+with open(os.path.join(app, "AX360Template.json"), "w") as f:
     json.dump(stamp, f, indent=2, sort_keys=True)
+print("stamped: commit=%s runtime_build_id=%s"
+      % (commit[:12], stamp["runtime_build_id"][:12]))
 PYEOF
 
 # Atomic-ish install: stage inside the builder bundle, verify,
@@ -204,11 +276,11 @@ PYEOF
 # before the final move (with --force it is swapped last).
 rm -rf "$BUILDER/.GuestTemplate.staging"
 cp -R "$STAGE/GuestTemplate.app" "$BUILDER/.GuestTemplate.staging" || exit 2
-verify_template "$BUILDER/.GuestTemplate.staging" || {
+verify_template "$BUILDER/.GuestTemplate.staging" require-stamp || {
   rm -rf "$BUILDER/.GuestTemplate.staging"; exit 2; }
 rm -rf "$DEST"
 mv "$BUILDER/.GuestTemplate.staging" "$DEST" || exit 2
-verify_template "$DEST" || exit 2
+verify_template "$DEST" require-stamp || exit 2
 echo "embedded: $DEST"
 echo "on-device Package can now produce the unsigned guest IPA"
 echo "(adhoc-export, playable:false; Compile still Mac/CI)."

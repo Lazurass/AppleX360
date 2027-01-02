@@ -31,10 +31,12 @@ logged as `[link] proof: ...`): total BRANCH26 relocations, how many
 resolve to a defined `_sub_*`, how many hit the two runtime hooks,
 how many distinct external `_sub_*` symbols remain, `textBytes`,
 worst internal branch delta, out-of-range count vs the BL/B range
-(`-128MiB .. +128MiB-4`). Deadpool fits, so a straight patch works;
-veneer islands are not needed unless a future title's text pushes a
-delta out of range, in which case the linker fails loudly instead
-of emitting a wrong branch.
+(`-128MiB .. +128MiB-4`). Deadpool fit then; beta-99's per-body interior jump tables pushed
+__text past BL/B reach, so beta-100 far relocs refused to link and
+packaging fell back to export-only (missing GuestCode.dylib). The
+linker now inserts long-branch trampoline islands at defined-symbol
+boundaries (adrp/add/br x16, LR preserved, dispatch remapped);
+in-range relocs still patch direct.
 
 ## Build A — generic runtime/HLE into the guest template (CI)
 
@@ -69,8 +71,8 @@ chained fixups. It streams the ~122 MB text in 1 MiB chunks
 (preflight free-space check), patching every BRANCH26 in place and
 preserving the BL vs B opcode bit:
 
-- internal defined target → direct delta (loud fail if outside
-  ±128 MiB);
+- internal defined target → direct delta, or via the nearest
+  trampoline island when outside ±128 MiB;
 - `_ppc_call_indirect` / `_ppc_trap` → hook veneers (below);
 - external `_sub_<addr>` → one 4-byte stub per distinct symbol,
   tail `B` to the external hook veneer (`x2` already holds the
@@ -110,9 +112,9 @@ Log lines:
 [compile] Compile stays orange: linked but not boot-proven — playable:false until the signed guest boots to its first stub/crash-diag line. No fake green.
 ```
 
-Skip/failure variants say so plainly (`[link] SKIPPED: ...` /
-`[link] FAILED: <reason> — no GuestCode.dylib, package will be
-export-only`).
+Skip/failure variants say so plainly. At unsupported == 0 a link
+or imports failure now STOPs packaging instead of downgrading to
+export-only; export-only remains only for unsupported > 0.
 
 ### Fixed contract (guest runtime uses the same)
 
@@ -123,10 +125,10 @@ Exports (Mach-O names carry the leading underscore; `dlsym` the
 bare names):
 
 - `applex360_title_info` (`__DATA`): struct of 6× u32
-  `{magic = 0x41583336 ('AX36'), version = 1, entry, imageBase,
+  `{magic = 0x41583336 ('AX36'), version = 2, entry, imageBase,
   dispatchCount, externalCount}`.
 - `applex360_dispatch_table` (`__DATA`): `dispatchCount` entries
-  `{u32 guestAddr, u32 reserved, u64 textOffset}`, sorted by
+  `{u32 guestAddr, u32 endGuestAddr, u64 textOffset}` (endGuestAddr = body end for range dispatch, 0 for wrappers), sorted by
   `guestAddr`, one per defined `_sub_` (functions + wrappers);
   `textOffset` is relative to the mach-header base, so the guest
   calls `dylibBase + textOffset` with `x2 = guestAddr`.
@@ -191,10 +193,9 @@ commit).
 2. Dyld rejecting a hand-crafted dylib — mitigated by parse-back
    verification in the linker and `llvm-objdump --exports-trie`
    in tests; final proof is `dlopen` on device after signing.
-3. Branch range — Deadpool fits with ~14 MiB headroom to the
-   stub/veneer tail; a bigger title could exceed ±128 MiB and
-   would need veneer islands. The linker fails loudly rather than
-   mis-branching.
+3. Branch range — trampoline islands cover text past ±128 MiB;
+   a reloc whose nearest defined-symbol boundary is itself out of
+   reach still fails loudly rather than mis-branching.
 4. Device storage/memory: ~122 MB `arm64.o` + ~122 MB dylib +
    store-only-zip IPA means several hundred MB transient in
    Documents. The link streams and preflights free space;

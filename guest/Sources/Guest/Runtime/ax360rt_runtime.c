@@ -56,6 +56,16 @@ static uint32_t ax360rt_image_base;
 static uint32_t ax360rt_entry;
 static const AppleX360DispatchEntry *ax360rt_dispatch;
 static uint32_t ax360rt_dispatch_count;
+static uint32_t ax360rt_max_body_size;
+/* Dispatch-format diagnostics (format v2, ax360rt.h): the dylib's
+ * declared title/dispatch version and how many dispatch rows carry
+ * a range body (endGuestAddr > guestAddr). Logged at boot and on
+ * indirect-dispatch failure so runtime/dylib version skew (old
+ * runtime ignoring endGuestAddr, or new runtime reading v1
+ * reserved=0 as "no body") is distinguishable from a genuinely
+ * missing body. 0 until a dylib's title_info has been read. */
+static uint32_t ax360rt_dylib_format_version;
+static uint32_t ax360rt_range_body_count;
 static uintptr_t ax360rt_dylib_base;
 static int ax360rt_boot_state; /* 0 idle, 1 booting/booted/poisoned */
 static char ax360rt_error[1024];
@@ -846,6 +856,51 @@ static void ax360rt_fatal(const char *what, uint32_t addr) {
     abort();
 }
 
+/* Indirect-dispatch failure: same loud fatal as ax360rt_fatal, but
+ * the log line and the recorded crash detail carry the dispatch
+ * context needed to tell version skew / a truncated range table
+ * from a genuinely missing body: the target, the nearest row at
+ * or below it (start + its endGuestAddr; 0/0 when no row is at or
+ * below the target), whether an exact row exists, and both format
+ * versions. Diagnostics only — the nearest row is NEVER executed
+ * as a guess. */
+static void ax360rt_fatal_indirect(uint32_t target) {
+    char detail[640];
+    uint32_t nearest_start = 0, nearest_end = 0;
+    int row_found = 0;
+    if (ax360rt_dispatch && ax360rt_dispatch_count
+        && target >= ax360rt_dispatch[0].guestAddr) {
+        size_t lo = 0, hi = ax360rt_dispatch_count;
+        while (lo + 1 < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (ax360rt_dispatch[mid].guestAddr <= target) lo = mid;
+            else hi = mid;
+        }
+        nearest_start = ax360rt_dispatch[lo].guestAddr;
+        nearest_end = ax360rt_dispatch[lo].endGuestAddr;
+        row_found = nearest_start == target;
+    }
+    snprintf(detail, sizeof(detail),
+             "loud stub: indirect call to untranslated target "
+             "addr=0x%08x target_guest_va=0x%08x "
+             "nearest_body_start=0x%08x "
+             "nearest_body_end=0x%08x dispatch_row_found=%d "
+             "runtime_format_version=%u dylib_format_version=%u "
+             "dispatch_row_count=%u range_bodies=%u "
+             "max_body=0x%08x",
+             target, target, nearest_start, nearest_end, row_found,
+             AX360RT_TITLE_VERSION, ax360rt_dylib_format_version,
+             ax360rt_dispatch_count, ax360rt_range_body_count,
+             ax360rt_max_body_size);
+    fprintf(stderr, "[applex360] FATAL: %s\n", detail);
+    fflush(stderr);
+    ax360rt_refresh_crash_log_path();
+    ax360rt_record_loud_stub(detail, target);
+    ax360rt_diag_dump("indirect call to untranslated target");
+    ax360rt_in_diag = 1; /* handler: log + recover, no re-dump */
+    abort();
+}
+
 /* ---- dispatch / imports lookup ------------------------------------ */
 static AppleX360NativeSub ax360rt_dispatch_lookup(uint32_t target) {
     size_t lo = 0, hi = ax360rt_dispatch_count;
@@ -903,7 +958,52 @@ void ax360rt_call_indirect(PPCContext *ctx, uint8_t *base,
         fn(ctx, base, target);
         return;
     }
-    ax360rt_fatal("indirect call to untranslated target", target);
+    /* Range dispatch (beta-99): a computed/runtime-built
+     * function pointer can land inside a translated body
+     * (base+0x1c alternate entry) without ever being a static
+     * discovery candidate, so it has no exact dispatch row.
+     * Bodies dispatch on x2 via a jump table covering every
+     * aligned pc in [guestAddr, endGuestAddr]; route the miss
+     * to the smallest containing body. Anything else stays a
+     * loud fatal -- never a nearest-entry guess. */
+    if ((target & 3) == 0 && ax360rt_dispatch_count) {
+        size_t lo = 0, hi = ax360rt_dispatch_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (ax360rt_dispatch[mid].guestAddr <= target)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        /* Walk back over entries that could contain target;
+         * bounded so a pathological table cannot spin here.
+         * Bodies are <= 64KiB clusters / .pdata ranges, but a
+         * large .pdata body can span many wrapper rows. */
+        size_t best = (size_t)-1;
+        uint32_t best_size = 0xFFFFFFFFu;
+        size_t i = lo;
+        while (i > 0) {
+            const AppleX360DispatchEntry *e =
+                &ax360rt_dispatch[--i];
+            /* No earlier body can reach target once starts are
+             * more than the largest body size below it. */
+            if (target - e->guestAddr > ax360rt_max_body_size)
+                break;
+            if (e->endGuestAddr > e->guestAddr
+                && target <= e->endGuestAddr
+                && e->endGuestAddr - e->guestAddr < best_size) {
+                best = i;
+                best_size = e->endGuestAddr - e->guestAddr;
+            }
+        }
+        if (best != (size_t)-1) {
+            fn = (AppleX360NativeSub)(ax360rt_dylib_base
+                 + (uintptr_t)ax360rt_dispatch[best].textOffset);
+            fn(ctx, base, target);
+            return;
+        }
+    }
+    ax360rt_fatal_indirect(target);
 }
 
 void ax360rt_trap(PPCContext *ctx, uint8_t *base, uint32_t pc,
@@ -1298,6 +1398,9 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                             "cannot resolve textOffsets");
     }
     ax360rt_dylib_base = (uintptr_t)dl.dli_fbase;
+    /* Record before validation so a version-skew rejection (and
+     * any later diag) names the dylib's declared format. */
+    ax360rt_dylib_format_version = info->version;
 
     if (ax360rt_parse_pe(image, size, &pe) != 0) {
         __atomic_store_n(&ax360rt_boot_state, 0, __ATOMIC_RELEASE);
@@ -1316,9 +1419,12 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         __atomic_store_n(&ax360rt_boot_state, 0, __ATOMIC_RELEASE);
         return ax360rt_fail(
             AX360RT_ERR_TITLE_INFO,
-            "bad title info: magic=0x%08x version=%u entry=0x%08x "
+            "bad title info: magic=0x%08x version=%u "
+            "runtime_format_version=%u dylib_format_version=%u "
+            "entry=0x%08x "
             "(PE 0x%08x) imageBase=0x%08x (PE 0x%08x) dispatch=%u",
-            info->magic, info->version, info->entry, pe.entry,
+            info->magic, info->version, AX360RT_TITLE_VERSION,
+            ax360rt_dylib_format_version, info->entry, pe.entry,
             info->imageBase, pe.image_base, info->dispatchCount);
     }
     ax360rt_dispatch_count = info->dispatchCount;
@@ -1326,6 +1432,9 @@ int ax360rt_boot(const uint8_t *image, size_t size,
         const AppleX360DispatchEntry *e = &ax360rt_dispatch[i];
         if (e->textOffset == 0
             || e->textOffset > AX360RT_MAX_TEXT_OFFSET
+            || (e->endGuestAddr
+                && (e->endGuestAddr <= e->guestAddr
+                    || (e->endGuestAddr & 3)))
             || (i && e->guestAddr
                          <= ax360rt_dispatch[i - 1].guestAddr)) {
             __atomic_store_n(&ax360rt_boot_state, 0,
@@ -1338,6 +1447,18 @@ int ax360rt_boot(const uint8_t *image, size_t size,
                                 (unsigned long long)e->textOffset);
         }
     }
+    ax360rt_max_body_size = 0;
+    ax360rt_range_body_count = 0;
+    for (i = 0; i < ax360rt_dispatch_count; i++) {
+        const AppleX360DispatchEntry *e = &ax360rt_dispatch[i];
+        if (e->endGuestAddr > e->guestAddr) {
+            ax360rt_range_body_count++;
+            if (e->endGuestAddr - e->guestAddr
+                    > ax360rt_max_body_size)
+                ax360rt_max_body_size =
+                    e->endGuestAddr - e->guestAddr;
+        }
+    }
     if (!ax360rt_dispatch_lookup(pe.entry)) {
         __atomic_store_n(&ax360rt_boot_state, 0, __ATOMIC_RELEASE);
         return ax360rt_fail(AX360RT_ERR_TITLE_INFO,
@@ -1346,9 +1467,15 @@ int ax360rt_boot(const uint8_t *image, size_t size,
     }
     fprintf(stderr, "[applex360] boot: title ok entry=0x%08x "
                     "imageBase=0x%08x dispatch=%u externals=%u "
-                    "sections=%zu\n",
+                    "sections=%zu runtime_format_version=%u "
+                    "dylib_format_version=%u "
+                    "dispatch_row_count=%u range_bodies=%u "
+                    "max_body=0x%08x\n",
             info->entry, info->imageBase, info->dispatchCount,
-            info->externalCount, ax360rt_section_count);
+            info->externalCount, ax360rt_section_count,
+            AX360RT_TITLE_VERSION, ax360rt_dylib_format_version,
+            ax360rt_dispatch_count, ax360rt_range_body_count,
+            ax360rt_max_body_size);
 
     if (ax360rt_parse_imports(importsPath) != 0) {
         __atomic_store_n(&ax360rt_boot_state, 0, __ATOMIC_RELEASE);

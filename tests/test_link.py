@@ -110,7 +110,7 @@ class TestLinkBasic(unittest.TestCase):
         self.assertFalse(self.stats["playable"])
         title = self.parsed["title_info"]
         self.assertEqual(title["magic"], 0x41583336)
-        self.assertEqual(title["version"], 1)
+        self.assertEqual(title["version"], 2)
         self.assertEqual(title["entry"], 0x82D7C338)
         self.assertEqual(title["image_base"], 0x82000000)
         self.assertEqual(title["dispatch_count"], 2)
@@ -221,6 +221,43 @@ class TestLinkFromBackend(unittest.TestCase):
         self.assertGreater(stats["relocs_patched"], 0)
 
 
+    def test_range_dispatch_body_end_beta99(self):
+        # Beta-99: indirect call to 0x824cf280, interior +0x1c of
+        # sub_824cf264, never a direct-branch/data-pointer
+        # candidate, so no exact dispatch row exists. The body
+        # row must carry its end so the runtime range-dispatches
+        # the miss into the body's jump table instead of fataling.
+        blr = 0x4E800020
+        li_r3_42 = 14 << 26 | 3 << 21 | 42
+        words = [blr] * 16
+        words[7] = li_r3_42          # 0x824cf264 + 0x1c
+        words[8] = blr
+        obj, _stats = write_macho_object({0x824CF264: words})
+        dylib, _stats = link_object(obj, 0x824CF264, 0x82000000)
+        parsed = parse_dylib(dylib)
+        dispatch = {g: (end, t) for g, end, t in parsed["dispatch"]}
+        self.assertNotIn(0x824CF280, dispatch)   # unregistered
+        end, text_off = dispatch[0x824CF264]
+        self.assertEqual(_stats["range_bodies"], 1)
+        self.assertEqual(end, 0x824CF264 + 0x40)
+        # Jump table in the body: adr at +12 words (prologue 5 +
+        # dispatch; movz/movk pairs for the 0x824cf264 start and
+        # size make the adr later -- find the ldr/br pair, adr is
+        # two words before ldr).
+        text = [word_at(dylib, text_off + 4 * i) for i in range(220)]
+        ldr = text.index(0xB868692A)
+        self.assertEqual(text[ldr + 2], 0xD61F0140)   # br x10
+        adr = text[ldr - 1]
+        delta = (((adr >> 5) & 0x7FFFF) << 2) | (adr >> 29)
+        table = ldr - 1 + delta // 4
+        entry = struct.unpack("<i", struct.pack(
+            "<I", text[table + 7]))[0]   # guest offset 0x1c / 4
+        target = table + entry // 4
+        # Lands on the li r3, 42 sequence (movz x8, 42 first).
+        self.assertEqual(text[target] & 0xFFE0001F,
+                         0xD2800000 | 8)
+
+
 class TestLinkFailures(unittest.TestCase):
     def test_bad_magic(self):
         with self.assertRaises(LinkError):
@@ -243,41 +280,97 @@ class TestLinkFailures(unittest.TestCase):
         with self.assertRaisesRegex(LinkError, "non-branch"):
             link_object(obj, 0, 0)
 
-    def test_out_of_range_branch_is_loud(self):
-        # Call at text+0 to an external stub past 128MiB of text.
+    def test_out_of_range_branch_uses_trampoline_islands(self):
+        # Beta-100 regression: jump tables pushed Deadpool __text
+        # past BL/B reach; far relocs must link via trampoline
+        # islands instead of refusing (which packaged export-only,
+        # no GuestCode.dylib).  Far internal both ways + far
+        # external stub, in one >128MiB text.
         size = (1 << 27) + 4096
         text = bytearray(size)
-        struct.pack_into("<I", text, 0, BL)
+        struct.pack_into("<I", text, 0, BL)          # bl sub B (far)
+        struct.pack_into("<I", text, 4, BL)          # bl external
+        struct.pack_into("<I", text, size - 8, BL)   # bl sub A (far)
         struct.pack_into("<I", text, size - 4, RET)
-        symbols = [("_sub_82001000", 0x0F, 1, 0),
-                   ("_sub_82fff000", 0x01, 0, 0)]
-        strtab = b"\x00_sub_82001000\x00_sub_82fff000\x00"
+        defined = [("_sub_82001000", 0), ("_sub_82002000", size - 8)]
+        undefined = ["_sub_82fff000"]
+        relocs = [(0, "_sub_82002000"), (4, "_sub_82fff000"),
+                  (size - 8, "_sub_82001000")]
+        symbols = [(name, 0x0F, 1, off) for name, off in defined] + \
+                  [(name, 0x01, 0, 0) for name in undefined]
+        index = {name: i for i, (name, *_r) in enumerate(symbols)}
+        strtab = bytearray(b"\x00")
+        strx = {}
+        for name, *_r in symbols:
+            strx[name] = len(strtab)
+            strtab += name.encode() + b"\x00"
         sizeofcmds = 152 + 24 + 24 + 80
         text_off = 32 + sizeofcmds
         reloc_off = text_off + size
-        sym_off = reloc_off + 8
-        str_off = sym_off + 32
+        sym_off = reloc_off + 8 * len(relocs)
+        str_off = sym_off + 16 * len(symbols)
         out = bytearray()
         out += struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 1, 4,
                            sizeofcmds, 0, 0)
         out += struct.pack("<II", 0x19, 152) + b"\x00" * 16
-        out += struct.pack("<QQQQIIII", 0, size, text_off, size, 7, 7, 1, 0)
+        out += struct.pack("<QQQQIIII", 0, size, text_off, size, 7, 7,
+                           1, 0)
         out += b"__text".ljust(16, b"\x00") + b"__TEXT".ljust(16, b"\x00")
         out += struct.pack("<QQIIIIIIII", 0, size, text_off, 2,
-                           reloc_off, 1, 0x80000400, 0, 0, 0)
+                           reloc_off, len(relocs), 0x80000400, 0, 0, 0)
         out += struct.pack("<IIIIII", 0x32, 24, 2, 17 << 16, 17 << 16, 0)
-        out += struct.pack("<IIIIII", 0x2, 24, sym_off, 2,
+        out += struct.pack("<IIIIII", 0x2, 24, sym_off, len(symbols),
                            str_off, len(strtab))
-        out += struct.pack("<II" + "I" * 18, 0xB, 80, 0, 0, 0, 1, 1, 1,
+        out += struct.pack("<II" + "I" * 18, 0xB, 80, 0, 0, 0,
+                           len(defined), len(defined), len(undefined),
                            *([0] * 12))
         out += text
-        out += struct.pack("<iI", 0, 1 | 1 << 24 | 2 << 25 | 1 << 27
-                           | 2 << 28)
-        out += struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
-        out += struct.pack("<IBBHQ", 15, 0x01, 0, 0, 0)
+        for offset, symbol in relocs:
+            out += struct.pack("<iI", offset,
+                               index[symbol] | 1 << 24 | 2 << 25
+                               | 1 << 27 | 2 << 28)
+        for name, n_type, n_sect, value in symbols:
+            out += struct.pack("<IBBHQ", strx[name], n_type, n_sect, 0,
+                               value)
         out += strtab
-        with self.assertRaisesRegex(LinkError, "out of BL/B range"):
-            link_object(bytes(out), 0, 0)
+        dylib, stats = link_object(bytes(out), 0x82001000, 0x82000000)
+        parsed = parse_dylib(dylib)
+        self.assertEqual(stats["trampolines"], 3)
+        self.assertEqual(stats["trampoline_islands"], 2)
+        self.assertLessEqual(stats["max_branch_delta"], 1 << 27)
+        dispatch = {g: t for g, _r, t in parsed["dispatch"]}
+        a_off, b_off = dispatch[0x82001000], dispatch[0x82002000]
+        # Island at 0 (2 trampolines) shifts A; island at B too.
+        dylib_text_off = parsed["segments"]["__TEXT"]["sections"][0]["offset"]
+        self.assertEqual(a_off, dylib_text_off + 32)
+        self.assertEqual(b_off, dylib_text_off + 32 + size - 8 + 16)
+
+        def trampoline_target(at):
+            adrp, add, br, brk = struct.unpack_from("<IIII", dylib, at)
+            self.assertEqual(adrp & 0x9F00001F, 0x90000010)  # adrp x16
+            imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            self.assertEqual(add & 0xFFC003FF, 0x91000210)   # add x16,x16
+            self.assertEqual(br, 0xD61F0200)                 # br x16
+            self.assertEqual(brk, 0xD4200000 | 0x361 << 5)
+            return (at & ~0xFFF) + imm * 4096 + ((add >> 10) & 0xFFF)
+
+        # A -> B and A -> external land on island-0 trampolines.
+        for site, want in ((a_off, b_off),):
+            word = word_at(dylib, site)
+            self.assertEqual(word >> 26, 0b100101)           # BL kept
+            self.assertEqual(trampoline_target(
+                site + branch_delta(word)), want)
+        word = word_at(dylib, a_off + 4)
+        stub = parsed["exports"]["_applex360_set_runtime_hooks"] + 40
+        self.assertEqual(trampoline_target(
+            a_off + 4 + branch_delta(word)), stub)
+        # B -> A lands on the island at B, target back at A.
+        word = word_at(dylib, b_off)
+        self.assertEqual(word >> 26, 0b100101)
+        self.assertEqual(trampoline_target(
+            b_off + branch_delta(word)), a_off)
 
 
 class TestImportsBin(unittest.TestCase):

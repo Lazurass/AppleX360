@@ -66,7 +66,7 @@ Native sub ABI: `void sub(ctx x0, base x1, uint32 target x2)`.
 The dylib has zero undefined symbols and exports exactly:
 
 - `applex360_title_info` — `{uint32 magic=0x41583336; uint32
-  version=1; uint32 entry; uint32 imageBase; uint32 dispatchCount;
+  version=2; uint32 entry; uint32 imageBase; uint32 dispatchCount;
   uint32 externalCount;}`. `entry`/`imageBase` must match the PE.
 - `applex360_dispatch_table` — `dispatchCount` entries
   `{uint32 guestAddr; uint32 reserved; uint64 textOffset;}` sorted
@@ -88,7 +88,7 @@ Header, 32 bytes:
 | offset | type | field |
 |---|---|---|
 | 0 | char[4] | magic `"AXIM"` |
-| 4 | u32 | version = 1 |
+| 4 | u32 | version = 2 |
 | 8 | u32 | count (≤ 65536) |
 | 12 | u32 | entrySize = 32 |
 | 16 | u32 | stringTableOffset (from file start) |

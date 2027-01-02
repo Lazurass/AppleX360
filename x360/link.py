@@ -21,6 +21,7 @@ Swift mirror: ``ios/Sources/AppleX360/GuestLinker.swift`` — same
 layout, same bytes for the same object.
 """
 
+import bisect
 import struct
 
 PAGE = 16384            # iOS arm64 page size; segments page-aligned
@@ -44,7 +45,13 @@ N_SECT = 0x0E
 BRANCH_RANGE = 1 << 27  # BL/B delta: -128MiB .. +128MiB-4
 
 TITLE_MAGIC = 0x41583336        # 'AX36'
-TITLE_VERSION = 1
+# Dispatch format version. v1: dispatch entry's second word was
+# reserved/0. v2 (beta-99 range dispatch): that word is
+# endGuestAddr (body end, 0 = wrapper). Mirrors AX360RT_TITLE_VERSION
+# in ax360rt.h / GuestLinker.titleVersion; the guest runtime rejects
+# any mismatch, so old/new runtime+dylib mixes fail loudly at boot
+# instead of silently losing range dispatch.
+TITLE_VERSION = 2
 IMPORTS_MAGIC = b"AXIM"        # guest runtime format
 IMPORTS_VERSION = 1
 
@@ -52,7 +59,8 @@ HOOKS = ("call_indirect", "trap", "external")   # slot order, fixed
 _HOOK_SYMBOL = {"_ppc_call_indirect": 0, "_ppc_trap": 1}
 
 # __DATA layout: 3 hook slots (u64 each), title_info (6 x u32),
-# then dispatch entries {u32 guestAddr, u32 reserved, u64 textOffset}.
+# then dispatch entries {u32 guestAddr, u32 endGuestAddr (body end
+# for range dispatch, 0 for wrappers), u64 textOffset}.
 HOOK_SLOTS_OFF = 0
 TITLE_INFO_OFF = 24
 DISPATCH_OFF = 48
@@ -310,6 +318,21 @@ def _veneer(pc, slot_addr):
                        BRK_HOOK)
 
 
+def _trampoline(pc, target):
+    """Long-branch island entry: adrp/add x16, br x16.
+
+    Preserves x0-x3 and x30 (BL callers keep their return address;
+    x16 is the AAPCS intra-procedure-call scratch register, already
+    used the same way by the hook veneers).  ADRP reach is +/-4GiB,
+    far beyond any guest text.  The trailing brk is unreachable
+    padding keeping every entry 16 bytes."""
+    return struct.pack("<IIII",
+                       _adrp(16, pc, target),
+                       _add_imm(16, 16, target & 0xFFF),
+                       0xD61F0200,              # br x16
+                       0xD4200000 | 0x361 << 5)  # brk #0x361
+
+
 def _setter(pc, slots_addr):
     """applex360_set_runtime_hooks(const void *hooks[3]): copy the 3
     pointers into __DATA slots.  Null hooks pointer traps loudly."""
@@ -430,7 +453,7 @@ def link_object(obj, entry, image_base):
     """Link arm64.o bytes -> (GuestCode.dylib bytes, stats dict).
 
     Raises LinkError loudly on a bad object, an unknown undefined
-    symbol, or any branch delta outside +/-128MiB.  Stats carry
+    symbol, or a branch no trampoline island can reach.  Stats carry
     dylib_bytes / dispatch_count / external_stubs / relocs_patched /
     max_branch_delta.  ``linked`` here means patched + parse-back
     verified only — not boot-proven, never playable."""
@@ -439,7 +462,17 @@ def link_object(obj, entry, image_base):
     defined = parsed["defined"]
 
     dispatch = {}                       # guest addr -> text offset
+    body_ends = {}                      # guest addr -> body end VA
     for name, offset in defined.items():
+        if name.startswith("_subend_") and len(name) == 25:
+            try:
+                start = int(name[8:16], 16)
+                end = int(name[17:25], 16)
+            except ValueError:
+                continue
+            if end > start:
+                body_ends[start] = max(end, body_ends.get(start, 0))
+            continue
         guest = _sub_guest_addr(name)
         if guest is None:
             continue                    # non-sub defined: reloc-only
@@ -462,13 +495,120 @@ def link_object(obj, entry, image_base):
             external.append(guest)
     external.sort()
 
-    # Layout.  Header+cmds, then __text (object text + veneers +
-    # setter + external stubs), page-aligned __DATA, __LINKEDIT trie.
+    # Long-branch trampoline islands (beta-100 regression): the
+    # per-body interior jump tables pushed Deadpool __text past
+    # the +/-128MiB BL/B reach, so far relocs can no longer patch
+    # direct -- the old linker refused and packaging silently fell
+    # back to export-only (no GuestCode.dylib).  Islands are
+    # inserted at defined-symbol boundaries only (body/wrapper
+    # starts): whole bodies shift uniformly, so intra-body local
+    # branches and jump-table s32 offsets stay valid, and dispatch
+    # offsets are remapped below.  A far reloc branches to the
+    # nearest island's trampoline for its target (adrp/add/br x16,
+    # LR preserved); in-range relocs still patch direct, so small
+    # objects link byte-identically to before.
+    stub_index = {guest: i for i, guest in enumerate(external)}
+    text_off = _align(32 + _align(24 + len(b"@rpath/GuestCode.dylib\x00"), 8)
+                      + 152 + 152 + 72 + 24 + 24 + 16, 16)
+    # text_off recomputed exactly in the layout below; the island
+    # iteration only needs relative distances, which the constant
+    # header shift does not change for internal targets and shifts
+    # uniformly for appended targets.
+    boundaries = sorted(set(defined.values()) | {len(text)})
+    islands = {}                        # boundary -> [target keys]
+    assignment = {}                     # reloc index -> (boundary, key)
+
+    def target_key(symbol):
+        if symbol in defined:
+            return ("def", symbol)
+        if symbol in _HOOK_SYMBOL:
+            return ("hook", symbol)
+        guest = _sub_guest_addr(symbol)
+        if guest is None or guest not in stub_index:
+            raise LinkError("reloc to unresolvable symbol %s" % symbol)
+        return ("ext", symbol)
+
+    def layout():
+        sizes = {b: 16 * len(keys) for b, keys in islands.items()}
+        prefix = []
+        total = 0
+        for b in boundaries:
+            prefix.append(total)        # island bytes before b
+            total += sizes.get(b, 0)
+        return sizes, prefix, total
+
+    def mapped(offset, prefix):
+        # Original text offset -> offset in island-inserted text.
+        # An island at exactly `offset` sits before the symbol/site
+        # there, so it counts in the shift.
+        i = bisect.bisect_right(boundaries, offset)
+        if i == 0:
+            return offset
+        b = boundaries[i - 1]
+        return offset + prefix[i - 1] + 16 * len(islands.get(b, ()))
+
+    def island_start(boundary, prefix):
+        i = bisect.bisect_left(boundaries, boundary)
+        return text_off + boundary + prefix[i]
+
+    def trampoline_vm(boundary, key, prefix):
+        return (island_start(boundary, prefix)
+                + 16 * islands[boundary].index(key))
+
+    for _round in range(64):
+        sizes, prefix, total_islands = layout()
+        veneer_off = text_off + len(text) + total_islands
+        stub_off = veneer_off + 100
+
+        def target_vm(key):
+            kind, symbol = key
+            if kind == "def":
+                return text_off + mapped(defined[symbol], prefix)
+            if kind == "hook":
+                return veneer_off + 20 * _HOOK_SYMBOL[symbol]
+            return stub_off + 4 * stub_index[_sub_guest_addr(symbol)]
+
+        changed = False
+        for i, (r_address, symbol) in enumerate(parsed["relocs"]):
+            key = target_key(symbol)
+            site = text_off + mapped(r_address, prefix)
+            delta = target_vm(key) - site
+            if -BRANCH_RANGE <= delta <= BRANCH_RANGE - 4:
+                continue
+            current = assignment.get(i)
+            if current is not None:
+                t_delta = trampoline_vm(current[0], current[1],
+                                        prefix) - site
+                if -BRANCH_RANGE <= t_delta <= BRANCH_RANGE - 4:
+                    continue
+            # Nearest defined-symbol boundary to the site.
+            j = bisect.bisect_left(boundaries, r_address)
+            candidates = [boundaries[k] for k in (j - 1, j)
+                          if 0 <= k < len(boundaries)]
+            boundary = min(candidates,
+                           key=lambda b: (abs(b - r_address), b))
+            keys = islands.setdefault(boundary, [])
+            if key not in keys:
+                keys.append(key)
+                changed = True
+            if assignment.get(i) != (boundary, key):
+                assignment[i] = (boundary, key)
+                changed = True
+        if not changed:
+            break
+    else:
+        raise LinkError("trampoline island layout did not converge")
+    sizes, prefix, total_islands = layout()
+    trampoline_count = sum(len(keys) for keys in islands.values())
+
+    # Layout.  Header+cmds, then __text (object text + islands +
+    # veneers + setter + external stubs), page-aligned __DATA,
+    # __LINKEDIT trie.
     id_name = b"@rpath/GuestCode.dylib\x00"
     id_cmdsize = _align(24 + len(id_name), 8)
     sizeofcmds = 152 + 152 + 72 + id_cmdsize + 24 + 24 + 16
     text_off = _align(32 + sizeofcmds, 16)
-    veneer_off = text_off + len(text)           # file/vm offset of veneers
+    veneer_off = text_off + len(text) + total_islands
     setter_off = veneer_off + 3 * 20
     stub_off = setter_off + 40
     text_end = stub_off + 4 * len(external)
@@ -485,24 +625,44 @@ def link_object(obj, entry, image_base):
     linkedit_off = data_vmaddr + data_vmsize    # fileoff == vmaddr here
     dylib_size = linkedit_off + len(trie)
 
-    # Patch every BRANCH26.  Targets are vm offsets (vmaddr base 0);
-    # object text sits at text_off, so internal deltas are unchanged
-    # and veneer/stub deltas include the header shift.
-    stub_index = {guest: i for i, guest in enumerate(external)}
+    def final_target_vm(key):
+        kind, symbol = key
+        if kind == "def":
+            return text_off + mapped(defined[symbol], prefix)
+        if kind == "hook":
+            return veneer_off + 20 * _HOOK_SYMBOL[symbol]
+        return stub_off + 4 * stub_index[_sub_guest_addr(symbol)]
+
+    # Build island-inserted text, then patch every BRANCH26 at its
+    # mapped offset (direct when in range, else via its assigned
+    # trampoline).  Targets are vm offsets (vmaddr base 0).
+    linked_text = bytearray()
+    previous = 0
+    for boundary in boundaries:
+        linked_text += text[previous:boundary]
+        for index, key in enumerate(islands.get(boundary, ())):
+            pc = island_start(boundary, prefix) + 16 * index
+            linked_text += _trampoline(pc, final_target_vm(key))
+        previous = boundary
+    linked_text += text[previous:]
+    assert len(linked_text) == len(text) + total_islands
     max_delta = 0
     patched = 0
-    for r_address, symbol in parsed["relocs"]:
-        pc = text_off + r_address
-        if symbol in defined:
-            target = text_off + defined[symbol]
-        elif symbol in _HOOK_SYMBOL:
-            target = veneer_off + 20 * _HOOK_SYMBOL[symbol]
-        else:
-            guest = _sub_guest_addr(symbol)
-            if guest is None or guest not in stub_index:
-                raise LinkError("reloc to unresolvable symbol %s" % symbol)
-            target = stub_off + 4 * stub_index[guest]
-        word = struct.unpack_from("<I", text, r_address)[0]
+    for i, (r_address, symbol) in enumerate(parsed["relocs"]):
+        key = target_key(symbol)
+        site_off = mapped(r_address, prefix)
+        pc = text_off + site_off
+        target = final_target_vm(key)
+        if not -BRANCH_RANGE <= target - pc <= BRANCH_RANGE - 4:
+            current = assignment.get(i)
+            if current is None:
+                raise LinkError(
+                    "reloc at __text+%d to %s: delta %d out of BL/B "
+                    "range +/-%d and no trampoline island assigned "
+                    "-- refusing to link"
+                    % (r_address, symbol, target - pc, BRANCH_RANGE))
+            target = trampoline_vm(current[0], current[1], prefix)
+        word = struct.unpack_from("<I", linked_text, site_off)[0]
         if word >> 26 not in (0b000101, 0b100101):   # B / BL only
             raise LinkError(
                 "reloc at __text+%d patches non-branch word 0x%08x"
@@ -513,14 +673,15 @@ def link_object(obj, entry, image_base):
         except LinkError:
             raise LinkError(
                 "reloc at __text+%d to %s: delta %d out of BL/B range "
-                "+/-%d — refusing to link"
+                "+/-%d even via trampoline island -- refusing to link"
                 % (r_address, symbol, delta, BRANCH_RANGE))
-        struct.pack_into("<I", text, r_address, new_word)
+        struct.pack_into("<I", linked_text, site_off, new_word)
         max_delta = max(max_delta, abs(delta))
         patched += 1
     if patched != len(parsed["relocs"]):
         raise LinkError("patched %d of %d relocs"
                         % (patched, len(parsed["relocs"])))
+    text = linked_text
 
     # Appended __text: hook veneers, setter, external stubs (tail B
     # to the external veneer; x2 already holds the guest address
@@ -543,7 +704,8 @@ def link_object(obj, entry, image_base):
                      image_base & 0xFFFFFFFF, len(dispatch), len(external))
     for i, guest in enumerate(sorted(dispatch)):
         struct.pack_into("<IIQ", data, DISPATCH_OFF + DISPATCH_ENTRY * i,
-                         guest, 0, text_off + dispatch[guest])
+                         guest, body_ends.get(guest, 0),
+                         text_off + mapped(dispatch[guest], prefix))
 
     out = bytearray()
     # mach_header_64: MH_DYLIB, NOUNDEFS|DYLDLINK|TWOLEVEL.
@@ -598,9 +760,13 @@ def link_object(obj, entry, image_base):
     stats = {
         "dylib_bytes": len(out),
         "dispatch_count": len(dispatch),
+        "range_bodies": sum(1 for guest in dispatch
+                            if body_ends.get(guest, 0) > guest),
         "external_stubs": len(external),
         "relocs_patched": patched,
         "max_branch_delta": max_delta,
+        "trampolines": trampoline_count,
+        "trampoline_islands": len(islands),
         "text_bytes": len(text),
         "entry": entry & 0xFFFFFFFF,
         "image_base": image_base & 0xFFFFFFFF,
@@ -706,14 +872,24 @@ def parse_dylib(data):
     dispatch = []
     table = exports["_applex360_dispatch_table"]
     for i in range(title[4]):
-        guest, reserved, text_offset = struct.unpack(
+        guest, end, text_offset = struct.unpack(
             "<IIQ", data_at(table + DISPATCH_ENTRY * i, DISPATCH_ENTRY))
-        dispatch.append((guest, reserved, text_offset))
-    guests = [guest for guest, _r, _t in dispatch]
+        dispatch.append((guest, end, text_offset))
+    guests = [guest for guest, _e, _t in dispatch]
     if guests != sorted(guests) or len(set(guests)) != len(guests):
         raise LinkError("dispatch table not strictly sorted")
     text_seg = segments["__TEXT"]
-    for guest, _reserved, text_offset in dispatch:
+    range_bodies = 0
+    for guest, end, text_offset in dispatch:
+        # Format v2 endGuestAddr: 0 = wrapper, else the 4-aligned
+        # body end past guestAddr (range dispatch). Anything else
+        # is a corrupt/skewed table, never silently tolerated.
+        if end != 0 and (end <= guest or end % 4):
+            raise LinkError(
+                "dispatch 0x%08x bad endGuestAddr 0x%08x (must be 0 "
+                "or 4-aligned past guestAddr)" % (guest, end))
+        if end > guest:
+            range_bodies += 1
         if not text_seg["vmaddr"] <= text_offset < \
                 text_seg["vmaddr"] + text_seg["vmsize"]:
             raise LinkError("dispatch 0x%08x textOffset outside __TEXT"
@@ -727,6 +903,7 @@ def parse_dylib(data):
                        "dispatch_count": title[4],
                        "external_count": title[5]},
         "dispatch": dispatch, "hook_slots": hooks,
+        "range_bodies": range_bodies,
     }
 
 
@@ -745,6 +922,12 @@ def verify_dylib(data, stats=None):
         if title["entry"] != stats["entry"] or \
                 title["image_base"] != stats["image_base"]:
             raise LinkError("title_info entry/imageBase mismatch")
+        if "range_bodies" in stats and \
+                parsed["range_bodies"] != stats["range_bodies"]:
+            raise LinkError("range_bodies mismatch: parse-back %d "
+                            "!= linked %d"
+                            % (parsed["range_bodies"],
+                               stats["range_bodies"]))
     return parsed
 
 
@@ -863,9 +1046,11 @@ if __name__ == "__main__":
         sys.exit("[link] FAILED: %s" % exc)
     with open(sys.argv[2], "wb") as fh:
         fh.write(dylib)
-    print("[link] GuestCode.dylib %d bytes, dispatch %d, external "
+    print("[link] GuestCode.dylib %d bytes, dispatch %d "
+          "(range_bodies=%d), external "
           "stubs %d, relocs patched %d, max branch delta %d — linked, "
           "not boot-proven, playable:false"
           % (stats["dylib_bytes"], stats["dispatch_count"],
+             stats["range_bodies"],
              stats["external_stubs"], stats["relocs_patched"],
              stats["max_branch_delta"]))
