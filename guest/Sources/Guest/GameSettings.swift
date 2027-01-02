@@ -16,6 +16,7 @@ struct GameSettings: Codable, Equatable {
     var touchOpacity: Double = 0.55
     var touchEnabled: Bool = true
     var controlScale: Double = 1.0      // touch control size 0.7 ... 1.5
+    var showFPS: Bool = true            // measured FPS counter overlay
     /// Button centre offsets (points) from default layout, by button id.
     var buttonOffsets: [String: [Double]] = [:]
 
@@ -24,7 +25,7 @@ struct GameSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case resolutionScale, fpsCap, msaa, textureFiltering
         case upscaleFilter, aspectMode
-        case touchOpacity, touchEnabled, controlScale, buttonOffsets
+        case touchOpacity, touchEnabled, controlScale, buttonOffsets, showFPS
     }
 
     /// Backward-compatible decode: every field is optional in the
@@ -53,6 +54,8 @@ struct GameSettings: Codable, Equatable {
             Double.self, forKey: .controlScale) ?? 1.0
         buttonOffsets = try container.decodeIfPresent(
             [String: [Double]].self, forKey: .buttonOffsets) ?? [:]
+        showFPS = try container.decodeIfPresent(
+            Bool.self, forKey: .showFPS) ?? true
     }
 
     static func load(titleID: String) -> GameSettings {

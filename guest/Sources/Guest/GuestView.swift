@@ -1,11 +1,20 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Guest shell: Play start screen over the Metal EDRAM view
-/// (cached color+depth target, blend/depth state, ordered
-/// draws/resolves, frontbuffer) + Xbox 360 touch overlay with a
-/// drag-to-move layout editor + graphics settings sheet. Never
-/// pretends a game is running: Play boots bring-up code and the
-/// status line stays honest (playable:false).
+/// Guest shell: NXNative-style startup (locked 2027-01-02 from
+/// Lazura's reference video) — landscape, left game icon + title
+/// + version + big blue Play, right scrolling settings list
+/// editable BEFORE Play and persisted per game; after Play, Xbox
+/// 360 touch overlay + measured FPS counter + Preparing shaders
+/// pill over the Metal EDRAM view. Never pretends a game is
+/// running: Play boots bring-up code and the status line stays
+/// honest (playable:false).
 struct GuestView: View {
     let titleID: String
     let gameTitle: String
@@ -15,6 +24,8 @@ struct GuestView: View {
     @State private var bootStatus = GuestBoot.status
     @State private var editingLayout = false
     @State private var hasStarted = false
+    @State private var preparingShaders = false
+    @StateObject private var frameCounter = FrameCounter()
     /// Offset each control had when its current layout drag began,
     /// so repeated drags accumulate instead of snapping back.
     @State private var dragStartOffsets: [String: [Double]] = [:]
@@ -36,7 +47,7 @@ struct GuestView: View {
             ZStack {
                 MetalGuestView(settings: settings)
                     .ignoresSafeArea()
-                if settings.touchEnabled || editingLayout {
+                if hasStarted && settings.touchEnabled || editingLayout {
                     touchOverlay(size: geo.size)
                         .opacity(editingLayout ? 1.0
                                                : settings.touchOpacity)
@@ -48,7 +59,15 @@ struct GuestView: View {
                 } else {
                     statusPill
                 }
-                if !editingLayout {
+                if hasStarted && settings.showFPS && !editingLayout {
+                    fpsPill
+                }
+                if preparingShaders && hasStarted && !editingLayout
+                    && !bootStatus.hasPrefix("STOP")
+                    && !bootStatus.hasPrefix("CRASH") {
+                    preparingPill
+                }
+                if hasStarted && !editingLayout {
                     VStack {
                     HStack(spacing: 10) {
                         Spacer()
@@ -71,6 +90,10 @@ struct GuestView: View {
         .sheet(isPresented: $showSettings) {
             settingsSheet
         }
+        .onChange(of: settings) { _, _ in
+            settings.save(titleID: titleID)
+        }
+        .onDisappear { frameCounter.stop() }
         .task {
             // Boot runs detached; surface its STOP/result line
             // without needing another tap.
@@ -158,69 +181,119 @@ struct GuestView: View {
 
     // MARK: Start screen / layout editor
 
+    /// NXNative-style startup: left identity + Play, right
+    /// settings list editable before Play (persisted per game
+    /// on every change via onChange in body).
     private var startScreen: some View {
-        VStack(spacing: 12) {
-            Text(gameTitle)
-                .font(.largeTitle.bold()).foregroundStyle(.white)
-            Text(bootStatus)
-                .font(.footnote).foregroundStyle(.gray)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
-            Button {
-                hasStarted = true
-                bootStatus = GuestBoot.start()
-            } label: {
-                Label("Play", systemImage: "play.fill")
-                    .font(.title3.bold())
-                    .padding(.horizontal, 44).padding(.vertical, 12)
-            }
-            .background(Color.green, in: Capsule())
-            .foregroundStyle(.black)
-            Button {
-                showSettings = true
-            } label: {
-                Label("Graphics", systemImage: "slider.horizontal.3")
-                    .font(.footnote.bold())
-                    .padding(.horizontal, 20).padding(.vertical, 9)
-            }
-            .background(Color.white.opacity(0.16), in: Capsule())
-            .foregroundStyle(.white)
-            Text(graphicsSummary)
-                .font(.caption).foregroundStyle(.gray)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
-            HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 0) {
+            VStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 22)
+                        .fill(LinearGradient(
+                            colors: [Color.green.opacity(0.9), .black],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing))
+                        .frame(width: 92, height: 92)
+                    Image(systemName: "apple.logo")
+                        .font(.system(size: 52)).foregroundStyle(.white)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 18, weight: .black))
+                        .foregroundStyle(.white)
+                        .offset(y: 10)
+                }
+                Text(gameTitle)
+                    .font(.title.bold()).foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                Text("Version \(guestVersion) · Title \(titleID)")
+                    .font(.caption).foregroundStyle(.gray)
+                Text(bootStatus)
+                    .font(.caption2).foregroundStyle(.gray)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(4)
+                Button {
+                    hasStarted = true
+                    preparingShaders = true
+                    frameCounter.start()
+                    bootStatus = GuestBoot.start()
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 8_000_000_000)
+                        preparingShaders = false
+                    }
+                } label: {
+                    Label("Play", systemImage: "play.fill")
+                        .font(.title3.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                }
+                .background(Color.blue, in: RoundedRectangle(cornerRadius: 14))
+                .foregroundStyle(.white)
                 Button {
                     enterLayoutEditor()
                 } label: {
-                    Label("Edit layout",
-                          systemImage: "hand.draw.fill")
+                    Label("Edit layout", systemImage: "hand.draw.fill")
                         .font(.footnote.bold())
-                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
                 }
-                .background(Color.white.opacity(0.16), in: Capsule())
+                .background(Color.white.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 14))
                 .foregroundStyle(.white)
-                Button {
-                    showSettings = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape.fill")
-                        .font(.footnote.bold())
-                        .padding(.horizontal, 16).padding(.vertical, 9)
+                if let name = ControllerInput.connectedName {
+                    Text("Controller: \(name)")
+                        .font(.caption).foregroundStyle(.green)
+                        .lineLimit(1)
                 }
-                .background(Color.white.opacity(0.16), in: Capsule())
-                .foregroundStyle(.white)
+                Spacer(minLength: 0)
             }
-            if let name = ControllerInput.connectedName {
-                Text("Controller: \(name)")
-                    .font(.footnote).foregroundStyle(.green)
-            }
+            .padding(20)
+            .frame(width: 300)
+            Divider().overlay(Color.white.opacity(0.12))
+            settingsForm
+                .scrollContentBackground(.hidden)
         }
-        .padding(24)
-        .background(Color.black.opacity(0.55),
-                    in: RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24)
-            .stroke(Color.white.opacity(0.18)))
-        .padding(.horizontal, 24)
+        .background(Color.black.opacity(0.88))
+        .ignoresSafeArea()
+    }
+
+    private var guestVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? "0.1.0"
+    }
+
+    private var fpsPill: some View {
+        VStack {
+            HStack {
+                Text("\(frameCounter.fps) FPS")
+                    .font(.caption.bold()).monospacedDigit()
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                Spacer()
+            }
+            Spacer()
+        }
+        .padding(12)
+    }
+
+    private var preparingPill: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 10) {
+                ProgressView().tint(.white)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Preparing shaders…")
+                        .font(.footnote.bold()).foregroundStyle(.white)
+                    Text(bootStatus)
+                        .font(.caption2).foregroundStyle(.gray)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .background(Color.black.opacity(0.65), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.18)))
+            .padding(.bottom, 54)
+        }
     }
 
     /// Bottom bar, so it never covers the Back / Guide / Start
@@ -520,11 +593,66 @@ struct GuestView: View {
         .position(base)
     }
 
+    // MARK: Startup info rows (real values, never invented)
+
+    private var memoryAvailableText: String {
+        let fmt = ByteCountFormatter()
+        fmt.countStyle = .memory
+        #if canImport(UIKit)
+        let available = os_proc_available_memory()
+        if available > 0 {
+            return fmt.string(fromByteCount: Int64(available))
+        }
+        #endif
+        return fmt.string(
+            fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory))
+            + " total"
+    }
+
+    private var freeStorageText: String {
+        let attrs = try? FileManager.default.attributesOfFileSystem(
+            forPath: NSHomeDirectory())
+        let free = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        let fmt = ByteCountFormatter()
+        fmt.countStyle = .file
+        return fmt.string(fromByteCount: free)
+    }
+
+    private var gameDataText: String {
+        let url = Bundle.main.bundleURL
+            .appendingPathComponent("GameData")
+        return FileManager.default.fileExists(atPath: url.path)
+            ? "Packaged in bundle" : "Not packaged"
+    }
+
+    private var savesText: String {
+        guard let docs = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first
+        else { return "Documents/GameSave" }
+        let dir = docs.appendingPathComponent("GameSave")
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            atPath: dir.path), !items.isEmpty
+        else { return "No saves yet" }
+        return "\(items.count) item(s) in Documents/GameSave"
+    }
+
     // MARK: Settings
 
     private var settingsSheet: some View {
         NavigationStack {
-            Form {
+            settingsForm
+        }
+        .onDisappear {
+            // Swipe-dismiss saves too, not just Done.
+            settings.save(titleID: titleID)
+        }
+    }
+
+    /// The one settings list: right panel on the startup screen
+    /// (editable before Play) and the in-game sheet share it, so
+    /// the two can never drift.
+    private var settingsForm: some View {
+        Form {
                 Section {
                     ForEach(["Performance", "Balanced",
                              "Quality", "Ultra"], id: \.self) { name in
@@ -624,6 +752,33 @@ struct GuestView: View {
                         settings.save(titleID: titleID)
                     }
                 }
+                Section("Performance") {
+                    Toggle("FPS counter", isOn: $settings.showFPS)
+                    LabeledContent("Memory available",
+                                   value: memoryAvailableText)
+                    LabeledContent("Free storage", value: freeStorageText)
+                }
+                Section("Game") {
+                    LabeledContent("Title ID", value: titleID)
+                    LabeledContent("Game data", value: gameDataText)
+                    LabeledContent("Saves", value: savesText)
+                    Text("Saves live in Documents/GameSave "
+                         + "(Files app). Game data is read-only "
+                         + "in the bundle; nothing is uploaded.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    Button("Reset defaults", role: .destructive) {
+                        let offsets = settings.buttonOffsets
+                        settings = GameSettings()
+                        settings.buttonOffsets = offsets
+                        settings.save(titleID: titleID)
+                    }
+                } footer: {
+                    Text("Resets graphics/performance/touch for "
+                         + "this game. Your control layout is kept; "
+                         + "use Reset layout above to clear that.")
+                }
                 Section("About") {
                     Text("Per-game settings for title \(titleID). "
                          + "Graphics options apply to the Metal "
@@ -633,8 +788,8 @@ struct GuestView: View {
                          + "playable:false until a game actually runs.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            }
-            .navigationTitle("Graphics & Settings")
+        }
+        .navigationTitle("Graphics & Settings")
             .toolbar {
                 Button("Done") {
                     settings.save(titleID: titleID)
@@ -642,9 +797,44 @@ struct GuestView: View {
                 }
             }
         }
-        .onDisappear {
-            // Swipe-dismiss saves too, not just Done.
-            settings.save(titleID: titleID)
+    }
+
+/// Measured display FPS (CADisplayLink), shown after Play.
+/// This counts real presented frames — it is not the FPS cap
+/// setting dressed up as a measurement.
+final class FrameCounter: NSObject, ObservableObject {
+    @Published private(set) var fps = 0
+    #if canImport(UIKit)
+    private var link: CADisplayLink?
+    private var frames = 0
+    private var lastTick: CFTimeInterval = 0
+
+    func start() {
+        guard link == nil else { return }
+        let displayLink = CADisplayLink(
+            target: self, selector: #selector(tick(_:)))
+        displayLink.add(to: .main, forMode: .common)
+        link = displayLink
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        fps = 0
+    }
+
+    @objc private func tick(_ displayLink: CADisplayLink) {
+        if lastTick == 0 { lastTick = displayLink.timestamp }
+        frames += 1
+        let elapsed = displayLink.timestamp - lastTick
+        if elapsed >= 1.0 {
+            fps = Int((Double(frames) / elapsed).rounded())
+            frames = 0
+            lastTick = displayLink.timestamp
         }
     }
+    #else
+    func start() {}
+    func stop() {}
+    #endif
 }
