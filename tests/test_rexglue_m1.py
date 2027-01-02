@@ -40,7 +40,9 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn('sdk_version = "0.13.1"', text)  # pin guard
         self.assertIn("--branch v0.13.1", text)        # verified tag
         self.assertIn("codegen manifest.toml", text)   # real CLI form
-        self.assertIn("--preset mac-arm64", text)      # tool build
+        self.assertIn("rexglue-sdk-0.13.1-mac-arm64.zip", text)  # prebuilt tool
+        self.assertNotIn("--preset mac-arm64", text)  # needs Vulkan SDK
+        self.assertIn("run_logged", text)              # annotation tails
         self.assertIn("rexgpu-xenos-vulkan", text)     # runtime targets
         self.assertIn("MoltenVK-ios.tar", text)        # verified asset
         self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", text)
