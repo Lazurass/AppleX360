@@ -1,15 +1,15 @@
 # AppleX360 own patch against ReXGlue v0.13.1 runtime
 # (0834472ee354e10b90555019c89a921dc14369f0, BSD-3-Clause, upstream
 # copyright/license retained; see rexglue/NOTICES.md).
-# Why: thirdparty/CMakeLists.txt APPLE branch find_file(libMoltenVK.dylib
-# REQUIRED) assumes the macOS Vulkan SDK. iOS (APPLE true) has no SDK
-# and no dylib; private CI supplies the static ios-arm64 libMoltenVK.a
-# from MoltenVK-ios.tar via -DREXGLUE_IOS_MOLTENVK_LIBRARY (env fallback).
-# Expose it as imported Vulkan::MoltenVK, skip macOS loader staging and
-# dylib install rules on iOS. Guest app links the same archive directly.
-# Status: derived from actual v0.13.1 source 2027-01-02 (private run
-# #26 configure failure at thirdparty/CMakeLists.txt:205),
-# git apply --check verified against pristine v0.13.1 + patch 0001.
+# Why: thirdparty APPLE branch find_file(libMoltenVK.dylib REQUIRED)
+# assumes macOS Vulkan SDK. iOS: Vulkan::MoltenVK is INTERFACE-only
+# placeholder (GPT review: static .a must not link AND dynamic
+# framework dlopen = duplicate impl; upstream comment: no Vulkan
+# implementation is linked into rexglue itself). Runtime dlopens
+# embedded Frameworks/MoltenVK.framework/MoltenVK (patch 0004).
+# Static slice path still required as configure proof of tar layout.
+# git apply --check verified pristine v0.13.1 + patch 0001.
+#
 diff --git a/cmake/rexglue_install.cmake b/cmake/rexglue_install.cmake
 index 03c78d2..6670f0d 100644
 --- a/cmake/rexglue_install.cmake
@@ -39,7 +39,7 @@ index 3ebd7b9..edc504a 100644
    endif ()
  
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
-index e90cd21..aeeeb92 100644
+index e90cd21..16a224f 100644
 --- a/thirdparty/CMakeLists.txt
 +++ b/thirdparty/CMakeLists.txt
 @@ -201,7 +201,33 @@ target_include_directories(
@@ -65,9 +65,9 @@ index e90cd21..aeeeb92 100644
 +      "got '${REXGLUE_IOS_MOLTENVK_LIBRARY}'")
 +  endif ()
 +  if (NOT TARGET Vulkan::MoltenVK)
-+    add_library(Vulkan::MoltenVK STATIC IMPORTED GLOBAL)
-+    set_target_properties(Vulkan::MoltenVK PROPERTIES
-+      IMPORTED_LOCATION "${REXGLUE_IOS_MOLTENVK_LIBRARY}")
++    add_library(Vulkan::MoltenVK INTERFACE IMPORTED GLOBAL)
++    # INTERFACE only: runtime dlopens embedded MoltenVK.framework;
++    # static archive must NOT also link (duplicate Vulkan impl).
 +    target_link_libraries(Vulkan::MoltenVK INTERFACE
 +      "-framework Metal" "-framework QuartzCore" "-framework Foundation"
 +      "-framework IOSurface")

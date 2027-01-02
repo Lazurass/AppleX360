@@ -121,7 +121,14 @@ def generate(info: dict, pe_data: bytes | None, pins: dict | None = None) -> dic
         known = {a for a, _ in funcs}
         cand = pe.branch_targets() | pe.data_pointers()
         manual = sorted(c for c in cand if c not in known)
-        report.update(pdata_functions=len(funcs), manual_candidates=len(manual),
+        # Confidence categories (GPT): .pdata = verified boundary;
+        # branch/data-pointer = candidate, NEVER silently trusted;
+        # pin/manual = human-confirmed. Candidates go to
+        # [entrypoint.functions] only as candidates, flagged here.
+        report.update(confidence={"verified_pdata": len(funcs),
+                                  "candidate_branch_or_pointer": len(manual),
+                                  "manual_pin": bool(pin)},
+                      pdata_functions=len(funcs), manual_candidates=len(manual),
                       skipped=skipped[:20], image_base=hex(pe.image_base),
                       entry_point=hex(pe.image_base + pe.entry_rva))
         for name, word in (("setjmp", SETJMP_WORD), ("longjmp", LONGJMP_WORD)):
@@ -151,7 +158,9 @@ def generate(info: dict, pe_data: bytes | None, pins: dict | None = None) -> dic
     if setjmp: lines.append(f"setjmp_address = {setjmp:#010x}")
     if longjmp: lines.append(f"longjmp_address = {longjmp:#010x}")
     if manual:
-        lines += ['', '[entrypoint.functions]']
+        lines += ['', '# candidate boundaries (branch/pointer discovery,',
+                  '# not verified; see profile report.confidence)',
+                  '[entrypoint.functions]']
         lines += [f"{a:#010x} = {{}}" for a in manual]
     manifest = "\n".join(lines) + "\n"
     profile = {"title_id": title_id, "xex_sha256": sha, "name": name,

@@ -93,6 +93,9 @@ struct GuestView: View {
         .onChange(of: settings) { _, _ in
             settings.save(titleID: titleID)
         }
+        .onChange(of: pad) { _, newPad in
+            InputBridge.publishTouch(newPad)
+        }
         .onDisappear { frameCounter.stop() }
         .task {
             // Boot runs detached; surface its STOP/result line
@@ -108,6 +111,7 @@ struct GuestView: View {
     private func enterLayoutEditor() {
         // No stuck buttons/triggers/sticks carried into edit mode.
         pad = PadState()
+        InputBridge.releaseAll()
         dragStartOffsets = [:]
         editingLayout = true
     }
