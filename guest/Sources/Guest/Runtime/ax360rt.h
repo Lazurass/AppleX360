@@ -41,6 +41,12 @@
 #include <string.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/mman.h>
+
+/* Darwin spells it MAP_ANON; Linux MAP_ANONYMOUS. */
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 #ifdef __cplusplus
 extern "C" {
