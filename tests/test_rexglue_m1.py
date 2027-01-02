@@ -118,3 +118,18 @@ class TestDriverAndPatches(unittest.TestCase):
         self.assertIn('apply --reverse --check "$p"', s)
         self.assertNotIn('apply --check "../../$p"', s)
         self.assertNotIn('apply "../../$p"', s)
+    def test_own_ios_moltenvk_static_patch(self):
+        # Run #26: configure died at thirdparty/CMakeLists.txt:205
+        # find_file(libMoltenVK.dylib REQUIRED) — iOS has only the
+        # static libMoltenVK.a. Patch 0002 adds the iOS branch.
+        p = ROOT / "rexglue/patches/0002-ios-moltenvk-static.patch"
+        self.assertTrue(p.exists())
+        t = p.read_text()
+        self.assertIn("BSD-3", t)
+        self.assertIn("0834472ee354e10b90555019c89a921dc14369f0", t)
+        self.assertIn('CMAKE_SYSTEM_NAME STREQUAL "iOS"', t)
+        self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", t)
+        self.assertIn("add_library(Vulkan::MoltenVK STATIC IMPORTED", t)
+        self.assertIn("git apply --check verified", t)
+        # Real v0.13.1 context, not invented.
+        self.assertIn("_moltenvk_dylib libMoltenVK.dylib", t)

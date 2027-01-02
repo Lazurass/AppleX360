@@ -200,7 +200,7 @@ done
 IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 # Verified recipe flags (no iOS preset/toolchain file at v0.13.1):
 # tests/Tracy off, bundle off, SDK libiconv, MoltenVK cache var
-# (presumably added by runtime patch 0002; unverified upstream).
+# (added by our runtime patch 0002-ios-moltenvk-static; run #26).
 run_logged "runtime iOS configure" cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \

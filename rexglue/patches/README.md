@@ -18,6 +18,9 @@ readback-size-limit, idle-yield-sleep, guest-memory-uploads,
 pause-gpu-while-inactive, resolve-to-texture, no-placeholder-pipelines,
 reset-gpu-ring, memexport-readback, stream-large-packages.
 Ours so far: 0001-ios-platform (ios-runtime-build subset, regenerated
-against v0.13.1 0834472, git apply --check verified 2027-01-02).
+against v0.13.1 0834472, git apply --check verified 2027-01-02);
+0002-ios-moltenvk-static (static libMoltenVK.a via
+REXGLUE_IOS_MOLTENVK_LIBRARY, no macOS Vulkan SDK dylib; run #26
+configure failure, apply-verified after 0001 on pristine v0.13.1).
 Rest: re-derive one by one in private CI as build errors surface;
 minimal Metal-only subset unverified. playable:false.
