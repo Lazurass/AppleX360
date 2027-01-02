@@ -25,4 +25,7 @@ configure failure, apply-verified after 0001 on pristine v0.13.1);
 0003-ios-mach-vm-region (REX_PLATFORM_IOS + vm_region_64; run #27
 mach_vm.h/mach_vm_region macOS-only, apply-verified after 0001+0002).
 Rest: re-derive one by one in private CI as build errors surface;
-minimal Metal-only subset unverified. playable:false.
+0004-ios-vulkan-moltenvk-loader (first iOS loader candidate =
+Frameworks/libMoltenVK.dylib dynamic MoltenVK; Claude pivot
+2027-01-02 rexgpu-xenos-vulkan+MoltenVK, XeniOS/metal-glue removed,
+apply-verified after 0001+0002+0003). playable:false.

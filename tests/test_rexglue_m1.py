@@ -54,7 +54,12 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", text)
         self.assertIn("libiconv.tbd", text)
         self.assertIn("rexglue/guest-app", text)       # own guest CMake
-        self.assertIn("rexglue/metal-glue", text)      # own glue
+        self.assertNotIn("METAL_DRIVER", text)  # Claude pivot
+        self.assertNotIn("metal-glue", text)
+        self.assertIn("out/ios-arm64", text)  # REX_OUTPUT_DIR
+        self.assertIn("librexgpu-xenos-vulkan.dylib", text)
+        self.assertIn("install_name_tool -id @rpath/libMoltenVK.dylib", text)
+        self.assertIn("otool -L", text)
         self.assertNotIn("--manifest", text)           # old guessed CLI gone
 
     def test_template_is_private_and_game_free(self):
@@ -82,21 +87,6 @@ if __name__ == "__main__":
     unittest.main()
 
 class TestDriverAndPatches(unittest.TestCase):
-    def test_driver_script_pin_and_loud(self):
-        s = (ROOT / "tools/build_xenios_driver.sh").read_text()
-        self.assertIn("0761cac73829cbb7dc2b85ba4060fe01e6d4bb27", s)
-        self.assertIn("librexgpu-xenos-metal.dylib", s)
-        self.assertIn("fail ", s)
-        self.assertIn("build_xenios_driver.sh",
-                      (ROOT / "tools/rexglue_codegen.sh").read_text())
-        # Pin is off default-branch history: both scripts must fetch the
-        # exact SHA, not clone+checkout (private run #19 failure).
-        for name in ("tools/build_xenios_driver.sh",
-                     "tools/rexglue_codegen.sh"):
-            t = (ROOT / name).read_text()
-            self.assertIn("fetch --depth 1 origin", t, name)
-            self.assertNotIn("git clone https://github.com/xenios-jp/XeniOS",
-                             t, name)
     def test_own_ios_platform_patch(self):
         p = ROOT / "rexglue/patches/0001-ios-platform.patch"
         self.assertTrue(p.exists())
@@ -155,18 +145,34 @@ class TestDriverAndPatches(unittest.TestCase):
         self.assertIn("FAILED:|error:", s)
         self.assertIn("grep -B2 -A6", s)
 
-class TestXeniosSlang(unittest.TestCase):
-    def test_driver_fetches_slang_and_logs(self):
-        # Run #28: runtime passed, XeniOS host configure failed, no
-        # cause in annotations. XeniOS configure FATALs without
-        # slangc (XeniaHelpers.cmake); driver must fetch pinned
-        # Slang first and surface CMake errors as annotations.
-        s = (ROOT / "tools/build_xenios_driver.sh").read_text()
-        self.assertIn("xenia-build.py slang", s)
-        self.assertIn(".slang/*/bin/slangc", s)
-        self.assertIn("run_logged", s)
-        self.assertIn("CMake Error", s)
-        # Codegen must not swallow driver ::error:: via $(...).
-        c = (ROOT / "tools/rexglue_codegen.sh").read_text()
-        self.assertIn("xenios-driver.err", c)
-        self.assertNotIn("build_xenios_driver.sh build/toolchain/XeniOS | tail", c)
+
+class TestVulkanPivot(unittest.TestCase):
+    def test_guest_cmake_and_main(self):
+        c = (ROOT / "rexglue/guest-app/CMakeLists.txt").read_text()
+        for s in ('add_subdirectory("${REXSDK_DIR}" rexglue-sdk)',
+                  'include("${GENERATED_DIR}/sources.cmake")',
+                  "add_library(gen OBJECT ${GENERATED_SOURCES})",
+                  "target_link_libraries(gen PRIVATE rex::sdk)",
+                  "rexglue_apply_target_settings(gen)",
+                  "rexglue_apply_recomp_settings(gen",
+                  "add_executable(Guest MACOSX_BUNDLE",
+                  "SDL3::Headers",
+                  "add_dependencies(Guest rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3)",
+                  "BUILD_WITH_INSTALL_RPATH ON",
+                  'INSTALL_RPATH "@executable_path/Frameworks"'):
+            self.assertIn(s, c)
+        self.assertNotIn("METAL_DRIVER", c)
+        self.assertNotIn("metal-glue", c)
+        m = (ROOT / "rexglue/guest-app/main.cpp.in").read_text()
+        for s in ("SDL3/SDL_main.h", "rex/app/title_app.h",
+                  "@GENERATED_PREFIX@_init.h", "rex::app::TitleApp",
+                  "kPPCImageConfig", "REX_TITLE_APP(App)"):
+            self.assertIn(s, m)
+    def test_patch_0004_loader(self):
+        p = ROOT / "rexglue/patches/0004-ios-vulkan-moltenvk-loader.patch"
+        t = p.read_text()
+        for s in ("BSD-3", "0834472ee354e10b90555019c89a921dc14369f0",
+                  "rex/platform/file.h", "REX_PLATFORM_IOS",
+                  "GetExecutableFolder()", "Frameworks/libMoltenVK.dylib",
+                  "git apply --check verified"):
+            self.assertIn(s, t)

@@ -1,7 +1,7 @@
 # AppleX360 ReXGlue graft — any-game generic builder
 
 Locked 2027-01-02 by Lazura: use the best engine (ReXGlue codegen +
-runtime, XeniOS Metal driver), build ANY Xbox 360 game, Deadpool first
+runtime, rexgpu-xenos-vulkan + MoltenVK driver), build ANY Xbox 360 game, Deadpool first
 proof only. Own PPC->ARM64 engine frozen as backup; its Batch A fixes
 are not needed on this path.
 
@@ -14,7 +14,7 @@ are not needed on this path.
    ambiguity reported, never silently guessed).
 4. Private CI (user's repo, macOS arm64): rexglue codegen -> generated
    C++ -> compile -O1 with pinned runtime (`rexglue/PINS.toml`) +
-   XeniOS Metal -> guest IPA (~41MB class). Only default.xex+manifest
+   rexgpu-xenos-vulkan + MoltenVK -> guest IPA (~41MB class). Only default.xex+manifest
    upload; generated C++ is a game derivative, private only.
 5. Standalone signed guest imports dump/ISO at runtime, hash-checked
    before Play. Not a LiveContainer guest (entitlements trap).

@@ -1,0 +1,38 @@
+# AppleX360 patch 0004: iOS Vulkan loader candidate = bundled MoltenVK
+# Upstream: rexglue/rexglue-sdk v0.13.1 0834472ee354e10b90555019c89a921dc14369f0 (BSD-3; upstream copyright/license retained)
+# Why: vulkan_instance.cpp dlopens a Vulkan library; static libMoltenVK.a
+# is never used for that. On REX_PLATFORM_IOS the FIRST loader candidate
+# is <executable>/Frameworks/libMoltenVK.dylib (dynamic MoltenVK shipped
+# in the guest bundle, install_name @rpath/libMoltenVK.dylib).
+# git apply --check verified after 0001+0002+0003 on pristine v0.13.1.
+#
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+index d2f5437..75c6086 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <rex/logging/log_category.h>
+ #include <rex/platform.h>
++#include <rex/platform/file.h>
+ #include "gpu/xenos/host/library_name.h"
+ #include "gpu/xenos/host/vulkan/vulkan_instance.h"
+ #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
+@@ -46,7 +47,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
+   ConfigureMacOSVulkanEnvironment(macos_runtime_paths);
+ 
+-  std::vector<std::filesystem::path> loader_candidates = macos_runtime_paths.loader_candidates;
++  std::vector<std::filesystem::path> loader_candidates;
++#if REX_PLATFORM_IOS
++  // iOS: MoltenVK ships as a dynamic library in the app bundle; the
++  // static libMoltenVK.a is never dlopened. First candidate wins.
++  loader_candidates.emplace_back(rex::platform::GetExecutableFolder() /
++                                 "Frameworks/libMoltenVK.dylib");
++#endif
++  loader_candidates.insert(loader_candidates.end(),
++                           macos_runtime_paths.loader_candidates.begin(),
++                           macos_runtime_paths.loader_candidates.end());
+   loader_candidates.emplace_back(kVulkanLoader);
+   loader_candidates.emplace_back("libvulkan.dylib");
+   loader_candidates.emplace_back("libMoltenVK.dylib");

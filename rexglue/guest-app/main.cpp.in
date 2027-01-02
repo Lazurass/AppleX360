@@ -1,0 +1,13 @@
+// AppleX360 guest entry — generated at configure time with the codegen
+// prefix. Shape follows ReXGlue resources/templates/init/main_cpp.inja.
+// playable:false until device boot evidence.
+#include <SDL3/SDL_main.h>  // SDL3 iOS entry requirement, untested
+#include <rex/app/title_app.h>
+#include "@GENERATED_PREFIX@_init.h"
+
+class App : public rex::app::TitleApp {
+ public:
+  App() : TitleApp("@GENERATED_PREFIX@", kPPCImageConfig) {}
+};
+
+REX_TITLE_APP(App)
