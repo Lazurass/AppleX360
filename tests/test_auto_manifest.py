@@ -52,7 +52,8 @@ class T(unittest.TestCase):
         self.assertIn("longjmp_address = 0x820010c0", out["manifest.toml"])
         self.assertNotIn("[[functions]]", out["manifest.toml"])
         self.assertNotIn("reference-addresses.toml", out)
-        self.assertIn('name = "title-4d5307e6-aaaaaaaa"', out["manifest.toml"])
+        self.assertIn('name = "title_4d5307e6_aaaaaaaa"', out["manifest.toml"])
+        self.assertNotIn("title-", out["manifest.toml"])
         self.assertIn('"playable": false', out["profile.json"])
     def test_deadpool_pin_fast_path(self):
         info = {"title_id": "415608EC",
