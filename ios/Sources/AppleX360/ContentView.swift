@@ -5,10 +5,16 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-/// AppleX360 — Home / Library / Build / Settings, Liquid Glass,
-/// color options. Recomp engine, not an emulator: Xenon PowerPC is
-/// lifted and recompiled to native ARM64 ahead of time, Xenos → Metal,
-/// no JIT. Unbuilt pipeline stages stop honestly — never a fake build.
+/// AppleX360 — Home / Library / Build / Settings.
+/// UI locked 2027-01-02 (assets/ui-mockup-2027.webp): black +
+/// purple glow, logo Home with Build Game + Recent Games, Library
+/// cover grid with status pills, Build % ring + stages + log,
+/// Settings accent/graphics/About, floating icon-only tab bar in
+/// layout (never overlaying content). Recomp engine, not an
+/// emulator: Xenon PowerPC → native ARM64 ahead of time,
+/// Xenos → Metal, no JIT. Unbuilt stages stop honestly — the
+/// Library button says Build, never Play: nothing here is
+/// playable until a signed guest actually boots (playable:false).
 struct ContentView: View {
     /// Dump types for the Files picker. Explicit extensions so .iso/.xex
     /// (and GOD containers, often extensionless or .god) are tappable
@@ -21,9 +27,16 @@ struct ContentView: View {
         return types
     }()
 
-    private let stages = ["Inspect", "Extract", "Verify", "Decrypt", "Lift", "Compile", "Package"]
+    private let stages = ["Inspect", "Extract", "Verify", "Decrypt",
+                          "Lift", "Compile", "Package"]
+    private let stageDetails = [
+        "Checking dump structure", "Extracting game files",
+        "Exact profile match", "Unpacking executable",
+        "Translating PowerPC", "Compiling native ARM64",
+        "Creating guest IPA",
+    ]
 
-    @AppStorage("accentName") private var accentName = "Xbox Green"
+    @AppStorage("accentName") private var accentName = "Purple"
     @AppStorage("retailKeyHex") private var retailKeyHex = ""
     /// Bring-up only: unresolved HLE/kernel stubs log + return 0
     /// instead of aborting. Default off (loud). Never a release claim.
@@ -31,47 +44,61 @@ struct ContentView: View {
     @State private var tab = 0
     @State private var stageState: [Int: String] = [:]
     @State private var log = "[inspect] ready\n[engine] recomp, not emu\n[profile] exact match only\n[sign] external, your app"
+    @State private var logRestored = false
     @State private var status = "Ready"
     @State private var picking = false
-    @State private var dumps: [(name: String, kind: String)] = []
+    @State private var dumps: [(name: String, kind: String, url: URL)] = []
     @State private var pickedName: String?
     @State private var pickedKind: String?
     @State private var pickedURL: URL?
     @State private var building = false
+    @State private var librarySearch = ""
+    @State private var libraryFilter = "All"
 
     private var accent: Color {
         switch accentName {
-        case "Purple": return Color(red: 0.66, green: 0.43, blue: 1.0)
+        case "Xbox Green": return Color(red: 0.55, green: 0.86, blue: 0.08)
         case "Blue": return Color(red: 0.24, green: 0.63, blue: 1.0)
+        case "Pink": return Color(red: 1.0, green: 0.35, blue: 0.65)
         case "Red": return Color(red: 1.0, green: 0.35, blue: 0.35)
         case "Orange": return Color(red: 1.0, green: 0.67, blue: 0.16)
+        case "Teal": return Color(red: 0.16, green: 0.85, blue: 0.85)
         case "White": return .white
-        default: return Color(red: 0.55, green: 0.86, blue: 0.08) // Xbox Green
+        default: return Color(red: 0.58, green: 0.35, blue: 1.0) // Purple
         }
     }
 
     private let colorOptions: [(name: String, color: Color)] = [
-        ("Xbox Green", Color(red: 0.55, green: 0.86, blue: 0.08)),
-        ("Purple", Color(red: 0.66, green: 0.43, blue: 1.0)),
+        ("Purple", Color(red: 0.58, green: 0.35, blue: 1.0)),
         ("Blue", Color(red: 0.24, green: 0.63, blue: 1.0)),
-        ("Red", Color(red: 1.0, green: 0.35, blue: 0.35)),
+        ("Pink", Color(red: 1.0, green: 0.35, blue: 0.65)),
         ("Orange", Color(red: 1.0, green: 0.67, blue: 0.16)),
+        ("Xbox Green", Color(red: 0.55, green: 0.86, blue: 0.08)),
+        ("Teal", Color(red: 0.16, green: 0.85, blue: 0.85)),
         ("White", .white),
     ]
 
     var body: some View {
-        TabView(selection: $tab) {
-            home.tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
-            library.tabItem { Label("Library", systemImage: "square.grid.2x2.fill") }.tag(1)
-            buildTab.tabItem { Label("Build", systemImage: "hammer.fill") }.tag(2)
-            settings.tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(3)
+        ZStack {
+            backdrop
+            Group {
+                switch tab {
+                case 1: library
+                case 2: buildTab
+                case 3: settings
+                default: home
+                }
+            }
         }
+        .foregroundStyle(.white)
         .tint(accent)
+        .safeAreaInset(edge: .bottom) { tabBar }
         .onAppear {
-            if log.isEmpty {
+            if !logRestored {
+                logRestored = true
                 let previous = LogStore.read()
                 if !previous.isEmpty {
-                    log = previous.suffix(4000).description
+                    log = String(previous.suffix(4000))
                 }
                 appendLog("[app] session started")
             }
@@ -85,248 +112,387 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - backdrop + glass
+    // MARK: - backdrop + glass + tab bar
 
     private var backdrop: some View {
         ZStack {
-            Color(red: 0.03, green: 0.05, blue: 0.03)
-            Circle().fill(accent.opacity(0.35)).frame(width: 420, height: 420)
-                .blur(radius: 120).offset(x: -160, y: -260)
-            Circle().fill(Color.purple.opacity(0.30)).frame(width: 380, height: 380)
-                .blur(radius: 120).offset(x: 170, y: 300)
-            Circle().fill(Color.teal.opacity(0.22)).frame(width: 300, height: 300)
-                .blur(radius: 110).offset(x: -180, y: 340)
+            Color.black
+            Circle().fill(accent.opacity(0.32)).frame(width: 460, height: 460)
+                .blur(radius: 130).offset(x: 0, y: 360)
+            Circle().fill(Color.purple.opacity(0.18)).frame(width: 340, height: 340)
+                .blur(radius: 120).offset(x: -170, y: -300)
         }
         .ignoresSafeArea()
     }
 
     private func glass<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
-            .padding(20)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 24))
+            .background(Color.white.opacity(0.055),
+                        in: RoundedRectangle(cornerRadius: 20))
             .overlay(
-                RoundedRectangle(cornerRadius: 24)
-                    .stroke(
-                        LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.08)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing),
-                        lineWidth: 1
-                    )
+                RoundedRectangle(cornerRadius: 20)
+                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
             )
     }
 
-    private func screen<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        ZStack {
-            backdrop
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(title).font(.largeTitle).fontWeight(.bold)
-                    content()
-                }
+    private func screen<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) { content() }
                 .padding(20)
-            }
-        }
-        .foregroundStyle(.white)
-    }
-
-    private func row(_ title: String, _ subtitle: String) -> some View {
-        glass {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
-            }
         }
     }
 
-    private func chip(_ text: String) -> some View {
-        Text(text).font(.caption).fontWeight(.semibold)
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(accent.opacity(0.18), in: Capsule())
-            .overlay(Capsule().stroke(accent.opacity(0.45)))
+    private var tabBar: some View {
+        HStack(spacing: 6) {
+            tabButton(0, "house.fill", "Home")
+            tabButton(1, "square.grid.2x2.fill", "Library")
+            tabButton(2, "hammer.fill", "Build")
+            tabButton(3, "gearshape.fill", "Settings")
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26))
+        .overlay(RoundedRectangle(cornerRadius: 26)
+            .stroke(Color.white.opacity(0.14), lineWidth: 1))
+        .padding(.horizontal, 28)
+        .padding(.bottom, 6)
     }
 
-    private func statusRow(_ title: String, _ subtitle: String, ready: Bool) -> some View {
-        glass {
-            HStack(spacing: 12) {
-                Circle().fill(ready ? accent : .orange).frame(width: 10, height: 10)
-                    .shadow(color: (ready ? accent : .orange).opacity(0.8), radius: 6)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.headline)
-                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(ready ? "ready" : "roadmap").font(.caption).fontWeight(.bold)
-                    .foregroundStyle(ready ? accent : .orange)
-            }
+    private func tabButton(_ index: Int, _ symbol: String,
+                           _ label: String) -> some View {
+        Button { tab = index } label: {
+            Image(systemName: symbol)
+                .font(.title3)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(tab == index ? accent : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 18))
+                .foregroundStyle(tab == index ? .white : .secondary)
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    /// Green apple + white X, matching the locked logo
+    /// (assets/logo.png) without bundling a second copy.
+    private func logoMark(_ size: CGFloat) -> some View {
+        ZStack {
+            Image(systemName: "apple.logo")
+                .font(.system(size: size))
+                .foregroundStyle(Color(red: 0.45, green: 0.85, blue: 0.10))
+            Image(systemName: "xmark")
+                .font(.system(size: size * 0.34, weight: .black))
+                .foregroundStyle(.white)
+                .offset(y: size * 0.10)
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func coverTile(_ name: String, height: CGFloat) -> some View {
+        let hues: [Color] = [.purple, .blue, .teal, .orange, .pink, .green]
+        let seed = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+        let base = hues[seed % hues.count]
+        return ZStack {
+            LinearGradient(colors: [base.opacity(0.85), .black],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Text("X").font(.system(size: height * 0.42, weight: .black))
+                .foregroundStyle(.white.opacity(0.9))
+        }
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func statusPill(_ dump: (name: String, kind: String, url: URL)) -> some View {
+        let selected = pickedName == dump.name
+        let text = building && selected ? "Building"
+            : selected ? "Ready to build" : "Draft"
+        let color: Color = selected ? .green : .gray
+        return Text("● \(text)")
+            .font(.caption2).fontWeight(.bold)
+            .foregroundStyle(color)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(color.opacity(0.16), in: Capsule())
+    }
+
+    private func select(_ dump: (name: String, kind: String, url: URL)) {
+        pickedName = dump.name
+        pickedKind = dump.kind
+        pickedURL = dump.url
     }
 
     // MARK: - Home
 
     private var home: some View {
-        screen("Home") {
-            glass {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18).fill(accent)
-                                .frame(width: 64, height: 64)
-                            Text("X").font(.system(size: 36, weight: .black)).foregroundStyle(.black)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("AppleX360").font(.title2).fontWeight(.bold)
-                            Text("Recomp engine").foregroundStyle(accent).fontWeight(.semibold)
-                        }
-                    }
-                    Text("Your Xbox 360 dump,\nnative on iPhone.")
-                        .font(.system(size: 30, weight: .semibold))
-                    HStack(spacing: 8) {
-                        chip("Exact profiles"); chip("Bring your own dump"); chip("No JIT")
-                    }
-                }
+        screen {
+            VStack(spacing: 6) {
+                logoMark(96)
+                Text("AppleX360").font(.system(size: 38, weight: .bold))
+                Text("Xbox 360 Game Builder for iPhone")
+                    .font(.subheadline).foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
             Button {
                 tab = 2
                 build()
             } label: {
-                Text("BUILD A GAME").fontWeight(.black)
-                    .frame(maxWidth: .infinity).padding(.vertical, 16)
+                HStack {
+                    Image(systemName: "plus.circle")
+                    Text("Build Game").fontWeight(.semibold)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.bold())
+                }
+                .padding(.horizontal, 20).padding(.vertical, 17)
+                .frame(maxWidth: .infinity)
             }
-            .background(accent, in: RoundedRectangle(cornerRadius: 20))
-            .foregroundStyle(.black)
-            Button { picking = true } label: {
-                row("Inspector", "Ready — XEX / GOD / ISO. Tap to pick a dump.")
+            .background(
+                LinearGradient(colors: [accent, accent.opacity(0.65)],
+                               startPoint: .leading, endPoint: .trailing),
+                in: RoundedRectangle(cornerRadius: 16))
+            .foregroundStyle(.white)
+            .shadow(color: accent.opacity(0.55), radius: 16, y: 6)
+            HStack {
+                Text("Recent Games").font(.title3).fontWeight(.bold)
+                Spacer()
+                Button("See All") { tab = 1 }
+                    .font(.subheadline).foregroundStyle(accent)
             }
-            .buttonStyle(.plain)
-            statusRow("Engine", "Xenon → ARM64 • Xenos → Metal • no JIT", ready: false)
-            if let pickedName {
-                row("Selected dump", "\(pickedName) — \(pickedKind ?? "unknown")")
-            }
-        }
-    }
-
-    // MARK: - Library
-
-    private var library: some View {
-        screen("Library") {
             if dumps.isEmpty {
-                glass {
-                        VStack(spacing: 12) {
+                Button { picking = true } label: {
+                    glass {
+                        HStack(spacing: 14) {
                             Image(systemName: "opticaldisc.fill")
-                                .font(.system(size: 44)).foregroundStyle(accent)
-                            Text("No games yet").font(.headline)
-                            Text("Tap + to add your dump — ISO / XEX / GOD")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                                .font(.title).foregroundStyle(accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("No games yet").font(.headline)
+                                Text("Tap to add your dump — ISO / XEX / GOD")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "plus").foregroundStyle(accent)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
                     }
+                }
+                .buttonStyle(.plain)
             } else {
-                ForEach(Array(dumps.enumerated()), id: \.offset) { _, dump in
+                ForEach(Array(dumps.reversed().prefix(3).enumerated()),
+                        id: \.offset) { _, dump in
                     Button {
-                        pickedName = dump.name
-                        pickedKind = dump.kind
+                        select(dump)
                         tab = 2
                     } label: {
                         glass {
                             HStack(spacing: 14) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .fill(pickedName == dump.name ? accent : Color.white.opacity(0.15))
-                                        .frame(width: 52, height: 52)
-                                    Text("X").font(.title2).fontWeight(.black)
-                                        .foregroundStyle(pickedName == dump.name ? .black : .secondary)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
+                                coverTile(dump.name, height: 54)
+                                    .frame(width: 76)
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(dump.name).font(.headline).lineLimit(1)
-                                    Text(dump.kind).font(.subheadline).foregroundStyle(.secondary)
+                                    Text(dump.kind.uppercased())
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                statusPill(dump)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
                     .buttonStyle(.plain)
                 }
             }
-            row("Exact profiles", "No guessing, ever — one profile per exact build")
+            glass {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        iconTile("cube.fill")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Storage").font(.headline)
+                            Text(storageText).font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Manage") { tab = 3 }
+                            .font(.subheadline).foregroundStyle(accent)
+                    }
+                    ProgressView(value: storageUsedFraction).tint(accent)
+                }
+            }
+            Text("Recomp, not emu — Xenon → ARM64 • Xenos → Metal • no JIT")
+                .font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    // MARK: - Library
+
+    private var filteredDumps: [(name: String, kind: String, url: URL)] {
+        dumps.filter { dump in
+            let matchesSearch = librarySearch.isEmpty
+                || dump.name.localizedCaseInsensitiveContains(librarySearch)
+            let selected = pickedName == dump.name
+            let matchesFilter: Bool
+            switch libraryFilter {
+            case "Ready": matchesFilter = selected && !building
+            case "Building": matchesFilter = selected && building
+            case "Draft": matchesFilter = !selected
+            default: matchesFilter = true
+            }
+            return matchesSearch && matchesFilter
+        }
+    }
+
+    private var library: some View {
+        screen {
             HStack {
+                Text("Library").font(.largeTitle).fontWeight(.bold)
                 Spacer()
                 Button { picking = true } label: {
-                    Image(systemName: "plus").font(.title2).fontWeight(.bold)
-                        .frame(width: 60, height: 60)
+                    Image(systemName: "plus").font(.headline)
+                        .frame(width: 40, height: 40)
+                        .background(Color.white.opacity(0.08), in: Circle())
                 }
-                .background(accent, in: Circle())
-                .foregroundStyle(.black)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Add dump")
             }
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search games", text: $librarySearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 12))
+            HStack(spacing: 8) {
+                ForEach(["All", "Ready", "Building", "Draft"], id: \.self) { name in
+                    Button(name) { libraryFilter = name }
+                        .font(.subheadline).fontWeight(.semibold)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(libraryFilter == name
+                                    ? accent : Color.white.opacity(0.08),
+                                    in: Capsule())
+                        .foregroundStyle(libraryFilter == name ? .white : .secondary)
+                        .buttonStyle(.plain)
+                }
+            }
+            if filteredDumps.isEmpty {
+                glass {
+                    VStack(spacing: 12) {
+                        Image(systemName: "opticaldisc.fill")
+                            .font(.system(size: 44)).foregroundStyle(accent)
+                        Text(dumps.isEmpty ? "No games yet" : "Nothing matches")
+                            .font(.headline)
+                        Text("Tap + to add your dump — ISO / XEX / GOD")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                    GridItem(.flexible(), spacing: 14)],
+                          spacing: 14) {
+                    ForEach(Array(filteredDumps.enumerated()),
+                            id: \.offset) { _, dump in
+                        glass {
+                            VStack(alignment: .leading, spacing: 8) {
+                                coverTile(dump.name, height: 96)
+                                Text(dump.name).font(.headline).lineLimit(1)
+                                HStack {
+                                    Text(dump.kind.uppercased())
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    statusPill(dump)
+                                }
+                                Button {
+                                    select(dump)
+                                    tab = 2
+                                    build()
+                                } label: {
+                                    Label(building && pickedName == dump.name
+                                          ? "Building…" : "Build",
+                                          systemImage: "hammer.fill")
+                                        .font(.subheadline).fontWeight(.semibold)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                }
+                                .background(accent,
+                                            in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
+                                .disabled(building)
+                            }
+                        }
+                    }
+                }
+            }
+            Text("Exact profiles — no guessing, ever. One profile per exact build.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
     }
 
     // MARK: - Build
 
+    private var doneCount: Int {
+        stageState.values.filter { $0 == "done" }.count
+    }
+
     private var buildTab: some View {
-        screen("Build") {
-            glass {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("RECOMP ENGINE").font(.caption).fontWeight(.bold).foregroundStyle(accent)
-                        Spacer()
-                        Text("\(stageState.values.filter { $0 == "done" }.count)/\(stages.count)")
-                            .font(.caption).fontWeight(.bold).foregroundStyle(.secondary)
-                    }
-                    ProgressView(value: Double(stageState.values.filter { $0 == "done" }.count),
-                                 total: Double(stages.count))
-                        .tint(accent)
-        .onAppear {
-            if log.isEmpty {
-                let previous = LogStore.read()
-                if !previous.isEmpty {
-                    log = previous.suffix(4000).description
+        screen {
+            HStack(spacing: 12) {
+                if let pickedName {
+                    coverTile(pickedName, height: 48).frame(width: 48)
                 }
-                appendLog("[app] session started")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Build").font(.largeTitle).fontWeight(.bold)
+                    Text(pickedName ?? "No game selected — pick a dump first")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
             }
-        }
-                    Text("Xenon → ARM64").font(.title).fontWeight(.bold)
-                    Text("Xenos → Metal • no JIT").foregroundStyle(.secondary)
-                    if let pickedName {
-                        Text(pickedName).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                    }
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.10), lineWidth: 14)
+                    .frame(width: 190, height: 190)
+                Circle()
+                    .trim(from: 0, to: CGFloat(doneCount) / CGFloat(stages.count))
+                    .stroke(accent, style: StrokeStyle(lineWidth: 14,
+                                                       lineCap: .round))
+                    .frame(width: 190, height: 190)
+                    .rotationEffect(.degrees(-90))
+                    .shadow(color: accent.opacity(0.6), radius: 12)
+                VStack(spacing: 2) {
+                    Text("\(doneCount * 100 / stages.count)%")
+                        .font(.system(size: 44, weight: .bold))
+                    Text(status).font(.subheadline).foregroundStyle(.secondary)
+                    Text("\(doneCount)/\(stages.count) stages")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
             glass {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(stages.enumerated()), id: \.offset) { index, stage in
                         HStack(spacing: 12) {
-                            ZStack {
-                                Circle().fill(stageColor(index)).frame(width: 26, height: 26)
-                                Text(stageState[index] == "done" ? "✓" : "\(index + 1)")
-                                    .font(.caption).fontWeight(.bold)
-                                    .foregroundStyle(stageState[index] == "done" ? .black : .secondary)
+                            stageIcon(index)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(stage).font(.headline)
+                                Text(stageDetails[index])
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
-                            Text(stage)
-                                .fontWeight(stageState[index] == nil ? .regular : .semibold)
-                                .foregroundStyle(stageState[index] == nil ? .secondary : .primary)
+                            Spacer()
+                            Text(stageStateText(index))
+                                .font(.caption).fontWeight(.bold)
+                                .foregroundStyle(stageStateColor(index))
                         }
                     }
                 }
             }
-            Button { build() } label: {
-                HStack(spacing: 10) {
-                    if building { ProgressView().tint(.black) }
-                    Text(building ? "BUILDING…" : "BUILD").fontWeight(.black)
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 16)
-            }
-            .background(accent.opacity(building ? 0.55 : 1),
-                        in: RoundedRectangle(cornerRadius: 20))
-            .foregroundStyle(.black)
-            .disabled(building)
             glass {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 16) {
-                        Text("LOG").font(.caption).tracking(3)
-                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        Text("Log").font(.headline)
                         Spacer()
                         Button("Copy") {
                             #if canImport(UIKit)
@@ -337,49 +503,124 @@ struct ContentView: View {
                         ShareLink(item: log) { Text("Export").fontWeight(.bold) }
                             .foregroundStyle(accent)
                     }
+                    .font(.subheadline)
                     ScrollView {
                         Text(log)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(accent)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.green.opacity(0.9))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(height: 140)
+                    .frame(height: 150)
                 }
             }
+            Button { build() } label: {
+                HStack(spacing: 10) {
+                    if building { ProgressView().tint(.white) }
+                    Text(building ? "BUILDING…" : "BUILD").fontWeight(.black)
+                }
+                .frame(maxWidth: .infinity).padding(.vertical, 16)
+            }
+            .background(accent.opacity(building ? 0.55 : 1),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .foregroundStyle(.white)
+            .disabled(building)
+            Text("Compile stays orange until a signed guest boots — playable:false, no fake green.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    private func stageIcon(_ index: Int) -> some View {
+        let symbol: String
+        let color: Color
+        switch stageState[index] {
+        case "done": symbol = "checkmark.circle.fill"; color = .green
+        case "stop": symbol = "exclamationmark.circle.fill"; color = .orange
+        default:
+            if building && index == (0..<stages.count).first(where: {
+                stageState[$0] == nil
+            }) {
+                symbol = "hammer.circle.fill"; color = accent
+            } else {
+                symbol = "circle"; color = .gray
+            }
+        }
+        return Image(systemName: symbol)
+            .font(.title2).foregroundStyle(color)
+            .frame(width: 30)
+    }
+
+    private func stageStateText(_ index: Int) -> String {
+        switch stageState[index] {
+        case "done": return "Done"
+        case "stop": return "Stopped"
+        default:
+            if building && index == (0..<stages.count).first(where: {
+                stageState[$0] == nil
+            }) { return "In progress" }
+            return "Waiting"
+        }
+    }
+
+    private func stageStateColor(_ index: Int) -> Color {
+        switch stageStateText(index) {
+        case "Done": return .green
+        case "Stopped": return .orange
+        case "In progress": return accent
+        default: return .secondary
         }
     }
 
     // MARK: - Settings
 
     private var settings: some View {
-        screen("Settings") {
-            sectionLabel("APPEARANCE")
+        screen {
+            Text("Settings").font(.largeTitle).fontWeight(.bold)
             glass {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 12) {
-                        iconTile("paintpalette.fill")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Accent color").font(.headline)
-                            Text("Liquid Glass").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(accentName).font(.subheadline).fontWeight(.semibold).foregroundStyle(accent)
+                HStack(spacing: 14) {
+                    logoMark(52)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AppleX360").font(.headline)
+                        Text("Version \(version) (\(buildNumber))")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    HStack(spacing: 12) {
-                        ForEach(colorOptions, id: \.name) { option in
-                            Button { accentName = option.name } label: {
-                                Circle().fill(option.color).frame(width: 38, height: 38)
-                                    .overlay(Circle().stroke(.white, lineWidth: accentName == option.name ? 3 : 0))
-                                    .overlay {
-                                        if accentName == option.name {
-                                            Image(systemName: "checkmark")
-                                                .font(.caption).fontWeight(.black).foregroundStyle(.black)
-                                        }
+                    Spacer()
+                    Text("BETA").font(.caption).fontWeight(.black)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(accent, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            sectionLabel("ACCENT COLOR")
+            glass {
+                HStack(spacing: 12) {
+                    ForEach(colorOptions, id: \.name) { option in
+                        Button { accentName = option.name } label: {
+                            Circle().fill(option.color).frame(width: 38, height: 38)
+                                .overlay(Circle().stroke(.white,
+                                                         lineWidth: accentName == option.name ? 3 : 0))
+                                .overlay {
+                                    if accentName == option.name {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption).fontWeight(.black)
+                                            .foregroundStyle(.white)
                                     }
-                            }
-                            .accessibilityLabel(option.name)
+                                }
                         }
+                        .accessibilityLabel(option.name)
                     }
+                    Spacer()
+                }
+            }
+            sectionLabel("GRAPHICS")
+            glass {
+                VStack(spacing: 0) {
+                    settingRow("mountain.2.fill", "Renderer", "Xenos → Metal")
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    settingRow("gauge.with.dots.needle.67percent",
+                               "Per-game graphics", "In game, before Play")
+                    Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
+                    settingRow("hand.tap.fill", "Touch controls",
+                               "Layout editor in game")
                 }
             }
             sectionLabel("DECRYPT")
@@ -389,7 +630,8 @@ struct ContentView: View {
                         iconTile("key.fill")
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Retail key").font(.headline)
-                            Text("Bring your own — never bundled").font(.subheadline).foregroundStyle(.secondary)
+                            Text("Bring your own — never bundled")
+                                .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Text("\(retailKeyHex.filter { $0.isHexDigit }.count)/32")
@@ -400,7 +642,8 @@ struct ContentView: View {
                         .autocorrectionDisabled()
                         .font(.system(.footnote, design: .monospaced))
                         .padding(12)
-                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                        .background(Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 12))
                 }
             }
             sectionLabel("BRING-UP")
@@ -432,21 +675,13 @@ struct ContentView: View {
                         Text(storageText).foregroundStyle(.secondary)
                     }
                     ProgressView(value: storageUsedFraction).tint(accent)
-        .onAppear {
-            if log.isEmpty {
-                let previous = LogStore.read()
-                if !previous.isEmpty {
-                    log = previous.suffix(4000).description
-                }
-                appendLog("[app] session started")
-            }
-        }
                 }
             }
             sectionLabel("ABOUT")
             glass {
                 VStack(spacing: 0) {
-                    settingRow("info.circle.fill", "Version", version)
+                    settingRow("info.circle.fill", "Version",
+                               "\(version) (\(buildNumber))")
                     Divider().overlay(Color.white.opacity(0.12)).padding(.leading, 52)
                     ShareLink(item: LogStore.fileURL) {
                         HStack(spacing: 12) {
@@ -467,26 +702,30 @@ struct ContentView: View {
                             } placeholder: {
                                 ZStack {
                                     Circle().fill(accent.opacity(0.25))
-                                    Image(systemName: "person.fill").foregroundStyle(accent)
+                                    Image(systemName: "person.fill")
+                                        .foregroundStyle(accent)
                                 }
                             }
                             .frame(width: 46, height: 46)
                             .clipShape(Circle())
-                            .overlay(Circle().stroke(accent.opacity(0.6), lineWidth: 2))
+                            .overlay(Circle().stroke(accent.opacity(0.6),
+                                                     lineWidth: 2))
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Lazurass").font(.headline).foregroundStyle(.white)
+                                Text("Lazurass").font(.headline)
+                                    .foregroundStyle(.white)
                                 Text("github.com/Lazurass")
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Image(systemName: "arrow.up.right")
-                                .font(.caption).fontWeight(.bold).foregroundStyle(accent)
+                                .font(.caption).fontWeight(.bold)
+                                .foregroundStyle(accent)
                         }
                         .padding(.vertical, 10)
                     }
                 }
             }
-            Text("AppleX360 by Lazurass — recomp, not emu.")
+            Text("AppleX360 — recomp, not emu. Not affiliated with Microsoft.")
                 .font(.footnote).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
@@ -505,7 +744,8 @@ struct ContentView: View {
         }
     }
 
-    private func settingRow(_ symbol: String, _ title: String, _ value: String) -> some View {
+    private func settingRow(_ symbol: String, _ title: String,
+                            _ value: String) -> some View {
         HStack(spacing: 12) {
             iconTile(symbol)
             Text(title).font(.headline)
@@ -540,15 +780,11 @@ struct ContentView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
 
-    // MARK: - actions
-
-    private func stageColor(_ index: Int) -> Color {
-        switch stageState[index] {
-        case "done": return accent
-        case "stop": return .orange
-        default: return .white.opacity(0.15)
-        }
+    private var buildNumber: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
     }
+
+    // MARK: - actions
 
     /// Main-thread only. Display log is capped so the Text view
     /// stays cheap to render; full history is in LogStore.
@@ -569,7 +805,7 @@ struct ContentView: View {
             let result = try DumpInspector.inspect(url: url)
             pickedKind = result.kind
             if !dumps.contains(where: { $0.name == url.lastPathComponent }) {
-                dumps.append((url.lastPathComponent, result.kind))
+                dumps.append((url.lastPathComponent, result.kind, url))
             }
             appendLog("[inspect] \(url.lastPathComponent): kind=\(result.kind) — \(result.detail)")
             if result.kind == "unknown" {
