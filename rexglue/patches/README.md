@@ -17,6 +17,7 @@ sdl-display-pixel-density, integer-resolve-destinations,
 readback-size-limit, idle-yield-sleep, guest-memory-uploads,
 pause-gpu-while-inactive, resolve-to-texture, no-placeholder-pipelines,
 reset-gpu-ring, memexport-readback, stream-large-packages.
-Ours so far: 0001-ios-platform (ios-runtime-build subset, apply-unverified).
+Ours so far: 0001-ios-platform (ios-runtime-build subset, regenerated
+against v0.13.1 0834472, git apply --check verified 2027-01-02).
 Rest: re-derive one by one in private CI as build errors surface;
 minimal Metal-only subset unverified. playable:false.
