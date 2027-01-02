@@ -454,7 +454,8 @@ int main(int argc, char **argv) {
         # Crash on an HLE guest thread: trampoline guard recovers,
         # signals the thread object, main entry returns, boot
         # still reports -9 (never a clean boot after a crash).
-        "thread": ("SIGSEGV", "guestVA=0x82020000",
+        "thread": ("SIGBUS" if sys.platform == "darwin" else "SIGSEGV",
+                   "guestVA=0x82020000",
                    "lastIndirect=0x82001000"),
     }
     IMPORTS = [
