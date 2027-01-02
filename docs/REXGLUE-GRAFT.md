@@ -32,11 +32,16 @@ stripping on free accounts possible; detect + degrade.
 ## Milestones
 M0 toolchain proof in public CI (this PR): pins, generator+tests,
 profiles-as-data, generic shell IPA green. No game data.
-M1 private-CI codegen: public-safe scaffolding landed (template workflow
-+ `tools/rexglue_codegen.sh` + input verification in
-`rexglue/private-ci/`); proof wiring (REXGLUE_TOOL/GUEST_BUILD_CMD) runs
-in a user's private repo with their dump — no private repo created by
-AppleX360, no game file uploaded. M2 boot + ISO import.
+M1 private-CI codegen: scaffolding + proof wiring landed. Verified
+2027-01-02 from public sources: ReXGlue tag `v0.13.1`, CLI
+`rexglue codegen <manifest.toml>`, tool build `cmake --preset
+mac-arm64`, runtime built from source for iPhoneOS (released SDK libs
+are macOS) with targets rexapp/rexxam/rexxbdm/rexfilesystem/rexapu/
+rexhid/rexui/rexgpu-xenos-vulkan (+sdl3). Script builds tool, checks
+version, runs codegen, builds runtime; Metal bridge glue (own rewrite,
+unlicensed glue never copied) and guest app CMake remain loud-fail
+stages. Runs in user's private repo with their dump — no private repo
+created by AppleX360, no game file uploaded. M2 boot + ISO import.
 M3 first present. M4 title screen + input. M5 gameplay/save/soak.
 M6 second unknown game via auto-manifest only (proves generic).
 

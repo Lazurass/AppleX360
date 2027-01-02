@@ -36,9 +36,15 @@ class M1Scaffolding(unittest.TestCase):
         s = ROOT / "tools/rexglue_codegen.sh"
         subprocess.run(["sh", "-n", str(s)], check=True)
         text = s.read_text()
-        self.assertIn("REXGLUE_TOOL unset", text)   # unproven stage fails loud
         self.assertIn("playable:false", text)
         self.assertIn('sdk_version = "0.13.1"', text)  # pin guard
+        self.assertIn("--branch v0.13.1", text)        # verified tag
+        self.assertIn("codegen manifest.toml", text)   # real CLI form
+        self.assertIn("--preset mac-arm64", text)      # tool build
+        self.assertIn("rexgpu-xenos-vulkan", text)     # runtime targets
+        self.assertIn("MOLTENVK_IOS unset", text)      # loud stages
+        self.assertIn("GUEST_BUILD_CMD unset", text)
+        self.assertNotIn("--manifest", text)           # old guessed CLI gone
 
     def test_template_is_private_and_game_free(self):
         t = (ROOT / "rexglue/private-ci/template-workflow.yml").read_text()
