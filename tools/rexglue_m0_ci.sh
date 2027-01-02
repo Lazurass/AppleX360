@@ -6,13 +6,13 @@ set -eu
 cd "$(dirname "$0")/.."
 
 echo "== python tests =="
-python3 -m unittest discover -s tests 2>&1 | tail -5
+python3 -m unittest discover -s tests
 
 echo "== shell build =="
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 APP="build/AppleX360Shell.app"
 mkdir -p "$APP" build/Payload
-xcrun swiftc -sdk "$SDK" -target arm64-apple-ios18.0 \
+xcrun swiftc -sdk "$SDK" -target arm64-apple-ios18.0 -parse-as-library \
   -O -o "$APP/AppleX360Shell" rexglue/shell/ShellApp.swift
 cp rexglue/shell/Info.plist "$APP/Info.plist"
 cp rexglue/shell/Shell.entitlements build/Shell.entitlements
