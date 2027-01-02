@@ -42,7 +42,9 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn("codegen manifest.toml", text)   # real CLI form
         self.assertIn("--preset mac-arm64", text)      # tool build
         self.assertIn("rexgpu-xenos-vulkan", text)     # runtime targets
-        self.assertIn("MOLTENVK_IOS unset", text)      # loud stages
+        self.assertIn("MoltenVK-ios.tar", text)        # verified asset
+        self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", text)
+        self.assertIn("libiconv.tbd", text)
         self.assertIn("rexglue/guest-app", text)       # own guest CMake
         self.assertIn("rexglue/metal-glue", text)      # own glue
         self.assertNotIn("--manifest", text)           # old guessed CLI gone
