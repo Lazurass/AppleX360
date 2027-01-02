@@ -2,6 +2,10 @@
 # without re-proving on device (ReXGlue 0.16.1 has breaking changes).
 [rexglue]
 sdk_version = "0.13.1"
+tag = "v0.13.1"  # verified 2027-01-02: ibuhs ports + Deadpool-iOS clone --branch v0.13.1
+codegen_cli = "rexglue codegen <manifest.toml>"
+tool_preset = "mac-arm64"
+runtime_targets = ["rexapp", "rexxam", "rexxbdm", "rexfilesystem", "rexapu", "rexhid", "rexui", "rexgpu-xenos-vulkan", "rexapu-sdl3", "rexhid-sdl3", "rexui-sdl3"]
 runtime_license = "BSD-3-Clause"
 tool_license = "GPL-2.0-or-later"  # build tool only; never vendored/shipped
 
