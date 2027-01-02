@@ -1,0 +1,21 @@
+# Pinned toolchain for the ReXGlue graft. Proven recipe pins; do not bump
+# without re-proving on device (ReXGlue 0.16.1 has breaking changes).
+[rexglue]
+sdk_version = "0.13.1"
+runtime_license = "BSD-3-Clause"
+tool_license = "GPL-2.0-or-later"  # build tool only; never vendored/shipped
+
+[xenios]
+commit = "0761cac73829cbb7dc2b85ba4060fe01e6d4bb27"
+license = "BSD-3-Clause"
+
+[moltenvk]
+version = "1.4.2"
+license = "Apache-2.0"
+
+[build]
+xcode = "27.2"
+ios_shell_min = "18.0"
+ios_metal_min = "26.0"
+optimization = "-O1"
+entitlements = ["com.apple.developer.kernel.increased-memory-limit"]

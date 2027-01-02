@@ -27,6 +27,7 @@
 #endif
 #if defined(__APPLE__)
 #define _XOPEN_SOURCE 700 /* ucontext_t uc_mcontext->__ss.__pc */
+#define _DARWIN_C_SOURCE 1 /* dladdr/Dl_info, MAP_ANON under strict -std */
 #endif
 #include "ax360rt.h"
 

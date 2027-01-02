@@ -1591,6 +1591,8 @@ class TestMachO(unittest.TestCase):
         self.assertIn("_ppc_call_indirect",
                       proof["undefined_symbols"])
 
+    @unittest.skipUnless(shutil.which("clang") and shutil.which("ld.lld"),
+                         "clang/ld.lld not available")
     def test_link_proof_ios_arm64(self):
         stub = """
             extern void sub_00001000(void *ctx, unsigned char *base);
