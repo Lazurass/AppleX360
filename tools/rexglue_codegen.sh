@@ -55,12 +55,27 @@ fi
 git -C "$SRC" describe --tags --exact-match >/dev/null 2>&1 \
   || fail "rexglue-sdk checkout is not exactly at a tag; refusing floating toolchain"
 
+# Pinned XeniOS commit is NOT on the default branch's history (proven
+# 2027-01-02: not an ancestor of HEAD), so a plain clone may not contain
+# it and `checkout <sha>` fails. Fetch the exact SHA from GitHub instead
+# (fetch-by-SHA verified working), shallow, then verify HEAD == pin.
+XENIOS_PIN=0761cac73829cbb7dc2b85ba4060fe01e6d4bb27
 if [ ! -d build/toolchain/XeniOS/.git ]; then
-  git clone https://github.com/xenios-jp/XeniOS build/toolchain/XeniOS \
-    || fail "cannot fetch XeniOS"
-  git -C build/toolchain/XeniOS checkout 0761cac73829cbb7dc2b85ba4060fe01e6d4bb27 \
+  mkdir -p build/toolchain/XeniOS
+  git -C build/toolchain/XeniOS init -q \
+    || fail "cannot init XeniOS checkout"
+  git -C build/toolchain/XeniOS remote add origin \
+    https://github.com/xenios-jp/XeniOS \
+    || fail "cannot add XeniOS remote"
+fi
+if [ "$(git -C build/toolchain/XeniOS rev-parse HEAD 2>/dev/null)" != "$XENIOS_PIN" ]; then
+  git -C build/toolchain/XeniOS fetch --depth 1 origin "$XENIOS_PIN" \
+    || fail "cannot fetch pinned XeniOS commit $XENIOS_PIN"
+  git -C build/toolchain/XeniOS checkout -q -f FETCH_HEAD \
     || fail "cannot checkout pinned XeniOS commit"
 fi
+[ "$(git -C build/toolchain/XeniOS rev-parse HEAD)" = "$XENIOS_PIN" ] \
+  || fail "XeniOS checkout != pin; refusing floating driver"
 
 echo "== build rexglue tool (GPL build tool only, never shipped) =="
 if [ -z "${REXGLUE_TOOL:-}" ]; then
