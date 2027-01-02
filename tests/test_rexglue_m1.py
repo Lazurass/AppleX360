@@ -40,9 +40,17 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn('sdk_version = "0.13.1"', text)  # pin guard
         self.assertIn("--branch v0.13.1", text)        # verified tag
         self.assertIn("codegen manifest.toml", text)   # real CLI form
-        self.assertIn("--preset mac-arm64", text)      # tool build
+        self.assertIn("rexglue-sdk-0.13.1-mac-arm64.zip", text)  # prebuilt tool
+        self.assertNotIn("--preset mac-arm64", text)  # needs Vulkan SDK
+        self.assertIn("run_logged", text)              # annotation tails
         self.assertIn("rexgpu-xenos-vulkan", text)     # runtime targets
         self.assertIn("MoltenVK-ios.tar", text)        # verified asset
+        # Run #23: tar nests MoltenVK/MoltenVK/static/... — locate via
+        # find, never the guessed fixed path that failed.
+        self.assertIn("find_moltenvk", text)
+        self.assertIn("*/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a",
+                      text)
+        self.assertNotIn("moltenvk/static/MoltenVK.xcframework", text)
         self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", text)
         self.assertIn("libiconv.tbd", text)
         self.assertIn("rexglue/guest-app", text)       # own guest CMake
@@ -54,6 +62,17 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn("PRIVATE", t)
         self.assertIn("macos-26", t)
         self.assertNotIn("releases", t)  # private artifact, never published
+
+
+    def test_build_guest_always_regenerates_manifest(self):
+        # Run #22: stale committed manifest (hyphenated name) shadowed the
+        # generator fix. build-guest must overwrite, never if-missing.
+        s = ROOT / "rexglue/private-ci/build-guest.sh"
+        subprocess.run(["sh", "-n", str(s)], check=True)
+        text = s.read_text()
+        self.assertIn("ALWAYS regenerate", text)
+        self.assertNotIn("if [ ! -f game/manifest.toml ]", text)
+        self.assertIn("auto_manifest.py", text)
 
     def test_no_generated_code_in_public_tree(self):
         for p in (ROOT / "rexglue").rglob("*"):
