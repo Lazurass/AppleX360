@@ -105,24 +105,50 @@ cmake --build "$SRC/out/build/ios-arm64" --parallel 3 \
            rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
   || fail "runtime iOS build failed"
 
-echo "== XeniOS Metal driver =="
-# Own glue rewrite pending (ibuhs/PortLibrary glue is unlicensed for
-# copying). Accept a prebuilt driver dylib, else fail loudly.
+echo "== XeniOS Metal driver + our glue =="
+# Our own bridge glue: rexglue/metal-glue (original; ibuhs/PortLibrary
+# glue unlicensed, never copied). Driver dylib built from pinned BSD-3
+# XeniOS 0761cac in private CI, or supplied prebuilt.
 if [ -n "${LOCAL_TITLE_METAL_DRIVER:-}" ]; then
   [ -f "$LOCAL_TITLE_METAL_DRIVER" ] \
     || fail "LOCAL_TITLE_METAL_DRIVER not a file: $LOCAL_TITLE_METAL_DRIVER"
-  echo "using prebuilt Metal driver: $LOCAL_TITLE_METAL_DRIVER"
+  METAL_DRIVER="$LOCAL_TITLE_METAL_DRIVER"
+  echo "using prebuilt Metal driver: $METAL_DRIVER"
 elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD/obj/iOS" ]; then
-  fail "XeniOS libs present but AppleX360 Metal bridge glue not yet written (own rewrite, M1 proof); refusing to copy unlicensed glue or fake driver"
+  METAL_DRIVER=$(find "$XENIOS_BUILD/obj/iOS" -name 'librexgpu-xenos-metal.dylib' | head -1)
+  [ -n "$METAL_DRIVER" ] || fail "XENIOS_BUILD has no librexgpu-xenos-metal.dylib under obj/iOS"
+  echo "using XeniOS Metal driver: $METAL_DRIVER"
 else
-  fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER to librexgpu-xenos-metal.dylib built from pinned XeniOS 0761cac (Release Ninja arm64, iOS 26 Metal), or GUEST_BUILD_CMD for Vulkan-only"
+  fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER or XENIOS_BUILD (pinned XeniOS 0761cac, Release Ninja arm64, iOS 26 Metal)"
 fi
+cmake -S rexglue/metal-glue -B build/metal-glue -G Ninja \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+  || fail "metal-glue configure failed"
+cmake --build build/metal-glue --parallel 3 || fail "metal-glue build failed"
 
 echo "== compile guest =="
-if [ -z "${GUEST_BUILD_CMD:-}" ]; then
-  fail "GUEST_BUILD_CMD unset: guest app CMake project (generated C++ + runtime + driver, -O1 iPhoneOS arm64) is M1 proof wiring still to land; refusing to fake a guest IPA"
+if [ -n "${GUEST_BUILD_CMD:-}" ]; then
+  sh -c "$GUEST_BUILD_CMD" || fail "guest compile failed (GUEST_BUILD_CMD)"
+else
+  # Our guest-app CMake: generated C++ + runtime + driver + glue, -O1.
+  cmake -S rexglue/guest-app -B build/guest -G Xcode \
+    -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+    -DGENERATED_DIR="$PWD/build/generated" \
+    -DREXGLUE_IOS_BUILD="$PWD/$SRC/out/build/ios-arm64" \
+    -DMETAL_DRIVER="$PWD/$METAL_DRIVER" \
+    -DMOLTENVK_IOS="$MOLTENVK_IOS" \
+    || fail "guest-app configure failed (inputs above; no fake IPA)"
+  cmake --build build/guest --config Release -- -sdk iphoneos \
+    CODE_SIGNING_ALLOWED=NO || fail "guest compile failed"
+  APP=$(find build/guest -name 'Guest.app' -maxdepth 4 | head -1)
+  [ -n "$APP" ] || fail "guest compile produced no Guest.app"
+  mkdir -p build/Payload && rm -rf build/Payload/Guest.app
+  cp -R "$APP" build/Payload/Guest.app
+  ( cd build && zip -qry Guest-unsigned.ipa Payload ) || fail "IPA packaging failed"
 fi
-sh -c "$GUEST_BUILD_CMD" || fail "guest compile failed"
 [ -f build/Guest-unsigned.ipa ] || fail "guest compile produced no build/Guest-unsigned.ipa"
 ls -l build/Guest-unsigned.ipa
 echo "M1 guest IPA built (private, unsigned, playable:false until device boot)"
