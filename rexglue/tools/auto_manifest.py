@@ -103,7 +103,9 @@ class PE:
         return sorted(pc for s in self.code_sections()
                       for pc, w in self.words(s) if w == word)
 
-def slug(title_id, sha): return f"title-{title_id.lower()}-{sha[:8]}"
+def slug(title_id, sha):
+    # [project].name must be a valid identifier (run #21: hyphens rejected)
+    return f"title_{title_id.lower()}_{sha[:8]}"
 
 def generate(info: dict, pe_data: bytes | None, pins: dict | None = None) -> dict:
     sha = info["xex_sha256"].lower()
