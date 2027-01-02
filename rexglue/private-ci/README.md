@@ -8,7 +8,7 @@ Each user builds their own game from their own dump:
 
 1. In AppleX360, pick a dump (ISO/GOD/folder/default.xex). Inspect gives
    title_id + default.xex sha256; `rexglue/tools/auto_manifest.py`
-   emits `manifest.toml`, `reference-addresses.toml`, `profile.json`
+   emits `manifest.toml` + `profile.json`
    (known pins are data fast-paths; unknown games auto-profile).
 2. Create your own **private** repo. Add `game/default.xex` + the three
    manifest files, copy `rexglue/` + `tools/rexglue_codegen.sh` from

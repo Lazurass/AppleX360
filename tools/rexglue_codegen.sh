@@ -77,16 +77,30 @@ fi
 echo "== codegen =="
 mkdir -p build/generated
 # Manifest paths are relative to the manifest; stage xex beside it.
-cp "$XEX" build/generated/default.xex
+mkdir -p build/generated/input
+cp "$XEX" build/generated/input/default.xex
 cp "$MANIFEST" build/generated/manifest.toml
 ( cd build/generated && "../../$REXGLUE_TOOL" codegen manifest.toml ) \
   || fail "rexglue codegen failed (manual functions may be needed for this title)"
-ls build/generated/generated >/dev/null 2>&1 \
+ls build/generated/generated/default/*.cpp >/dev/null 2>&1 \
+  || ls build/generated/generated/*.cpp >/dev/null 2>&1 \
   || ls build/generated/*.cpp >/dev/null 2>&1 \
   || fail "codegen produced no generated C++ under build/generated"
 
-echo "== build runtime for iPhoneOS arm64 =="
-[ -n "${MOLTENVK_IOS:-}" ] || fail "MOLTENVK_IOS unset: set path to MoltenVK 1.4.2 static ios-arm64/libMoltenVK.a"
+echo "== MoltenVK 1.4.2 iOS =="
+# Verified: release tarball MoltenVK-ios.tar, static slice
+# static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a linked directly.
+if [ -z "${MOLTENVK_IOS:-}" ]; then
+  if [ ! -f build/toolchain/moltenvk/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a ]; then
+    mkdir -p build/toolchain/moltenvk
+    curl -fL -o build/toolchain/MoltenVK-ios.tar \
+      https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar \
+      || fail "MoltenVK 1.4.2 download failed; set MOLTENVK_IOS manually"
+    tar -xf build/toolchain/MoltenVK-ios.tar -C build/toolchain/moltenvk \
+      || fail "MoltenVK tarball extract failed; set MOLTENVK_IOS manually"
+  fi
+  MOLTENVK_IOS="$PWD/build/toolchain/moltenvk/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+fi
 [ -f "$MOLTENVK_IOS" ] || fail "MOLTENVK_IOS not a file: $MOLTENVK_IOS"
 # Apply our own runtime patches if present (BSD-3 upstream, notices kept).
 for p in rexglue/patches/*.patch; do
@@ -94,12 +108,20 @@ for p in rexglue/patches/*.patch; do
   git -C "$SRC" apply --check "../../$p" || fail "runtime patch does not apply: $p"
   git -C "$SRC" apply "../../$p" || fail "runtime patch failed: $p"
 done
+IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+# Verified recipe flags (no iOS preset/toolchain file at v0.13.1):
+# tests/Tracy off, bundle off, SDK libiconv, MoltenVK cache var
+# (presumably added by runtime patch 0002; unverified upstream).
 cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-  || fail "runtime iOS configure failed"
+  -DCMAKE_MACOSX_BUNDLE=OFF -DREXGLUE_BUILD_TESTS=OFF \
+  -DREXGLUE_ENABLE_TRACY=OFF -DIconv_IS_BUILT_IN=OFF \
+  -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+  -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
+  || fail "runtime iOS configure failed (runtime patches applied? see docs/REXGLUE-BUILD-RESEARCH.md)"
 cmake --build "$SRC/out/build/ios-arm64" --parallel 3 \
   --target rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui \
            rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
@@ -114,9 +136,10 @@ if [ -n "${LOCAL_TITLE_METAL_DRIVER:-}" ]; then
     || fail "LOCAL_TITLE_METAL_DRIVER not a file: $LOCAL_TITLE_METAL_DRIVER"
   METAL_DRIVER="$LOCAL_TITLE_METAL_DRIVER"
   echo "using prebuilt Metal driver: $METAL_DRIVER"
-elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD/obj/iOS" ]; then
-  METAL_DRIVER=$(find "$XENIOS_BUILD/obj/iOS" -name 'librexgpu-xenos-metal.dylib' | head -1)
-  [ -n "$METAL_DRIVER" ] || fail "XENIOS_BUILD has no librexgpu-xenos-metal.dylib under obj/iOS"
+elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD" ]; then
+  # Verified output: local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+  METAL_DRIVER=$(find "$XENIOS_BUILD" -name 'librexgpu-xenos-metal.dylib' | head -1)
+  [ -n "$METAL_DRIVER" ] || fail "XENIOS_BUILD has no librexgpu-xenos-metal.dylib (build XeniOS 0761cac per docs/REXGLUE-BUILD-RESEARCH.md)"
   echo "using XeniOS Metal driver: $METAL_DRIVER"
 else
   fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER or XENIOS_BUILD (pinned XeniOS 0761cac, Release Ninja arm64, iOS 26 Metal)"
@@ -137,6 +160,7 @@ else
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
     -DGENERATED_DIR="$PWD/build/generated" \
+    -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
     -DREXGLUE_IOS_BUILD="$PWD/$SRC/out/build/ios-arm64" \
     -DMETAL_DRIVER="$PWD/$METAL_DRIVER" \
     -DMOLTENVK_IOS="$MOLTENVK_IOS" \

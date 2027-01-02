@@ -15,6 +15,7 @@ license = "BSD-3-Clause"
 
 [moltenvk]
 version = "1.4.2"
+asset = "MoltenVK-ios.tar"  # static slice ios-arm64/libMoltenVK.a, linked directly
 license = "Apache-2.0"
 
 [build]
@@ -23,3 +24,9 @@ ios_shell_min = "18.0"
 ios_metal_min = "26.0"
 optimization = "-O1"
 entitlements = ["com.apple.developer.kernel.increased-memory-limit"]
+
+[recipe]  # verified 2027-01-02, docs/REXGLUE-BUILD-RESEARCH.md
+runtime_cmake = "Ninja iOS arm64 deploy18 tests/tracy off iconv sdk REXGLUE_IOS_MOLTENVK_LIBRARY"
+runtime_output = "out/ios-arm64/*.dylib"
+metal_driver_output = "librexgpu-xenos-metal.dylib"  # iOS 26, Vulkan fallback below
+manifest_functions = "[entrypoint.functions] keyed table"  # NOT [[functions]]
