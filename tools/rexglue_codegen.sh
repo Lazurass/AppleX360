@@ -238,8 +238,16 @@ elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD" ]; then
   echo "using XeniOS Metal driver: $METAL_DRIVER"
 elif [ "${BUILD_XENIOS_DRIVER:-1}" = "1" ]; then
   # Our own driver build script (pinned BSD-3 XeniOS); loud on failure.
-  METAL_DRIVER=$(sh tools/build_xenios_driver.sh build/toolchain/XeniOS | tail -1) \
-    || fail "XeniOS Metal driver build failed (tools/build_xenios_driver.sh)"
+  # Driver stdout = dylib path only; annotations go to stderr log.
+  # Capturing via $(...) swallowed ::error:: lines (run #28). Redirect
+  # to files, re-emit annotations to step stdout on failure.
+  mkdir -p build/logs
+  if ! sh tools/build_xenios_driver.sh build/toolchain/XeniOS \
+      >build/logs/xenios-driver.out 2>build/logs/xenios-driver.err; then
+    grep '^::error::' build/logs/xenios-driver.err || tail -30 build/logs/xenios-driver.err
+    fail "XeniOS Metal driver build failed (tools/build_xenios_driver.sh)"
+  fi
+  METAL_DRIVER=$(tail -1 build/logs/xenios-driver.out)
   [ -f "$METAL_DRIVER" ] || fail "driver script produced no dylib: $METAL_DRIVER"
 else
   fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER or XENIOS_BUILD (pinned XeniOS 0761cac, Release Ninja arm64, iOS 26 Metal)"

@@ -154,3 +154,19 @@ class TestDriverAndPatches(unittest.TestCase):
         s = (ROOT / "tools/rexglue_codegen.sh").read_text()
         self.assertIn("FAILED:|error:", s)
         self.assertIn("grep -B2 -A6", s)
+
+class TestXeniosSlang(unittest.TestCase):
+    def test_driver_fetches_slang_and_logs(self):
+        # Run #28: runtime passed, XeniOS host configure failed, no
+        # cause in annotations. XeniOS configure FATALs without
+        # slangc (XeniaHelpers.cmake); driver must fetch pinned
+        # Slang first and surface CMake errors as annotations.
+        s = (ROOT / "tools/build_xenios_driver.sh").read_text()
+        self.assertIn("xenia-build.py slang", s)
+        self.assertIn(".slang/*/bin/slangc", s)
+        self.assertIn("run_logged", s)
+        self.assertIn("CMake Error", s)
+        # Codegen must not swallow driver ::error:: via $(...).
+        c = (ROOT / "tools/rexglue_codegen.sh").read_text()
+        self.assertIn("xenios-driver.err", c)
+        self.assertNotIn("build_xenios_driver.sh build/toolchain/XeniOS | tail", c)
