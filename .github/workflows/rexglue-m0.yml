@@ -1,0 +1,21 @@
+name: ReXGlue M0 toolchain proof
+on:
+  push:
+    branches: [feat/rexglue-graft-m0]
+    paths: [rexglue/**, tests/**, tools/rexglue_m0_ci.sh, .github/workflows/rexglue-m0.yml]
+  pull_request:
+    paths: [rexglue/**, tests/**, tools/rexglue_m0_ci.sh, .github/workflows/rexglue-m0.yml]
+  workflow_dispatch:
+jobs:
+  m0:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: M0 tests + shell IPA
+        run: sh tools/rexglue_m0_ci.sh
+      - name: Upload shell IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppleX360Shell-unsigned
+          path: build/AppleX360Shell-unsigned.ipa
