@@ -44,9 +44,14 @@ class T(unittest.TestCase):
         r = out["report"]
         self.assertFalse(r["known_pin"])
         self.assertEqual(r["pdata_functions"], 3)
-        self.assertIn("0x82001040", out["reference-addresses.toml"])
-        self.assertIn("setjmp_address = 0x82001080", out["reference-addresses.toml"])
-        self.assertIn("longjmp_address = 0x820010c0", out["reference-addresses.toml"])
+        # Verified ReXGlue schema: keyed [entrypoint.functions], setjmp in
+        # [entrypoint]; NO [[functions]] array, no reference-addresses file.
+        self.assertIn("[entrypoint.functions]", out["manifest.toml"])
+        self.assertIn("0x82001040 = {}", out["manifest.toml"])
+        self.assertIn("setjmp_address = 0x82001080", out["manifest.toml"])
+        self.assertIn("longjmp_address = 0x820010c0", out["manifest.toml"])
+        self.assertNotIn("[[functions]]", out["manifest.toml"])
+        self.assertNotIn("reference-addresses.toml", out)
         self.assertIn('name = "title-4d5307e6-aaaaaaaa"', out["manifest.toml"])
         self.assertIn('"playable": false', out["profile.json"])
     def test_deadpool_pin_fast_path(self):
@@ -54,7 +59,7 @@ class T(unittest.TestCase):
                 "xex_sha256": "5a78a5f5319d79a2d64eebff5be10aed83b06263c1ad69a39d077fd6da82c002"}
         out = generate(info, None, load_pins("rexglue/profiles"))
         self.assertTrue(out["report"]["known_pin"])
-        self.assertIn("0x82f8f1d0", out["reference-addresses.toml"])
+        self.assertIn("setjmp_address = 0x82f8f1d0", out["manifest.toml"])
     def test_bad_hash_rejected(self):
         with self.assertRaises(ValueError):
             generate({"title_id": "415608EC", "xex_sha256": "zz"}, None)
