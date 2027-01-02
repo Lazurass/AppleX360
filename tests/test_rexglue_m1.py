@@ -43,7 +43,8 @@ class M1Scaffolding(unittest.TestCase):
         self.assertIn("--preset mac-arm64", text)      # tool build
         self.assertIn("rexgpu-xenos-vulkan", text)     # runtime targets
         self.assertIn("MOLTENVK_IOS unset", text)      # loud stages
-        self.assertIn("GUEST_BUILD_CMD unset", text)
+        self.assertIn("rexglue/guest-app", text)       # own guest CMake
+        self.assertIn("rexglue/metal-glue", text)      # own glue
         self.assertNotIn("--manifest", text)           # old guessed CLI gone
 
     def test_template_is_private_and_game_free(self):
