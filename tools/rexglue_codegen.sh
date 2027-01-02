@@ -14,7 +14,8 @@
 #     --branch v0.13.1); released SDK libs target macOS, runtime is
 #     built from source for iPhoneOS.
 #   - Codegen CLI: `rexglue codegen <manifest.toml>` (docs.rexglue.com,
-#     Deadpool-iOS BUILD.md). Tool built via cmake --preset mac-arm64.
+#     Deadpool-iOS BUILD.md). Tool = prebuilt 0.13.1 mac-arm64 SDK
+#     bin/rexglue (source build needs LunarG Vulkan SDK on macOS).
 #   - Runtime iOS targets: rexapp rexxam rexxbdm rexfilesystem rexapu
 #     rexhid rexui rexgpu-xenos-vulkan (+ -sdl3 variants).
 # Every unproven stage fails loudly. playable:false until M2 device boot.
@@ -23,6 +24,25 @@ set -eu
 cd "$(dirname "$0")/.."
 
 fail() { echo "::error::rexglue_codegen: $1"; exit 1; }
+
+# Run a stage, tee output to a log; on failure emit the tail as
+# ::error:: annotations so the cause is visible without log access
+# (private run #20: configure failed, annotation hid the reason).
+run_logged() {
+  _label="$1"; shift
+  _log="build/logs/$(echo "$_label" | tr ' /' '__').log"
+  mkdir -p build/logs
+  echo "== $_label =="
+  if "$@" >"$_log" 2>&1; then
+    tail -5 "$_log"
+  else
+    tail -30 "$_log" | while IFS= read -r _line; do
+      _esc=$(printf '%s' "$_line" | sed 's/%/%25/g; s/\r/%0D/g')
+      echo "::error::$_label: $_esc"
+    done
+    fail "$_label failed (tail above)"
+  fi
+}
 
 XEX="${XEX:-game/default.xex}"
 PROFILE="${PROFILE:-game/profile.json}"
@@ -77,13 +97,28 @@ fi
 [ "$(git -C build/toolchain/XeniOS rev-parse HEAD)" = "$XENIOS_PIN" ] \
   || fail "XeniOS checkout != pin; refusing floating driver"
 
-echo "== build rexglue tool (GPL build tool only, never shipped) =="
+echo "== rexglue tool (GPL build tool only, never shipped) =="
+# Ports use the PREBUILT 0.13.1 macOS ARM64 SDK (bin/rexglue), not a
+# source build: building the tool needs the LunarG Vulkan SDK on macOS
+# (docs.rexglue.com) which runners lack — private run #20 configure
+# failure. Asset verified via GitHub API 2027-01-02.
 if [ -z "${REXGLUE_TOOL:-}" ]; then
-  cmake -S "$SRC" --preset mac-arm64 \
-    || fail "rexglue tool configure failed (preset mac-arm64)"
-  cmake --build "$SRC/out/build/mac-arm64" --target install --parallel 3 \
-    || fail "rexglue tool build/install failed"
-  REXGLUE_TOOL="$SRC/out/install/mac-arm64/bin/rexglue"
+  SDKZIP=build/toolchain/rexglue-sdk-0.13.1-mac-arm64.zip
+  if [ ! -f "$SDKZIP" ]; then
+    curl -fL -o "$SDKZIP" \
+      https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip \
+      || fail "cannot download prebuilt ReXGlue 0.13.1 mac-arm64 SDK"
+  fi
+  rm -rf build/toolchain/rexglue-sdk-prebuilt
+  mkdir -p build/toolchain/rexglue-sdk-prebuilt
+  unzip -q "$SDKZIP" -d build/toolchain/rexglue-sdk-prebuilt \
+    || fail "cannot unzip prebuilt ReXGlue SDK"
+  REXGLUE_TOOL=$(find build/toolchain/rexglue-sdk-prebuilt \
+    -path '*/bin/rexglue' -type f | head -1)
+  [ -n "$REXGLUE_TOOL" ] || fail "prebuilt SDK has no bin/rexglue"
+  chmod +x "$REXGLUE_TOOL"
+  REXGLUE_TOOL="$PWD/$REXGLUE_TOOL"
+  xattr -dr com.apple.quarantine build/toolchain/rexglue-sdk-prebuilt 2>/dev/null || true
 fi
 [ -x "$REXGLUE_TOOL" ] || fail "REXGLUE_TOOL not executable: $REXGLUE_TOOL"
 "$REXGLUE_TOOL" --version 2>&1 | grep -q "0.13.1" \
@@ -95,26 +130,37 @@ mkdir -p build/generated
 mkdir -p build/generated/input
 cp "$XEX" build/generated/input/default.xex
 cp "$MANIFEST" build/generated/manifest.toml
-( cd build/generated && "../../$REXGLUE_TOOL" codegen manifest.toml ) \
-  || fail "rexglue codegen failed (manual functions may be needed for this title)"
+run_logged "rexglue codegen" sh -c 'cd build/generated && "$1" codegen manifest.toml' _ "$REXGLUE_TOOL"
 ls build/generated/generated/default/*.cpp >/dev/null 2>&1 \
   || ls build/generated/generated/*.cpp >/dev/null 2>&1 \
   || ls build/generated/*.cpp >/dev/null 2>&1 \
   || fail "codegen produced no generated C++ under build/generated"
 
 echo "== MoltenVK 1.4.2 iOS =="
-# Verified: release tarball MoltenVK-ios.tar, static slice
-# static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a linked directly.
+# Verified tar layout (inspected 2027-01-02, private run #23): entries
+# are MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/
+# libMoltenVK.a — two levels deeper than first assumed. Locate the
+# static ios-arm64 slice via find, never a guessed fixed path.
+find_moltenvk() {
+  find build/toolchain/moltenvk -type f \
+    -path '*/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a' \
+    2>/dev/null | head -1
+}
 if [ -z "${MOLTENVK_IOS:-}" ]; then
-  if [ ! -f build/toolchain/moltenvk/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a ]; then
+  MOLTENVK_IOS=$(find_moltenvk)
+  if [ -z "$MOLTENVK_IOS" ]; then
     mkdir -p build/toolchain/moltenvk
     curl -fL -o build/toolchain/MoltenVK-ios.tar \
       https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar \
       || fail "MoltenVK 1.4.2 download failed; set MOLTENVK_IOS manually"
     tar -xf build/toolchain/MoltenVK-ios.tar -C build/toolchain/moltenvk \
       || fail "MoltenVK tarball extract failed; set MOLTENVK_IOS manually"
+    MOLTENVK_IOS=$(find_moltenvk)
   fi
-  MOLTENVK_IOS="$PWD/build/toolchain/moltenvk/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
+  [ -n "$MOLTENVK_IOS" ] \
+    || fail "MoltenVK tar has no static ios-arm64 libMoltenVK.a under build/toolchain/moltenvk"
+  MOLTENVK_IOS="$PWD/$MOLTENVK_IOS"
+  echo "MoltenVK static slice: $MOLTENVK_IOS"
 fi
 [ -f "$MOLTENVK_IOS" ] || fail "MOLTENVK_IOS not a file: $MOLTENVK_IOS"
 # Apply our own runtime patches if present (BSD-3 upstream, notices kept).
@@ -127,7 +173,7 @@ IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 # Verified recipe flags (no iOS preset/toolchain file at v0.13.1):
 # tests/Tracy off, bundle off, SDK libiconv, MoltenVK cache var
 # (presumably added by runtime patch 0002; unverified upstream).
-cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
+run_logged "runtime iOS configure" cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
   -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
   -DCMAKE_BUILD_TYPE=Release \
@@ -135,12 +181,10 @@ cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
   -DCMAKE_MACOSX_BUNDLE=OFF -DREXGLUE_BUILD_TESTS=OFF \
   -DREXGLUE_ENABLE_TRACY=OFF -DIconv_IS_BUILT_IN=OFF \
   -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
-  -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
-  || fail "runtime iOS configure failed (runtime patches applied? see docs/REXGLUE-BUILD-RESEARCH.md)"
-cmake --build "$SRC/out/build/ios-arm64" --parallel 3 \
+  -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"
+run_logged "runtime iOS build" cmake --build "$SRC/out/build/ios-arm64" --parallel 3 \
   --target rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui \
-           rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
-  || fail "runtime iOS build failed"
+           rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3
 
 echo "== XeniOS Metal driver + our glue =="
 # Our own bridge glue: rexglue/metal-glue (original; ibuhs/PortLibrary
@@ -176,17 +220,15 @@ if [ -n "${GUEST_BUILD_CMD:-}" ]; then
   sh -c "$GUEST_BUILD_CMD" || fail "guest compile failed (GUEST_BUILD_CMD)"
 else
   # Our guest-app CMake: generated C++ + runtime + driver + glue, -O1.
-  cmake -S rexglue/guest-app -B build/guest -G Xcode \
+  run_logged "guest-app configure" cmake -S rexglue/guest-app -B build/guest -G Xcode \
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
     -DGENERATED_DIR="$PWD/build/generated" \
     -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
     -DREXGLUE_IOS_BUILD="$PWD/$SRC/out/build/ios-arm64" \
     -DMETAL_DRIVER="$PWD/$METAL_DRIVER" \
-    -DMOLTENVK_IOS="$MOLTENVK_IOS" \
-    || fail "guest-app configure failed (inputs above; no fake IPA)"
-  cmake --build build/guest --config Release -- -sdk iphoneos \
-    CODE_SIGNING_ALLOWED=NO || fail "guest compile failed"
+    -DMOLTENVK_IOS="$MOLTENVK_IOS"
+  run_logged "guest compile" cmake --build build/guest --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
   APP=$(find build/guest -name 'Guest.app' -maxdepth 4 | head -1)
   [ -n "$APP" ] || fail "guest compile produced no Guest.app"
   mkdir -p build/Payload && rm -rf build/Payload/Guest.app
