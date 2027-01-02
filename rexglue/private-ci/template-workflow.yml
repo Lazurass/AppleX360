@@ -1,0 +1,29 @@
+# TEMPLATE — copy into YOUR PRIVATE repo as .github/workflows/build-guest.yml
+# Never put this in the public AppleX360 repo with a game file attached:
+# generated C++ is a derivative of your dump and stays private.
+# Public AppleX360 ships the builder for anyone; each user builds their
+# own game from their own dump in their own private CI.
+name: Build guest (private)
+on:
+  workflow_dispatch:
+jobs:
+  guest:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      # Private repo layout:
+      #   game/default.xex, game/manifest.toml,
+      #   game/reference-addresses.toml, game/profile.json
+      #   rexglue/ (copied from public AppleX360), tools/rexglue_codegen.sh
+      - name: Codegen + compile guest
+        env:
+          # Set once M1 proof wires these; script fails loudly until then.
+          REXGLUE_TOOL: ${{ vars.REXGLUE_TOOL }}
+          GUEST_BUILD_CMD: ${{ vars.GUEST_BUILD_CMD }}
+        run: sh tools/rexglue_codegen.sh
+      - name: Upload guest IPA (private artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Guest-unsigned
+          path: build/Guest-unsigned.ipa
