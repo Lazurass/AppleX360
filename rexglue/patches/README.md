@@ -21,6 +21,8 @@ Ours so far: 0001-ios-platform (ios-runtime-build subset, regenerated
 against v0.13.1 0834472, git apply --check verified 2027-01-02);
 0002-ios-moltenvk-static (static libMoltenVK.a via
 REXGLUE_IOS_MOLTENVK_LIBRARY, no macOS Vulkan SDK dylib; run #26
-configure failure, apply-verified after 0001 on pristine v0.13.1).
+configure failure, apply-verified after 0001 on pristine v0.13.1);
+0003-ios-mach-vm-region (REX_PLATFORM_IOS + vm_region_64; run #27
+mach_vm.h/mach_vm_region macOS-only, apply-verified after 0001+0002).
 Rest: re-derive one by one in private CI as build errors surface;
 minimal Metal-only subset unverified. playable:false.

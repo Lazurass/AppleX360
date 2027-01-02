@@ -133,3 +133,24 @@ class TestDriverAndPatches(unittest.TestCase):
         self.assertIn("git apply --check verified", t)
         # Real v0.13.1 context, not invented.
         self.assertIn("_moltenvk_dylib libMoltenVK.dylib", t)
+    def test_own_ios_mach_vm_region_patch(self):
+        # Run #27: 174/868 memory_posix.cpp — mach/mach_vm.h is
+        # macOS-only, mach_vm_region undeclared on iOS (TARGET_OS_MAC
+        # is set there too). Patch 0003 adds REX_PLATFORM_IOS and
+        # uses vm_region_64; same latent bug in process_resources.
+        p = ROOT / "rexglue/patches/0003-ios-mach-vm-region.patch"
+        self.assertTrue(p.exists())
+        t = p.read_text()
+        self.assertIn("BSD-3", t)
+        self.assertIn("0834472ee354e10b90555019c89a921dc14369f0", t)
+        self.assertIn("REX_PLATFORM_IOS", t)
+        self.assertIn("vm_region_64", t)
+        self.assertIn("mach/vm_map.h", t)
+        self.assertIn("git apply --check verified", t)
+        self.assertIn("src/base/memory_posix.cpp", t)
+        self.assertIn("src/base/process_resources_posix.cpp", t)
+        # Annotation tail must surface FAILED/error lines, not just
+        # the last lines (run #27 cause sat far above the tail).
+        s = (ROOT / "tools/rexglue_codegen.sh").read_text()
+        self.assertIn("FAILED:|error:", s)
+        self.assertIn("grep -B2 -A6", s)
