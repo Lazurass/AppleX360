@@ -70,6 +70,14 @@ class TestDriverAndPatches(unittest.TestCase):
         self.assertIn("fail ", s)
         self.assertIn("build_xenios_driver.sh",
                       (ROOT / "tools/rexglue_codegen.sh").read_text())
+        # Pin is off default-branch history: both scripts must fetch the
+        # exact SHA, not clone+checkout (private run #19 failure).
+        for name in ("tools/build_xenios_driver.sh",
+                     "tools/rexglue_codegen.sh"):
+            t = (ROOT / name).read_text()
+            self.assertIn("fetch --depth 1 origin", t, name)
+            self.assertNotIn("git clone https://github.com/xenios-jp/XeniOS",
+                             t, name)
     def test_own_ios_platform_patch(self):
         p = ROOT / "rexglue/patches/0001-ios-platform.patch"
         self.assertTrue(p.exists())

@@ -13,10 +13,21 @@ command -v git >/dev/null || fail "git required"
 command -v cmake >/dev/null || fail "cmake required"
 command -v ninja >/dev/null || fail "ninja required"
 command -v xcrun >/dev/null || fail "Xcode required (macOS runner)"
+# Pin is NOT on the default branch's history, so a plain clone may not
+# contain it and `checkout <sha>` fails (private run #19). Fetch the
+# exact SHA from GitHub instead (fetch-by-SHA verified 2027-01-02).
 if [ ! -d "$SRC/.git" ]; then
-  git clone https://github.com/xenios-jp/XeniOS "$SRC" || fail "cannot fetch XeniOS"
+  mkdir -p "$SRC"
+  git -C "$SRC" init -q || fail "cannot init XeniOS checkout"
+  git -C "$SRC" remote add origin https://github.com/xenios-jp/XeniOS \
+    || fail "cannot add XeniOS remote"
 fi
-git -C "$SRC" checkout "$PIN" || fail "cannot checkout pinned XeniOS $PIN"
+if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$PIN" ]; then
+  git -C "$SRC" fetch --depth 1 origin "$PIN" \
+    || fail "cannot fetch pinned XeniOS $PIN"
+  git -C "$SRC" checkout -q -f FETCH_HEAD \
+    || fail "cannot checkout pinned XeniOS $PIN"
+fi
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$PIN" ] || fail "XeniOS checkout != pin; refusing floating driver"
 git -C "$SRC" submodule update --init --recursive || fail "XeniOS submodules failed"
 
