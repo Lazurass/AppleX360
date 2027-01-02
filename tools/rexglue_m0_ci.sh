@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 # Surface failures as GitHub annotations (logs API is not always readable).
 fail_with() {
   echo "::error title=M0 CI failure::$1"
-  tail -30 "$2" | while IFS= read -r line; do
+  tail -60 "$2" | while IFS= read -r line; do
     echo "::error::$line"
   done
   exit 1
