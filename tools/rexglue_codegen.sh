@@ -141,6 +141,11 @@ elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD" ]; then
   METAL_DRIVER=$(find "$XENIOS_BUILD" -name 'librexgpu-xenos-metal.dylib' | head -1)
   [ -n "$METAL_DRIVER" ] || fail "XENIOS_BUILD has no librexgpu-xenos-metal.dylib (build XeniOS 0761cac per docs/REXGLUE-BUILD-RESEARCH.md)"
   echo "using XeniOS Metal driver: $METAL_DRIVER"
+elif [ "${BUILD_XENIOS_DRIVER:-1}" = "1" ]; then
+  # Our own driver build script (pinned BSD-3 XeniOS); loud on failure.
+  METAL_DRIVER=$(sh tools/build_xenios_driver.sh build/toolchain/XeniOS | tail -1) \
+    || fail "XeniOS Metal driver build failed (tools/build_xenios_driver.sh)"
+  [ -f "$METAL_DRIVER" ] || fail "driver script produced no dylib: $METAL_DRIVER"
 else
   fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER or XENIOS_BUILD (pinned XeniOS 0761cac, Release Ninja arm64, iOS 26 Metal)"
 fi

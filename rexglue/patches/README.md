@@ -8,3 +8,15 @@ why it exists, and retain upstream copyright/license notice.
 M0: structure only, no patches vendored yet. The proven recipe uses
 ~17 shared iOS patches; they will be re-derived/verified against the
 pinned runtime in M1, not copied from unlicensed ports.
+
+## Own equivalents status (2027-01-02)
+Proven recipe patch categories (names from research only; no patch code
+copied): darwin-vm-region, ios-runtime-build, ios-metal-presentation,
+ios-guest-memory, stream-large-disc-images, ios-gpu-timing,
+sdl-display-pixel-density, integer-resolve-destinations,
+readback-size-limit, idle-yield-sleep, guest-memory-uploads,
+pause-gpu-while-inactive, resolve-to-texture, no-placeholder-pipelines,
+reset-gpu-ring, memexport-readback, stream-large-packages.
+Ours so far: 0001-ios-platform (ios-runtime-build subset, apply-unverified).
+Rest: re-derive one by one in private CI as build errors surface;
+minimal Metal-only subset unverified. playable:false.

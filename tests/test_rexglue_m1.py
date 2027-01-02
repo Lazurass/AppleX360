@@ -61,3 +61,17 @@ class M1Scaffolding(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestDriverAndPatches(unittest.TestCase):
+    def test_driver_script_pin_and_loud(self):
+        s = (ROOT / "tools/build_xenios_driver.sh").read_text()
+        self.assertIn("0761cac73829cbb7dc2b85ba4060fe01e6d4bb27", s)
+        self.assertIn("librexgpu-xenos-metal.dylib", s)
+        self.assertIn("fail ", s)
+        self.assertIn("build_xenios_driver.sh",
+                      (ROOT / "tools/rexglue_codegen.sh").read_text())
+    def test_own_ios_platform_patch(self):
+        p = ROOT / "rexglue/patches/0001-ios-platform.patch"
+        self.assertTrue(p.exists())
+        self.assertIn("ios-arm64", p.read_text())
+        self.assertIn("BSD-3", p.read_text())
