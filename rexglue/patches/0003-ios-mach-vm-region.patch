@@ -1,0 +1,142 @@
+# AppleX360 own patch against ReXGlue v0.13.1 runtime
+# (0834472ee354e10b90555019c89a921dc14369f0, BSD-3-Clause, upstream
+# copyright/license retained; see rexglue/NOTICES.md).
+# Why: iOS sets TARGET_OS_MAC, so REX_PLATFORM_MAC=1 and
+# memory_posix.cpp includes <mach/mach_vm.h> / calls mach_vm_region,
+# both macOS-only (private run #27, 174/868: mach_vm.h unsupported
+# on iOS, mach_vm_region undeclared). Add REX_PLATFORM_IOS, keep MAC
+# for shared Darwin paths, and use vm_region_64 (<mach/vm_map.h>,
+# available on iOS) in QueryProtect and CountMemoryRegions
+# (process_resources_posix.cpp had the identical latent failure).
+# Status: derived from actual v0.13.1 source 2027-01-02,
+# git apply --check verified against pristine v0.13.1 + 0001 + 0002.
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index e86a6af..71868f1 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -17,7 +17,12 @@
+ #include <TargetConditionals.h>
+ #endif
+ 
+-#if defined(TARGET_OS_MAC) && TARGET_OS_MAC
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++// iOS also sets TARGET_OS_MAC; keep MAC for shared Darwin paths and
++// flag iOS separately where macOS-only APIs (mach_vm_*) are absent.
++#define REX_PLATFORM_MAC 1
++#define REX_PLATFORM_IOS 1
++#elif defined(TARGET_OS_MAC) && TARGET_OS_MAC
+ #define REX_PLATFORM_MAC 1
+ #elif defined(WIN32) || defined(_WIN32)
+ #define REX_PLATFORM_WIN32 1
+@@ -38,6 +43,9 @@
+ #ifndef REX_PLATFORM_MAC
+ #define REX_PLATFORM_MAC 0
+ #endif
++#ifndef REX_PLATFORM_IOS
++#define REX_PLATFORM_IOS 0
++#endif
+ #ifndef REX_PLATFORM_WIN32
+ #define REX_PLATFORM_WIN32 0
+ #endif
+diff --git a/src/base/memory_posix.cpp b/src/base/memory_posix.cpp
+index ab06f5e..4c4a06f 100644
+--- a/src/base/memory_posix.cpp
++++ b/src/base/memory_posix.cpp
+@@ -37,7 +37,12 @@
+ 
+ #if REX_PLATFORM_MAC
+ #include <mach/mach.h>
++#if REX_PLATFORM_IOS
++// mach/mach_vm.h is macOS-only; iOS exposes vm_region_64 instead.
++#include <mach/vm_map.h>
++#else
+ #include <mach/mach_vm.h>
++#endif
+ #include <mach/vm_region.h>
+ #endif  // REX_PLATFORM_MAC
+ 
+@@ -279,24 +284,35 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
+ 
+ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ #if REX_PLATFORM_MAC
++#if REX_PLATFORM_IOS
++  vm_address_t address = reinterpret_cast<vm_address_t>(base_address);
++  vm_size_t region_size = 0;
++#else
+   mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(base_address);
+   mach_vm_size_t region_size = 0;
++#endif
+   vm_region_basic_info_data_64_t info;
+   mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+   mach_port_t object_name;
+ 
++#if REX_PLATFORM_IOS
++  kern_return_t kr =
++      vm_region_64(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
++                   reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++#else
+   kern_return_t kr =
+       mach_vm_region(mach_task_self(), &address, &region_size, VM_REGION_BASIC_INFO_64,
+                      reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++#endif
+   if (kr != KERN_SUCCESS) {
+     return false;
+   }
+-  if (address > reinterpret_cast<mach_vm_address_t>(base_address)) {
++  if (address > reinterpret_cast<decltype(address)>(base_address)) {
+     return false;
+   }
+ 
+   length = static_cast<size_t>((address + region_size) -
+-                               reinterpret_cast<mach_vm_address_t>(base_address));
++                               reinterpret_cast<decltype(address)>(base_address));
+ 
+   if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+       (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+diff --git a/src/base/process_resources_posix.cpp b/src/base/process_resources_posix.cpp
+index 94d3d88..6c6ae0c 100644
+--- a/src/base/process_resources_posix.cpp
++++ b/src/base/process_resources_posix.cpp
+@@ -23,8 +23,14 @@
+ #include <sys/resource.h>
+ 
+ #if defined(__APPLE__)
++#include <TargetConditionals.h>
+ #include <mach/mach.h>
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++// mach/mach_vm.h is macOS-only; iOS exposes vm_region_64 instead.
++#include <mach/vm_map.h>
++#else
+ #include <mach/mach_vm.h>
++#endif
+ #include <mach/vm_region.h>
+ #endif
+ 
+@@ -60,16 +66,27 @@ long CountOpenDescriptors() {
+ #if defined(__APPLE__)
+ 
+ long CountMemoryRegions() {
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++  vm_address_t address = 0;
++  vm_size_t size = 0;
++#else
+   mach_vm_address_t address = 0;
+   mach_vm_size_t size = 0;
++#endif
+   long regions = 0;
+   vm_region_basic_info_data_64_t info;
+   while (true) {
+     mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+     mach_port_t object_name = MACH_PORT_NULL;
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++    const kern_return_t status =
++        vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
++                     reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++#else
+     const kern_return_t status =
+         mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                        reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
++#endif
+     if (status != KERN_SUCCESS) {
+       break;
+     }

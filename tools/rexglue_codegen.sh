@@ -36,11 +36,19 @@ run_logged() {
   if "$@" >"$_log" 2>&1; then
     tail -5 "$_log"
   else
-    tail -30 "$_log" | while IFS= read -r _line; do
+    # Tail alone hid the cause in run #27 (174/868 compile error sat
+    # far above the last lines). Emit FAILED/error lines with context
+    # first (capped), then the tail.
+    {
+      grep -B2 -A6 -E 'FAILED:|error:|fatal error:|undefined reference|CMake Error' \
+        "$_log" | head -80
+      echo "--- tail ---"
+      tail -20 "$_log"
+    } | while IFS= read -r _line; do
       _esc=$(printf '%s' "$_line" | sed 's/%/%25/g; s/\r/%0D/g')
       echo "::error::$_label: $_esc"
     done
-    fail "$_label failed (tail above)"
+    fail "$_label failed (errors above)"
   fi
 }
 
