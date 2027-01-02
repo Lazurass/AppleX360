@@ -83,27 +83,8 @@ fi
 git -C "$SRC" describe --tags --exact-match >/dev/null 2>&1 \
   || fail "rexglue-sdk checkout is not exactly at a tag; refusing floating toolchain"
 
-# Pinned XeniOS commit is NOT on the default branch's history (proven
-# 2027-01-02: not an ancestor of HEAD), so a plain clone may not contain
-# it and `checkout <sha>` fails. Fetch the exact SHA from GitHub instead
-# (fetch-by-SHA verified working), shallow, then verify HEAD == pin.
-XENIOS_PIN=0761cac73829cbb7dc2b85ba4060fe01e6d4bb27
-if [ ! -d build/toolchain/XeniOS/.git ]; then
-  mkdir -p build/toolchain/XeniOS
-  git -C build/toolchain/XeniOS init -q \
-    || fail "cannot init XeniOS checkout"
-  git -C build/toolchain/XeniOS remote add origin \
-    https://github.com/xenios-jp/XeniOS \
-    || fail "cannot add XeniOS remote"
-fi
-if [ "$(git -C build/toolchain/XeniOS rev-parse HEAD 2>/dev/null)" != "$XENIOS_PIN" ]; then
-  git -C build/toolchain/XeniOS fetch --depth 1 origin "$XENIOS_PIN" \
-    || fail "cannot fetch pinned XeniOS commit $XENIOS_PIN"
-  git -C build/toolchain/XeniOS checkout -q -f FETCH_HEAD \
-    || fail "cannot checkout pinned XeniOS commit"
-fi
-[ "$(git -C build/toolchain/XeniOS rev-parse HEAD)" = "$XENIOS_PIN" ] \
-  || fail "XeniOS checkout != pin; refusing floating driver"
+# XeniOS Metal driver REMOVED (Claude pivot 2027-01-02):
+# rexgpu-xenos-vulkan + MoltenVK only.
 
 echo "== rexglue tool (GPL build tool only, never shipped) =="
 # Ports use the PREBUILT 0.13.1 macOS ARM64 SDK (bin/rexglue), not a
@@ -171,6 +152,19 @@ if [ -z "${MOLTENVK_IOS:-}" ]; then
   echo "MoltenVK static slice: $MOLTENVK_IOS"
 fi
 [ -f "$MOLTENVK_IOS" ] || fail "MOLTENVK_IOS not a file: $MOLTENVK_IOS"
+# Dynamic MoltenVK (patch 0004 dlopens it at runtime). Verified tar
+# layout 2027-01-02: MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/
+# ios-arm64/MoltenVK.framework/MoltenVK (framework binary, no .dylib).
+find_moltenvk_dynamic() {
+  find build/toolchain/moltenvk -type f \
+    -path '*/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK' \
+    2>/dev/null | head -1
+}
+MOLTENVK_DYNAMIC=$(find_moltenvk_dynamic)
+[ -n "$MOLTENVK_DYNAMIC" ] \
+  || fail "MoltenVK tar has no dynamic ios-arm64 MoltenVK.framework/MoltenVK"
+MOLTENVK_DYNAMIC="$PWD/$MOLTENVK_DYNAMIC"
+echo "MoltenVK dynamic slice: $MOLTENVK_DYNAMIC"
 # Apply our own runtime patches if present (BSD-3 upstream, notices kept).
 # Patch path MUST be absolute: $SRC is build/toolchain/rexglue-sdk, so
 # "../../$p" resolves under build/, not the repo root — private run #25
@@ -206,77 +200,49 @@ for p in "$ROOT_DIR"/rexglue/patches/*.patch; do
   echo "runtime patch applied: $p"
 done
 IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-# Verified recipe flags (no iOS preset/toolchain file at v0.13.1):
-# tests/Tracy off, bundle off, SDK libiconv, MoltenVK cache var
-# (added by our runtime patch 0002-ios-moltenvk-static; run #26).
-run_logged "runtime iOS configure" cmake -S "$SRC" -B "$SRC/out/build/ios-arm64" -G Ninja \
-  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-  -DCMAKE_MACOSX_BUNDLE=OFF -DREXGLUE_BUILD_TESTS=OFF \
-  -DREXGLUE_ENABLE_TRACY=OFF -DIconv_IS_BUILT_IN=OFF \
-  -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
-  -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"
-run_logged "runtime iOS build" cmake --build "$SRC/out/build/ios-arm64" --parallel 3 \
-  --target rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui \
-           rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3
-
-echo "== XeniOS Metal driver + our glue =="
-# Our own bridge glue: rexglue/metal-glue (original; ibuhs/PortLibrary
-# glue unlicensed, never copied). Driver dylib built from pinned BSD-3
-# XeniOS 0761cac in private CI, or supplied prebuilt.
-if [ -n "${LOCAL_TITLE_METAL_DRIVER:-}" ]; then
-  [ -f "$LOCAL_TITLE_METAL_DRIVER" ] \
-    || fail "LOCAL_TITLE_METAL_DRIVER not a file: $LOCAL_TITLE_METAL_DRIVER"
-  METAL_DRIVER="$LOCAL_TITLE_METAL_DRIVER"
-  echo "using prebuilt Metal driver: $METAL_DRIVER"
-elif [ -n "${XENIOS_BUILD:-}" ] && [ -d "$XENIOS_BUILD" ]; then
-  # Verified output: local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
-  METAL_DRIVER=$(find "$XENIOS_BUILD" -name 'librexgpu-xenos-metal.dylib' | head -1)
-  [ -n "$METAL_DRIVER" ] || fail "XENIOS_BUILD has no librexgpu-xenos-metal.dylib (build XeniOS 0761cac per docs/REXGLUE-BUILD-RESEARCH.md)"
-  echo "using XeniOS Metal driver: $METAL_DRIVER"
-elif [ "${BUILD_XENIOS_DRIVER:-1}" = "1" ]; then
-  # Our own driver build script (pinned BSD-3 XeniOS); loud on failure.
-  # Driver stdout = dylib path only; annotations go to stderr log.
-  # Capturing via $(...) swallowed ::error:: lines (run #28). Redirect
-  # to files, re-emit annotations to step stdout on failure.
-  mkdir -p build/logs
-  if ! sh tools/build_xenios_driver.sh build/toolchain/XeniOS \
-      >build/logs/xenios-driver.out 2>build/logs/xenios-driver.err; then
-    grep '^::error::' build/logs/xenios-driver.err || tail -30 build/logs/xenios-driver.err
-    fail "XeniOS Metal driver build failed (tools/build_xenios_driver.sh)"
-  fi
-  METAL_DRIVER=$(tail -1 build/logs/xenios-driver.out)
-  [ -f "$METAL_DRIVER" ] || fail "driver script produced no dylib: $METAL_DRIVER"
-else
-  fail "no Metal driver: set LOCAL_TITLE_METAL_DRIVER or XENIOS_BUILD (pinned XeniOS 0761cac, Release Ninja arm64, iOS 26 Metal)"
-fi
-cmake -S rexglue/metal-glue -B build/metal-glue -G Ninja \
-  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
-  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-  || fail "metal-glue configure failed"
-cmake --build build/metal-glue --parallel 3 || fail "metal-glue build failed"
-
-echo "== compile guest =="
+# Claude pivot: NO separate runtime build. Guest configure carries ALL
+# runtime iOS flags; add_subdirectory(SDK) builds runtime+generated.
+# Dylibs land in <sdk>/out/ios-arm64 (REX_OUTPUT_DIR), NOT out/build/.
+echo "== compile guest (rexgpu-xenos-vulkan + MoltenVK) =="
+GEN_DIR="$PWD/build/generated/generated/default"
+[ -f "$GEN_DIR/sources.cmake" ] || fail "codegen produced no $GEN_DIR/sources.cmake"
 if [ -n "${GUEST_BUILD_CMD:-}" ]; then
   sh -c "$GUEST_BUILD_CMD" || fail "guest compile failed (GUEST_BUILD_CMD)"
 else
-  # Our guest-app CMake: generated C++ + runtime + driver + glue, -O1.
-  run_logged "guest-app configure" cmake -S rexglue/guest-app -B build/guest -G Xcode \
+  run_logged "guest configure" cmake -S rexglue/guest-app -B build/guest -G Xcode \
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
-    -DGENERATED_DIR="$PWD/build/generated" \
-    -DREXGLUE_RECOMP_OPTIMIZATION=O1 \
-    -DREXGLUE_IOS_BUILD="$PWD/$SRC/out/build/ios-arm64" \
-    -DMETAL_DRIVER="$PWD/$METAL_DRIVER" \
-    -DMOLTENVK_IOS="$MOLTENVK_IOS"
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+    -DCMAKE_MACOSX_BUNDLE=OFF -DREXGLUE_BUILD_TESTS=OFF \
+    -DREXGLUE_ENABLE_TRACY=OFF -DIconv_IS_BUILT_IN=OFF \
+    -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+    -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
+    -DGENERATED_DIR="$GEN_DIR" \
+    -DREXSDK_DIR="$PWD/$SRC"
   run_logged "guest compile" cmake --build build/guest --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
   APP=$(find build/guest -name 'Guest.app' -maxdepth 4 | head -1)
   [ -n "$APP" ] || fail "guest compile produced no Guest.app"
   mkdir -p build/Payload && rm -rf build/Payload/Guest.app
   cp -R "$APP" build/Payload/Guest.app
+  # Package: SDK dylibs from out/ios-arm64 + dynamic MoltenVK.
+  FW=build/Payload/Guest.app/Frameworks
+  mkdir -p "$FW"
+  ls "$SRC"/out/ios-arm64/*.dylib >/dev/null 2>&1 \
+    || fail "no SDK dylibs in $SRC/out/ios-arm64 (REX_OUTPUT_DIR)"
+  cp "$SRC"/out/ios-arm64/*.dylib "$FW/"
+  [ -f "$FW/librexgpu-xenos-vulkan.dylib" ] \
+    || fail "librexgpu-xenos-vulkan.dylib missing from Frameworks"
+  cp "$MOLTENVK_DYNAMIC" "$FW/libMoltenVK.dylib"
+  install_name_tool -id @rpath/libMoltenVK.dylib "$FW/libMoltenVK.dylib" \
+    || fail "install_name_tool MoltenVK failed"
+  # Every @rpath library referenced must ride in Frameworks.
+  for bin in build/Payload/Guest.app/Guest "$FW"/*.dylib; do
+    for lib in $(otool -L "$bin" | awk '{print $1}' | grep '^@rpath/' || true); do
+      [ -f "$FW/$(basename "$lib")" ] \
+        || fail "otool: $bin needs $lib, missing from Frameworks"
+    done
+  done
   ( cd build && zip -qry Guest-unsigned.ipa Payload ) || fail "IPA packaging failed"
 fi
 [ -f build/Guest-unsigned.ipa ] || fail "guest compile produced no build/Guest-unsigned.ipa"

@@ -9,13 +9,9 @@ runtime_targets = ["rexapp", "rexxam", "rexxbdm", "rexfilesystem", "rexapu", "re
 runtime_license = "BSD-3-Clause"
 tool_license = "GPL-2.0-or-later"  # build tool only; never vendored/shipped
 
-[xenios]
-commit = "0761cac73829cbb7dc2b85ba4060fe01e6d4bb27"
-license = "BSD-3-Clause"
-
 [moltenvk]
 version = "1.4.2"
-asset = "MoltenVK-ios.tar"  # static slice ios-arm64/libMoltenVK.a, linked directly
+asset = "MoltenVK-ios.tar"  # static slice for link + dynamic framework slice shipped as libMoltenVK.dylib
 license = "Apache-2.0"
 
 [build]
@@ -28,5 +24,5 @@ entitlements = ["com.apple.developer.kernel.increased-memory-limit"]
 [recipe]  # verified 2027-01-02, docs/REXGLUE-BUILD-RESEARCH.md
 runtime_cmake = "Ninja iOS arm64 deploy18 tests/tracy off iconv sdk REXGLUE_IOS_MOLTENVK_LIBRARY"
 runtime_output = "out/ios-arm64/*.dylib"
-metal_driver_output = "librexgpu-xenos-metal.dylib"  # iOS 26, Vulkan fallback below
+driver = "rexgpu-xenos-vulkan + dynamic MoltenVK Frameworks/libMoltenVK.dylib"  # Claude pivot 2027-01-02
 manifest_functions = "[entrypoint.functions] keyed table"  # NOT [[functions]]
