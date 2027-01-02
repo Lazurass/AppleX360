@@ -1,15 +1,16 @@
-# AppleX360 own patch against ReXGlue v0.13.1 runtime (BSD-3-Clause,
-# upstream copyright/license retained; see rexglue/NOTICES.md).
+# AppleX360 own patch against ReXGlue v0.13.1 runtime
+# (0834472ee354e10b90555019c89a921dc14369f0, BSD-3-Clause, upstream
+# copyright/license retained; see rexglue/NOTICES.md).
 # Why: upstream platform selection has no iOS case, so an iPhoneOS
-# configure falls into the macOS branch. Add ios-arm64 before APPLE.
-# Status: authored from research, NOT yet apply-verified against the
-# v0.13.1 tree; private CI applies with git apply --check and fails loud.
+# configure (APPLE true) falls into the macOS branch and outputs to
+# out/mac-arm64. Add ios-arm64 before APPLE.
+# Status: regenerated from actual v0.13.1 source 2027-01-02,
+# git apply --check verified against pristine v0.13.1 clone.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c405272..c7c52cf 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@
- elseif (UNIX AND NOT APPLE)
-   if (REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
-     set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
+@@ -191,6 +191,9 @@ elseif (UNIX AND NOT APPLE)
    else ()
      set(REX_PLATFORM "linux-${REX_TARGET_PROCESSOR}")
    endif ()
