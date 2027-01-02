@@ -164,7 +164,10 @@ MOLTENVK_DYNAMIC=$(find_moltenvk_dynamic)
 [ -n "$MOLTENVK_DYNAMIC" ] \
   || fail "MoltenVK tar has no dynamic ios-arm64 MoltenVK.framework/MoltenVK"
 MOLTENVK_DYNAMIC="$PWD/$MOLTENVK_DYNAMIC"
-echo "MoltenVK dynamic slice: $MOLTENVK_DYNAMIC"
+MOLTENVK_FRAMEWORK=$(dirname "$MOLTENVK_DYNAMIC")
+[ -f "$MOLTENVK_FRAMEWORK/Info.plist" ] \
+  || fail "MoltenVK.framework has no Info.plist: $MOLTENVK_FRAMEWORK"
+echo "MoltenVK dynamic framework: $MOLTENVK_FRAMEWORK"
 # Apply our own runtime patches if present (BSD-3 upstream, notices kept).
 # Patch path MUST be absolute: $SRC is build/toolchain/rexglue-sdk, so
 # "../../$p" resolves under build/, not the repo root — private run #25
@@ -233,16 +236,36 @@ else
   cp "$SRC"/out/ios-arm64/*.dylib "$FW/"
   [ -f "$FW/librexgpu-xenos-vulkan.dylib" ] \
     || fail "librexgpu-xenos-vulkan.dylib missing from Frameworks"
-  cp "$MOLTENVK_DYNAMIC" "$FW/libMoltenVK.dylib"
-  install_name_tool -id @rpath/libMoltenVK.dylib "$FW/libMoltenVK.dylib" \
-    || fail "install_name_tool MoltenVK failed"
+  # Preserve complete embedded framework (iOS supported packaging);
+  # NEVER rename framework binary to standalone .dylib. External
+  # signer must sign MoltenVK.framework together with Guest.app.
+  rm -rf "$FW/MoltenVK.framework"
+  cp -R "$MOLTENVK_FRAMEWORK" "$FW/MoltenVK.framework"
+  [ -x "$FW/MoltenVK.framework/MoltenVK" ] \
+    || fail "embedded MoltenVK.framework/MoltenVK missing/not executable"
+  # Binary audit (GPT P1): arch/platform/deps/undefined/entry symbols.
+  for bin in build/Payload/Guest.app/Guest "$FW"/*.dylib "$FW/MoltenVK.framework/MoltenVK"; do
+    echo "== audit $bin =="; file "$bin"; lipo -info "$bin" || true
+    otool -L "$bin"
+  done
+  otool -l build/Payload/Guest.app/Guest | grep -A2 LC_RPATH || true
+  nm -u build/Payload/Guest.app/Guest > build/logs/guest-undefined.txt || true
+  grep -E 'SDL_|_main|ReXTitleEntry' build/logs/guest-undefined.txt || true
+  nm build/Payload/Guest.app/Guest 2>/dev/null | grep -E ' T _main|ReXTitleEntry' \
+    || echo "::warning::entry symbol _main/ReXTitleEntry not in nm (stripped?)"
   # Every @rpath library referenced must ride in Frameworks.
-  for bin in build/Payload/Guest.app/Guest "$FW"/*.dylib; do
+  for bin in build/Payload/Guest.app/Guest "$FW"/*.dylib "$FW/MoltenVK.framework/MoltenVK"; do
     for lib in $(otool -L "$bin" | awk '{print $1}' | grep '^@rpath/' || true); do
-      [ -f "$FW/$(basename "$lib")" ] \
-        || fail "otool: $bin needs $lib, missing from Frameworks"
+      case "$lib" in
+        @rpath/MoltenVK.framework/*) [ -f "$FW/MoltenVK.framework/MoltenVK" ] || fail "otool: $bin needs $lib" ;;
+        *) [ -f "$FW/$(basename "$lib")" ] || fail "otool: $bin needs $lib, missing from Frameworks" ;;
+      esac
     done
   done
+  # Entitlements proof in bundle source (signer must preserve both).
+  grep -q extended-virtual-addressing rexglue/guest-app/Guest.entitlements \
+    && grep -q increased-memory-limit rexglue/guest-app/Guest.entitlements \
+    || fail "Guest.entitlements missing required entitlement"
   ( cd build && zip -qry Guest-unsigned.ipa Payload ) || fail "IPA packaging failed"
 fi
 [ -f build/Guest-unsigned.ipa ] || fail "guest compile produced no build/Guest-unsigned.ipa"

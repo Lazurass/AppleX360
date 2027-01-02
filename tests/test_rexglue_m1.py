@@ -58,7 +58,9 @@ class M1Scaffolding(unittest.TestCase):
         self.assertNotIn("metal-glue", text)
         self.assertIn("out/ios-arm64", text)  # REX_OUTPUT_DIR
         self.assertIn("librexgpu-xenos-vulkan.dylib", text)
-        self.assertIn("install_name_tool -id @rpath/libMoltenVK.dylib", text)
+        self.assertIn("MoltenVK.framework", text)  # GPT P0 embedded framework
+        self.assertNotIn('cp "$MOLTENVK_DYNAMIC" "$FW/libMoltenVK.dylib"', text)
+        self.assertIn("nm -u", text); self.assertIn("lipo -info", text)
         self.assertIn("otool -L", text)
         self.assertNotIn("--manifest", text)           # old guessed CLI gone
 
@@ -119,7 +121,7 @@ class TestDriverAndPatches(unittest.TestCase):
         self.assertIn("0834472ee354e10b90555019c89a921dc14369f0", t)
         self.assertIn('CMAKE_SYSTEM_NAME STREQUAL "iOS"', t)
         self.assertIn("REXGLUE_IOS_MOLTENVK_LIBRARY", t)
-        self.assertIn("add_library(Vulkan::MoltenVK STATIC IMPORTED", t)
+        self.assertIn("add_library(Vulkan::MoltenVK INTERFACE IMPORTED", t)  # no duplicate link
         self.assertIn("git apply --check verified", t)
         # Real v0.13.1 context, not invented.
         self.assertIn("_moltenvk_dylib libMoltenVK.dylib", t)
@@ -156,7 +158,7 @@ class TestVulkanPivot(unittest.TestCase):
                   "rexglue_apply_target_settings(gen)",
                   "rexglue_apply_recomp_settings(gen",
                   "add_executable(Guest MACOSX_BUNDLE",
-                  "SDL3::Headers",
+                  "SDL3::SDL3",
                   "add_dependencies(Guest rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3)",
                   "BUILD_WITH_INSTALL_RPATH ON",
                   'INSTALL_RPATH "@executable_path/Frameworks"'):
@@ -173,6 +175,18 @@ class TestVulkanPivot(unittest.TestCase):
         t = p.read_text()
         for s in ("BSD-3", "0834472ee354e10b90555019c89a921dc14369f0",
                   "rex/platform/file.h", "REX_PLATFORM_IOS",
-                  "GetExecutableFolder()", "Frameworks/libMoltenVK.dylib",
+                  "GetExecutableFolder()", "Frameworks/MoltenVK.framework/MoltenVK",
                   "git apply --check verified"):
             self.assertIn(s, t)
+
+
+class TestGptReview(unittest.TestCase):
+    def test_entitlements_both(self):
+        e=(ROOT/"rexglue/guest-app/Guest.entitlements").read_text()
+        self.assertIn("extended-virtual-addressing",e)
+        self.assertIn("increased-memory-limit",e)
+    def test_input_bridge_and_confidence(self):
+        self.assertIn("InputBridge.publishTouch",(ROOT/"guest/Sources/Guest/GuestView.swift").read_text())
+        self.assertIn("releaseAll",(ROOT/"guest/Sources/Guest/InputBridge.swift").read_text())
+        self.assertIn("confidence",(ROOT/"rexglue/tools/auto_manifest.py").read_text())
+        self.assertIn("--iso",(ROOT/"rexglue/tools/verify_inputs.py").read_text())

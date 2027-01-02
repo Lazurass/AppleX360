@@ -1,13 +1,13 @@
-# AppleX360 patch 0004: iOS Vulkan loader candidate = bundled MoltenVK
-# Upstream: rexglue/rexglue-sdk v0.13.1 0834472ee354e10b90555019c89a921dc14369f0 (BSD-3; upstream copyright/license retained)
-# Why: vulkan_instance.cpp dlopens a Vulkan library; static libMoltenVK.a
-# is never used for that. On REX_PLATFORM_IOS the FIRST loader candidate
-# is <executable>/Frameworks/libMoltenVK.dylib (dynamic MoltenVK shipped
-# in the guest bundle, install_name @rpath/libMoltenVK.dylib).
-# git apply --check verified after 0001+0002+0003 on pristine v0.13.1.
+# AppleX360 patch 0004: iOS Vulkan loader = embedded MoltenVK.framework
+# Upstream: rexglue/rexglue-sdk v0.13.1 0834472ee354e10b90555019c89a921dc14369f0 (BSD-3 retained)
+# Why: vulkan_instance.cpp dlopens Vulkan. iOS supported packaging is
+# embedded framework, NOT renamed .dylib (GPT review). First candidate
+# = <executable>/Frameworks/MoltenVK.framework/MoltenVK (framework
+# executable path; signer signs framework with app).
+# git apply --check verified after 0001+0002+0003 pristine v0.13.1.
 #
 diff --git a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
-index d2f5437..75c6086 100644
+index d2f5437..9607f45 100644
 --- a/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
 +++ b/src/gpu/xenos/host/vulkan/vulkan_instance.cpp
 @@ -17,6 +17,7 @@
@@ -25,10 +25,10 @@ index d2f5437..75c6086 100644
 -  std::vector<std::filesystem::path> loader_candidates = macos_runtime_paths.loader_candidates;
 +  std::vector<std::filesystem::path> loader_candidates;
 +#if REX_PLATFORM_IOS
-+  // iOS: MoltenVK ships as a dynamic library in the app bundle; the
-+  // static libMoltenVK.a is never dlopened. First candidate wins.
++  // iOS: embedded MoltenVK.framework executable (supported iOS
++  // packaging; never rename framework binary to .dylib). First wins.
 +  loader_candidates.emplace_back(rex::platform::GetExecutableFolder() /
-+                                 "Frameworks/libMoltenVK.dylib");
++                                 "Frameworks/MoltenVK.framework/MoltenVK");
 +#endif
 +  loader_candidates.insert(loader_candidates.end(),
 +                           macos_runtime_paths.loader_candidates.begin(),

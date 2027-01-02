@@ -41,7 +41,14 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/main.cpp.in"
                "${CMAKE_CURRENT_BINARY_DIR}/main.cpp" @ONLY)
 add_executable(Guest MACOSX_BUNDLE "${CMAKE_CURRENT_BINARY_DIR}/main.cpp")
 target_include_directories(Guest PRIVATE "${GENERATED_DIR}")
-target_link_libraries(Guest PRIVATE gen rex::sdk SDL3::Headers)
+# SDL audit v0.13.1: rexui-sdl3 links SDL3::SDL3 PRIVATE, so impl
+# does NOT reach Guest transitively; Headers alone leaves SDL_main
+# undefined. Link implementation target when present.
+if(TARGET SDL3::SDL3)
+  target_link_libraries(Guest PRIVATE gen rex::sdk SDL3::SDL3)
+else()
+  message(FATAL_ERROR "guest-app: SDL3::SDL3 target missing (Headers-only would not link SDL impl)")
+endif()
 add_dependencies(Guest rexgpu-xenos-vulkan rexapu-sdl3 rexhid-sdl3 rexui-sdl3)
 set_target_properties(Guest PROPERTIES
   BUILD_WITH_INSTALL_RPATH ON

@@ -78,7 +78,7 @@ struct GameSettings: Codable, Equatable {
 
 /// One frame of Xbox 360 pad input, fed by touch overlay and/or a
 /// physical controller. HLE input (XInput) will read this.
-struct PadState {
+struct PadState: Equatable {
     var buttons: UInt16 = 0  // XINPUT_GAMEPAD_* bitmask
     var leftTrigger: UInt8 = 0
     var rightTrigger: UInt8 = 0

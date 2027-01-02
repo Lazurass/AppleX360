@@ -2,6 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+	<!-- Both required (GPT review 2027-01-02): runtime reserves the
+	     full 4 GiB guest address space. Extended Virtual Addressing
+	     for the reservation, Increased Memory Limit vs jetsam.
+	     Unsigned CI does not embed these; external signer MUST keep
+	     both and sign every embedded framework. Verify post-sign:
+	     codesign --verify --deep --strict Guest.app
+	     codesign -d --entitlements :- Guest.app -->
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
 </dict>
 </plist>
