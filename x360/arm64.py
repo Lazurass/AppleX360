@@ -3160,10 +3160,32 @@ def compile_function(words, pc: int, known_entries=None,
                               for i in range(len(words) + 1)}
     emitter = _Emitter(pc_map, known)
     emitter.emit_all(PROLOGUE)
-    for target in interior:
-        emitter.materialize(8, target)
-        emitter.emit(a64_cmp_reg(2, 8))                  # cmp x2, x8
-        emitter.branch_patch(("cond", COND_EQ), target)
+    # Interior-entry jump table (beta-99): x2 may be ANY aligned
+    # pc in [pc, end] -- computed/runtime-built function pointers
+    # (base+0x1c alternate entries) are invisible to static
+    # candidate discovery, so dispatch must not depend on the
+    # pre-registered interior set.  Out-of-range/unaligned x2
+    # falls through to the function start (stale-x2 safety).
+    # Table (after epilogue): one s32 host offset per guest
+    # instruction, relative to the table base; the guest byte
+    # offset x8 indexes it directly ((x8/4)*4 == x8).
+    adr_index = None
+    start_patches = []
+    if words:
+        emitter.materialize(8, pc)
+        emitter.emit(a64_reg(0xCB000000, 8, 2, 8))      # sub x8, x2, x8
+        emitter.materialize(9, 4 * len(words))
+        emitter.emit(a64_cmp_reg(8, 9))                  # cmp x8, size
+        start_patches.append(emitter.emit(A64_NOP))      # b.hi start
+        emitter.emit(0xF240051F)                         # tst x8, #3
+        start_patches.append(emitter.emit(A64_NOP))      # b.ne start
+        adr_index = emitter.emit(A64_NOP)                # adr x9, table
+        emitter.emit(0xB868692A)                         # ldr w10, [x9, x8]
+        emitter.emit(0x8B2AC12A)                         # add x10, x9, w10, sxtw
+        emitter.emit(0xD61F0140)                         # br x10
+        for idx, cond in zip(start_patches, (COND_HI, COND_NE)):
+            emitter.words[idx] = a64_b_cond(
+                cond, emitter.offset - 4 * idx)
     result = CompileResult(code=b"", instructions=len(words), pc=pc)
     for i, word in enumerate(words):
         guest_pc = (pc + 4 * i) & 0xFFFFFFFF
@@ -3182,6 +3204,20 @@ def compile_function(words, pc: int, known_entries=None,
     pc_map[end] = emitter.offset
     emitter.emit_all(EPILOGUE)
     emitter.emit(A64_RET)
+    if adr_index is not None:
+        table_off = emitter.offset
+        delta = table_off - 4 * adr_index
+        emitter.words[adr_index] = (
+            0x10000000 | (delta & 3) << 29
+            | ((delta >> 2) & 0x7FFFF) << 5 | 9)         # adr x9, table
+        for i in range(len(words) + 1):
+            entry = pc_map[(pc + 4 * i) & 0xFFFFFFFF] - table_off
+            emitter.emit(entry & 0xFFFFFFFF)
+    # Body range for the linker's dispatch reserved field, so the
+    # runtime can route an exact-match miss inside [pc, end] here
+    # with x2 = target (see ax360rt_call_indirect).
+    result.extra_symbols.append(
+        (f"_subend_{pc:08x}_{end:08x}", 0))
     for target in interior:
         result.extra_symbols.append(
             (f"_sub_{target:08x}", emitter.offset))

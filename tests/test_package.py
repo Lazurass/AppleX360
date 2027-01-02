@@ -144,6 +144,33 @@ class PackageTest(unittest.TestCase):
             package_ipa(self.app, out, export_dir=self.export,
                         game_data=data, force=True)
 
+    def test_linked_export_injects_guest_code(self):
+        # Beta-100: linked export must package Frameworks/
+        # GuestCode.dylib + imports.bin, never silently drop.
+        import struct
+        header = struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6)
+        with open(os.path.join(self.export, "GuestCode.dylib"),
+                  "wb") as f:
+            f.write(header + b"\x00" * 64)
+        with open(os.path.join(self.export, "imports.bin"), "wb") as f:
+            f.write(b"AXIM" + b"\x00" * 28)
+        facts = validate_export(self.export)
+        self.assertTrue(facts["linked"])
+        out = os.path.join(self.tmp.name, "Guest-unsigned.ipa")
+        package_ipa(self.app, out, export_dir=self.export)
+        with zipfile.ZipFile(out) as zf:
+            names = zf.namelist()
+            self.assertIn(
+                "Payload/Guest.app/Frameworks/GuestCode.dylib", names)
+            self.assertIn(
+                "Payload/Guest.app/GameData/imports.bin", names)
+        self.assertTrue(verify_ipa(out, expect_linked=True)
+                        ["manifest"]["linked"])
+        # Claimed linked but imports gone: loud, no package.
+        os.remove(os.path.join(self.export, "imports.bin"))
+        with self.assertRaises(PackageError):
+            validate_export(self.export)
+
     def test_pipeline_compile_package_stages(self):
         work = os.path.join(self.tmp.name, "work")
         os.makedirs(work)

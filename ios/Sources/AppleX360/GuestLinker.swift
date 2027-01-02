@@ -32,6 +32,9 @@ enum GuestLinker {
         let externalStubs: Int
         let relocsPatched: Int
         let maxBranchDelta: Int
+        let trampolines: Int
+        let trampolineIslands: Int
+        let rangeBodies: Int
     }
 
     enum Outcome {
@@ -58,6 +61,14 @@ enum GuestLinker {
     private static let page = 16384  // iOS arm64 page size
     private static let branchRange = 1 << 27
     private static let titleMagic: UInt32 = 0x4158_3336  // 'AX36'
+    // Dispatch format version, mirrors AX360RT_TITLE_VERSION
+    // (ax360rt.h) / TITLE_VERSION (x360/link.py). v1: dispatch
+    // entry's second word was reserved/0. v2 (beta-99 range
+    // dispatch): that word is endGuestAddr (body end, 0 =
+    // wrapper). The guest runtime rejects any mismatch, so an
+    // old/new runtime+dylib mix fails loudly at boot instead of
+    // silently losing range dispatch.
+    private static let titleVersion: UInt32 = 2
     private static let importsMagic: UInt32 = 0x4D49_5841  // 'AXIM' bytes LE
 
     private static func docsURL() -> URL? {
@@ -198,6 +209,16 @@ enum GuestLinker {
          0xB400_0000 | 2 << 5 | 16,          // cbz x16, +8 (brk)
          0xD61F_0200,                        // br x16
          0xD420_0000 | 0x360 << 5]           // brk #0x360
+    }
+
+    /// Long-branch island entry: adrp/add x16, br x16, brk pad.
+    /// Preserves x0-x3 and x30; x16 is AAPCS scratch (same as the
+    /// hook veneers). ADRP reach +/-4GiB.
+    private static func trampoline(pc: Int, target: Int) -> [UInt32] {
+        [adrp(rd: 16, pc: pc, target: target),
+         0x9100_0000 | UInt32(target & 0xFFF) << 10 | 16 << 5 | 16,
+         0xD61F_0200,                        // br x16
+         0xD420_0000 | 0x361 << 5]           // brk #0x361 (pad)
     }
 
     /// applex360_set_runtime_hooks(const void *hooks[3]): copy the
@@ -535,7 +556,16 @@ enum GuestLinker {
 
         // Dispatch + external stubs.
         var dispatch: [UInt32: Int] = [:]
+        var bodyEnds: [UInt32: UInt32] = [:]
         for (name, offset) in defined {
+            if name.count == 25, name.hasPrefix("_subend_"),
+               let start = UInt32(name.dropFirst(8).prefix(8),
+                                  radix: 16),
+               let end = UInt32(name.suffix(8), radix: 16),
+               end > start {
+                bodyEnds[start] = max(end, bodyEnds[start] ?? 0)
+                continue
+            }
             guard let guest = subGuestAddr(name) else { continue }
             if let existing = dispatch[guest], existing != offset {
                 throw Failure(
@@ -565,45 +595,14 @@ enum GuestLinker {
             uniqueKeysWithValues: external.enumerated()
                 .map { ($0.element, $0.offset) })
 
-        // Layout (mirrors x360/link.py exactly).
-        let idName = Array("@rpath/GuestCode.dylib".utf8) + [0]
-        let idCmdsize = align(24 + idName.count, 8)
-        let sizeofcmdsOut = 152 + 152 + 72 + idCmdsize + 24 + 24 + 16
-        let textOutOff = align(32 + sizeofcmdsOut, 16)
-        let veneerOff = textOutOff + textSize
-        let setterOff = veneerOff + 60
-        let stubOff = setterOff + 40
-        let textEnd = stubOff + 4 * external.count
-        let textVmsize = align(textEnd, page)
-        let dataVmaddr = textVmsize
-        let dataSize = 48 + 16 * dispatch.count
-        let dataVmsize = align(dataSize, page)
-        let linkeditVmaddr = dataVmaddr + dataVmsize
-        let trie = exportTrie(titleInfo: dataVmaddr + 24,
-                              dispatch: dataVmaddr + 48,
-                              setter: setterOff)
-        let linkeditOff = dataVmaddr + dataVmsize
-        let dylibSize = linkeditOff + trie.count
-
-        // Preflight free space (temp dylib next to arm64.o).
-        if let free = ((try? fm.attributesOfFileSystem(
-            forPath: NSHomeDirectory()))?[.systemFreeSize]
-            as? NSNumber)?.int64Value,
-           free < Int64(dylibSize) + 16 * 1024 * 1024 {
-            throw Failure(
-                reason: "not enough free space for GuestCode.dylib "
-                    + "(\(dylibSize) bytes, \(free) free)")
-        }
-
-        // Relocations -> sorted patch list (offset, delta). Delta
-        // range is proven here, before writing anything.
+        // Relocations first (validated before layout): the
+        // trampoline-island layout below needs every reloc target.
         let relocBytes = relocCount == 0 ? [UInt8]()
             : [UInt8](try readExact(reader, offset: relocOff,
                                     count: 8 * relocCount))
-        var patches: [(offset: Int, delta: Int)] = []
-        patches.reserveCapacity(relocCount)
+        var relocs: [(offset: Int, symbol: String)] = []
+        relocs.reserveCapacity(relocCount)
         var seenOffsets = Set<Int>()
-        var maxDelta = 0
         for i in 0..<relocCount {
             let rAddress = Int(Int32(bitPattern: le32(relocBytes, 8 * i)))
             let rInfo = le32(relocBytes, 8 * i + 4)
@@ -632,25 +631,203 @@ enum GuestLinker {
                 throw Failure(
                     reason: "duplicate reloc at __text+\(rAddress)")
             }
-            let symbol = names[symbolNum]
-            let target: Int
-            if let offset = defined[symbol] {
-                target = textOutOff + offset
-            } else if symbol == "_ppc_call_indirect" {
-                target = veneerOff
-            } else if symbol == "_ppc_trap" {
-                target = veneerOff + 20
-            } else if let guest = subGuestAddr(symbol),
-                      let stub = stubIndex[guest] {
-                target = stubOff + 4 * stub
-            } else {
-                throw Failure(
-                    reason: "reloc to unresolvable symbol \(symbol)")
+            relocs.append((rAddress, names[symbolNum]))
+        }
+
+        // Long-branch trampoline islands (beta-100 regression,
+        // mirrors x360/link.py): per-body interior jump tables
+        // pushed Deadpool __text past BL/B +/-128MiB reach; the
+        // old linker refused far relocs and packaging fell back
+        // to export-only (no GuestCode.dylib). Islands insert at
+        // defined-symbol boundaries only, so whole bodies shift
+        // uniformly (intra-body branches + jump-table offsets
+        // stay valid) and dispatch offsets remap via `mapped`.
+        let idName = Array("@rpath/GuestCode.dylib".utf8) + [0]
+        let idCmdsize = align(24 + idName.count, 8)
+        let sizeofcmdsOut = 152 + 152 + 72 + idCmdsize + 24 + 24 + 16
+        let textOutOff = align(32 + sizeofcmdsOut, 16)
+        let boundaries = Array(Set(defined.values).union([textSize]))
+            .sorted()
+        var islands: [Int: [String]] = [:]  // boundary -> target keys
+        var assignment: [Int: (boundary: Int, key: String)] = [:]
+        func targetKey(_ symbol: String) throws -> String {
+            if defined[symbol] != nil { return "def:" + symbol }
+            if symbol == "_ppc_call_indirect"
+                || symbol == "_ppc_trap" { return "hook:" + symbol }
+            if let guest = subGuestAddr(symbol),
+               stubIndex[guest] != nil { return "ext:" + symbol }
+            throw Failure(
+                reason: "reloc to unresolvable symbol \(symbol)")
+        }
+        // Prefix island bytes before each boundary, recomputed
+        // per layout round (boundaries are body starts, ~55k).
+        func layoutPrefix() -> (prefix: [Int], total: Int) {
+            var prefix: [Int] = []
+            var total = 0
+            for boundary in boundaries {
+                prefix.append(total)
+                total += 16 * (islands[boundary]?.count ?? 0)
             }
-            let delta = target - (textOutOff + rAddress)
-            _ = try branchWord(delta: delta, link: false)  // range proof
+            return (prefix, total)
+        }
+        func mapped(_ offset: Int, _ prefix: [Int]) -> Int {
+            // First boundary > offset; island at exactly offset
+            // sits before the symbol/site there and counts.
+            var lo = 0
+            var hi = boundaries.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if boundaries[mid] <= offset { lo = mid + 1 }
+                else { hi = mid }
+            }
+            if lo == 0 { return offset }
+            let boundary = boundaries[lo - 1]
+            return offset + prefix[lo - 1]
+                + 16 * (islands[boundary]?.count ?? 0)
+        }
+        func islandStart(_ boundary: Int, _ prefix: [Int]) -> Int {
+            let index = boundaries.firstIndex(of: boundary) ?? 0
+            return textOutOff + boundary + prefix[index]
+        }
+        func trampolineVM(_ boundary: Int, _ key: String,
+                          _ prefix: [Int]) -> Int {
+            let index = islands[boundary]?.firstIndex(of: key) ?? 0
+            return islandStart(boundary, prefix) + 16 * index
+        }
+        var converged = false
+        for _ in 0..<64 {
+            let (prefix, totalIslands) = layoutPrefix()
+            let veneerOff = textOutOff + textSize + totalIslands
+            let stubOff = veneerOff + 100
+            func targetVM(_ key: String) -> Int {
+                let symbol = String(key.drop(while: { $0 != ":" }).dropFirst())
+                if key.hasPrefix("def:") {
+                    return textOutOff
+                        + mapped(defined[symbol] ?? 0, prefix)
+                }
+                if key.hasPrefix("hook:") {
+                    return veneerOff
+                        + (symbol == "_ppc_trap" ? 20 : 0)
+                }
+                let guest = subGuestAddr(symbol) ?? 0
+                return stubOff + 4 * (stubIndex[guest] ?? 0)
+            }
+            var changed = false
+            for (i, reloc) in relocs.enumerated() {
+                let key = try targetKey(reloc.symbol)
+                let site = textOutOff + mapped(reloc.offset, prefix)
+                let delta = targetVM(key) - site
+                if delta >= -branchRange
+                    && delta <= branchRange - 4 { continue }
+                if let current = assignment[i] {
+                    let tDelta = trampolineVM(
+                        current.boundary, current.key, prefix) - site
+                    if tDelta >= -branchRange
+                        && tDelta <= branchRange - 4 { continue }
+                }
+                // Nearest defined-symbol boundary to the site.
+                var lo = 0
+                var hi = boundaries.count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if boundaries[mid] < reloc.offset { lo = mid + 1 }
+                    else { hi = mid }
+                }
+                var candidates: [Int] = []
+                if lo > 0 { candidates.append(boundaries[lo - 1]) }
+                if lo < boundaries.count {
+                    candidates.append(boundaries[lo])
+                }
+                let boundary = candidates.min {
+                    (abs($0 - reloc.offset), $0)
+                        < (abs($1 - reloc.offset), $1)
+                } ?? textSize
+                if islands[boundary]?.contains(key) != true {
+                    islands[boundary, default: []].append(key)
+                    changed = true
+                }
+                if assignment[i]?.boundary != boundary
+                    || assignment[i]?.key != key {
+                    assignment[i] = (boundary, key)
+                    changed = true
+                }
+            }
+            if !changed { converged = true; break }
+        }
+        guard converged else {
+            throw Failure(
+                reason: "trampoline island layout did not converge")
+        }
+        let (prefix, totalIslands) = layoutPrefix()
+        let trampolineCount = islands.values
+            .reduce(0) { $0 + $1.count }
+
+        // Layout (mirrors x360/link.py exactly).
+        let veneerOff = textOutOff + textSize + totalIslands
+        let setterOff = veneerOff + 60
+        let stubOff = setterOff + 40
+        let textEnd = stubOff + 4 * external.count
+        let textVmsize = align(textEnd, page)
+        let dataVmaddr = textVmsize
+        let dataSize = 48 + 16 * dispatch.count
+        let dataVmsize = align(dataSize, page)
+        let linkeditVmaddr = dataVmaddr + dataVmsize
+        let trie = exportTrie(titleInfo: dataVmaddr + 24,
+                              dispatch: dataVmaddr + 48,
+                              setter: setterOff)
+        let linkeditOff = dataVmaddr + dataVmsize
+        let dylibSize = linkeditOff + trie.count
+
+        // Preflight free space (temp dylib next to arm64.o).
+        if let free = ((try? fm.attributesOfFileSystem(
+            forPath: NSHomeDirectory()))?[.systemFreeSize]
+            as? NSNumber)?.int64Value,
+           free < Int64(dylibSize) + 16 * 1024 * 1024 {
+            throw Failure(
+                reason: "not enough free space for GuestCode.dylib "
+                    + "(\(dylibSize) bytes, \(free) free)")
+        }
+
+        func finalTargetVM(_ key: String) -> Int {
+            let symbol = String(key.drop(while: { $0 != ":" }).dropFirst())
+            if key.hasPrefix("def:") {
+                return textOutOff
+                    + mapped(defined[symbol] ?? 0, prefix)
+            }
+            if key.hasPrefix("hook:") {
+                return veneerOff + (symbol == "_ppc_trap" ? 20 : 0)
+            }
+            let guest = subGuestAddr(symbol) ?? 0
+            return stubOff + 4 * (stubIndex[guest] ?? 0)
+        }
+
+        // Patch list (original offset, delta): direct when in
+        // range, else via the assigned trampoline. Delta range
+        // is proven here, before writing anything.
+        var patches: [(offset: Int, delta: Int)] = []
+        patches.reserveCapacity(relocCount)
+        var maxDelta = 0
+        for (i, reloc) in relocs.enumerated() {
+            let key = try targetKey(reloc.symbol)
+            let site = textOutOff + mapped(reloc.offset, prefix)
+            var target = finalTargetVM(key)
+            if target - site < -branchRange
+                || target - site > branchRange - 4 {
+                guard let current = assignment[i] else {
+                    throw Failure(
+                        reason: "reloc at __text+\(reloc.offset) to "
+                            + "\(reloc.symbol): delta "
+                            + "\(target - site) out of BL/B range "
+                            + "and no trampoline island assigned "
+                            + "— refusing to link")
+                }
+                target = trampolineVM(current.boundary,
+                                      current.key, prefix)
+            }
+            let delta = target - site
+            _ = try branchWord(delta: delta, link: false)
             maxDelta = max(maxDelta, abs(delta))
-            patches.append((rAddress, delta))
+            patches.append((reloc.offset, delta))
         }
         patches.sort { $0.offset < $1.offset }
 
@@ -750,7 +927,7 @@ enum GuestLinker {
         // __DATA: null hook slots, title_info, sorted dispatch.
         var data = Data(count: dataVmsize)
         put32(&data, 24, titleMagic)
-        put32(&data, 28, 1)                    // version
+        put32(&data, 28, titleVersion)         // format version
         put32(&data, 32, entry)
         put32(&data, 36, imageBase)
         put32(&data, 40, UInt32(dispatch.count))
@@ -758,9 +935,10 @@ enum GuestLinker {
         for (i, guest) in dispatch.keys.sorted().enumerated() {
             let at = 48 + 16 * i
             put32(&data, at, guest)
-            put32(&data, at + 4, 0)
+            // Body end for runtime range dispatch (0 = wrapper).
+            put32(&data, at + 4, bodyEnds[guest] ?? 0)
             put64(&data, at + 8,
-                  UInt64(textOutOff + (dispatch[guest] ?? 0)))
+                  UInt64(textOutOff + mapped(dispatch[guest] ?? 0, prefix)))
         }
 
         // Stream out: head, patched text, appended, pad, data, trie.
@@ -773,64 +951,83 @@ enum GuestLinker {
         }
         do {
             try write(head)
-            try reader.seek(toOffset: UInt64(textOff))
-            var remaining = textSize
-            var textPos = 0
+            // Stream island-inserted text segment by segment:
+            // original [previous, boundary), then that boundary's
+            // trampoline island. Patches carry original offsets.
             var patchIndex = 0
             var patched = 0
-            while remaining > 0 {
-                // Per-chunk pool: __text is ~122 MB streamed in
-                // 1 MiB chunks, so each chunk's autoreleased
-                // read/write temporaries must drain per chunk
-                // (jetsam). Patch counters are threaded through
-                // the return value and applied outside the pool;
-                // short-read / non-branch errors throw unchanged.
-                let step = try autoreleasepool {
-                    () throws -> (count: Int, patchIndex: Int,
-                                  patched: Int) in
-                    let want = min(1024 * 1024, remaining)
-                    guard var chunk = try reader.read(upToCount: want),
-                          chunk.count == want else {
-                        throw Failure(
-                            reason: "short read streaming __text")
-                    }
-                    var nextPatchIndex = patchIndex
-                    var nextPatched = patched
-                    while nextPatchIndex < patches.count
-                            && patches[nextPatchIndex].offset
-                                < textPos + chunk.count {
-                        let patch = patches[nextPatchIndex]
-                        let at = patch.offset - textPos
-                        let old = UInt32(chunk[at])
-                            | UInt32(chunk[at + 1]) << 8
-                            | UInt32(chunk[at + 2]) << 16
-                            | UInt32(chunk[at + 3]) << 24
-                        guard old >> 26 == 0b000101
-                                || old >> 26 == 0b100101 else {
-                            throw Failure(
-                                reason: "reloc at __text+\(patch.offset) "
-                                    + "patches non-branch word "
-                                    + "\(String(old, radix: 16))")
-                        }
-                        // Preserve BL vs B opcode bit.
-                        let imm = UInt32(
-                            bitPattern: Int32(patch.delta / 4))
-                            & 0x3FF_FFFF
-                        let newWord = (old & 0xFC00_0000) | imm
-                        for i in 0..<4 {
-                            chunk[at + i] = UInt8(
-                                (newWord >> (8 * i)) & 0xFF)
-                        }
-                        nextPatchIndex += 1
-                        nextPatched += 1
-                    }
-                    try write(chunk)
-                    return (chunk.count, nextPatchIndex, nextPatched)
+            var previous = 0
+            for boundary in boundaries {
+                var textPos = previous
+                var remaining = boundary - previous
+                if remaining > 0 {
+                    try reader.seek(
+                        toOffset: UInt64(textOff + previous))
                 }
-                patchIndex = step.patchIndex
-                patched = step.patched
-                textPos += step.count
-                remaining -= step.count
+                while remaining > 0 {
+                    // Per-chunk pool (jetsam): see beta-88 note.
+                    let step = try autoreleasepool {
+                        () throws -> (count: Int, patchIndex: Int,
+                                      patched: Int) in
+                        let want = min(1024 * 1024, remaining)
+                        guard var chunk = try reader.read(
+                            upToCount: want), chunk.count == want
+                        else {
+                            throw Failure(
+                                reason: "short read streaming __text")
+                        }
+                        var nextPatchIndex = patchIndex
+                        var nextPatched = patched
+                        while nextPatchIndex < patches.count
+                                && patches[nextPatchIndex].offset
+                                    < textPos + chunk.count {
+                            let patch = patches[nextPatchIndex]
+                            let at = patch.offset - textPos
+                            let old = UInt32(chunk[at])
+                                | UInt32(chunk[at + 1]) << 8
+                                | UInt32(chunk[at + 2]) << 16
+                                | UInt32(chunk[at + 3]) << 24
+                            guard old >> 26 == 0b000101
+                                    || old >> 26 == 0b100101 else {
+                                throw Failure(
+                                    reason: "reloc at __text+"
+                                        + "\(patch.offset) patches "
+                                        + "non-branch word "
+                                        + "\(String(old, radix: 16))")
+                            }
+                            let imm = UInt32(
+                                bitPattern: Int32(patch.delta / 4))
+                                & 0x3FF_FFFF
+                            let newWord = (old & 0xFC00_0000) | imm
+                            for i in 0..<4 {
+                                chunk[at + i] = UInt8(
+                                    (newWord >> (8 * i)) & 0xFF)
+                            }
+                            nextPatchIndex += 1
+                            nextPatched += 1
+                        }
+                        try write(chunk)
+                        return (chunk.count, nextPatchIndex,
+                                nextPatched)
+                    }
+                    patchIndex = step.patchIndex
+                    patched = step.patched
+                    textPos += step.count
+                    remaining -= step.count
+                }
+                if let keys = islands[boundary] {
+                    var island = Data()
+                    let islandBase = islandStart(boundary, prefix)
+                    for (index, key) in keys.enumerated() {
+                        let pc = islandBase + 16 * index
+                        for word in trampoline(
+                            pc: pc, target: finalTargetVM(key)) {
+                            append32(&island, word)
+                        }
+                    }
+                    try write(island)
+                }
+                previous = boundary
             }
             guard patched == relocCount else {
                 throw Failure(
@@ -853,23 +1050,30 @@ enum GuestLinker {
         }
 
         // Parse-back gate before this is presented as linked.
-        try verify(url: tempURL, dispatchCount: dispatch.count,
+        let rangeBodies = try verify(url: tempURL, dispatchCount: dispatch.count,
                    externalCount: external.count, entry: entry,
                    imageBase: imageBase)
         return Result(dylibBytes: dylibSize,
                       dispatchCount: dispatch.count,
                       externalStubs: external.count,
                       relocsPatched: relocCount,
-                      maxBranchDelta: maxDelta)
+                      maxBranchDelta: maxDelta,
+                      trampolines: trampolineCount,
+                      trampolineIslands: islands.count,
+                      rangeBodies: rangeBodies)
     }
 
     /// Parse the written dylib back: MH_DYLIB, segments/prots,
     /// zero undefined-symbol machinery, export trie resolves the
     /// 3 contract symbols, title_info + sorted dispatch + null
-    /// hook slots. Throws Failure on any violation.
+    /// hook slots. Dispatch endGuestAddr (format v2) must be 0
+    /// (wrapper) or a 4-aligned address past its guestAddr.
+    /// Throws Failure on any violation; returns the range-body
+    /// count (rows with endGuestAddr > guestAddr).
+    @discardableResult
     private static func verify(url: URL, dispatchCount: Int,
                                externalCount: Int, entry: UInt32,
-                               imageBase: UInt32) throws {
+                               imageBase: UInt32) throws -> Int {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let header = [UInt8](try readExact(handle, offset: 0, count: 32))
@@ -946,23 +1150,35 @@ enum GuestLinker {
               le64(data, 16) == 0 else {
             throw Failure(reason: "parse-back: hook slots not null")
         }
-        guard le32(data, 24) == titleMagic, le32(data, 28) == 1,
+        guard le32(data, 24) == titleMagic,
+              le32(data, 28) == titleVersion,
               le32(data, 32) == entry, le32(data, 36) == imageBase,
               Int(le32(data, 40)) == dispatchCount,
               Int(le32(data, 44)) == externalCount else {
             throw Failure(reason: "parse-back: title_info mismatch")
         }
         var previous: UInt32 = 0
+        var rangeBodies = 0
         for i in 0..<dispatchCount {
             let guest = le32(data, 48 + 16 * i)
+            let end = le32(data, 48 + 16 * i + 4)
             let textOffset = Int(le64(data, 48 + 16 * i + 8))
             guard i == 0 || guest > previous,
                   textOffset >= 0, textOffset < text.vmsize else {
                 throw Failure(
                     reason: "parse-back: dispatch not sorted/in range")
             }
+            guard end == 0 || (end > guest && end % 4 == 0) else {
+                throw Failure(
+                    reason: "parse-back: dispatch row "
+                        + "\(String(guest, radix: 16)) bad "
+                        + "endGuestAddr \(String(end, radix: 16)) "
+                        + "(must be 0 or 4-aligned past guestAddr)")
+            }
+            if end > guest { rangeBodies += 1 }
             previous = guest
         }
+        return rangeBodies
     }
 
     // MARK: - imports.bin
